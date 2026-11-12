@@ -685,7 +685,7 @@ class TrainableBlockRingOffloader:
             else:
                 module._buffers[name] = view
 
-    def _evict(self, slot: int, *, writeback: bool) -> None:
+    def _evict(self, slot: int, *, writeback: bool, retain_owner: bool = False) -> None:
         block_idx = self.in_slot[slot]
         if block_idx is None:
             return
@@ -695,6 +695,13 @@ class TrainableBlockRingOffloader:
                 self.copy_stream.wait_event(free_event)
             if writeback:
                 self.cpu_flat[block_idx].copy_(self.ring_flat[slot], non_blocking=True)
+                if retain_owner:
+                    # The next use must not modify the slot while D2H is reading it.
+                    event = torch.cuda.Event()
+                    event.record(self.copy_stream)
+                    self.load_event[block_idx] = event
+        if retain_owner:
+            return
         self._bind(block_idx, self.cpu_flat[block_idx])
         self.in_slot[slot] = None
         self.free_event[slot] = None
@@ -806,6 +813,8 @@ class TrainableBlockRingOffloader:
         self.free_event[slot] = torch.cuda.current_stream(self.device).record_event()
         if rank >= self.B:
             self._load(rank - self.B, slot, writeback_owner=True)
+        elif self.in_slot[slot] == self.stream_idx[rank]:
+            self._evict(slot, writeback=True, retain_owner=True)
         else:
             self._evict(slot, writeback=True)
             self._load(rank, slot)
