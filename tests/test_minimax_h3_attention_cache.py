@@ -1,0 +1,199 @@
+import gc
+import weakref
+from contextlib import contextmanager
+
+import pytest
+import torch
+from torch.utils.checkpoint import checkpoint
+
+from musubi_tuner.minimax_h3 import attention_cache as ac
+from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer
+from test_minimax_h3_selective_checkpoint import _tiny_config, _tiny_inputs, _OpCounter
+
+
+@contextmanager
+def _deterministic_native():
+    previous = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        yield
+    finally:
+        torch.use_deterministic_algorithms(previous, warn_only=warn_only)
+
+
+def _run(cache_blocks, compiled=False, fused=False, retain=False):
+    torch.manual_seed(11)
+    model = MiniMaxH3Transformer(_tiny_config())
+    model.enable_gradient_checkpointing()
+    model.set_attention_cache_blocks(cache_blocks)
+    if compiled:
+        for index, block in enumerate(model.blocks):
+            model.blocks[index] = torch.compile(block, backend="eager")
+    with _OpCounter() as counter:
+        if fused:
+            outputs = model.forward_fused([(_tiny_inputs(), None), (_tiny_inputs(), torch.no_grad), (_tiny_inputs(), None)])
+            assert not outputs[1].video.requires_grad
+        else:
+            outputs = [model(**_tiny_inputs())]
+        loss = sum(o.video.square().mean() + o.audio.square().mean() for o in outputs if o.video.requires_grad)
+        if retain:
+            params = tuple(model.parameters())
+            torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+        loss.backward()
+    grads = {name.replace("_orig_mod.", ""): p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    return loss.detach(), grads, counter.counts
+
+
+@pytest.mark.parametrize(
+    "compiled,fused,retain",
+    [(False, False, False), (True, False, False), (False, True, False), (True, True, False), (False, False, True)],
+)
+def test_cache_preserves_full_model_gradients_and_skips_native_forward(compiled, fused, retain):
+    expected, expected_grads, before = _run(0, compiled, fused, retain)
+    actual, actual_grads, after = _run(2, compiled, fused, retain)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert actual_grads.keys() == expected_grads.keys()
+    for name in expected_grads:
+        torch.testing.assert_close(actual_grads[name], expected_grads[name], rtol=0, atol=0, msg=name)
+    native = "aten::_scaled_dot_product_flash_attention_for_cpu"
+    # Retained-graph diagnostics may recompute again after the cache was consumed.
+    assert after[native] == before[native] - (4 if fused else 2)
+    assert ac._active_cache.get() is None
+
+
+def test_cache_lifetime_early_stop_and_retained_graph():
+    cache = ac.AttentionCache()
+    q = torch.randn(1, 2, 7, 8, requires_grad=True)
+
+    def forward(q):
+        with ac.attention_cache_context(cache):
+            return ac._CachedAttention.apply(q, q, q, cache).sin()
+
+    output = checkpoint(forward, q, use_reentrant=False)
+    first = weakref.ref(cache.state[0])
+    (grad,) = torch.autograd.grad(output.sum(), q, retain_graph=True)
+    assert cache.state is None
+    assert ac._active_cache.get() is None
+    (again,) = torch.autograd.grad(output.sum(), q)
+    torch.testing.assert_close(again, grad, rtol=0, atol=0)
+    del output
+    gc.collect()
+    assert first() is None
+
+
+def test_abandoned_graph_releases_cache():
+    cache = ac.AttentionCache()
+    ref = weakref.ref(cache)
+    q = torch.randn(1, 2, 7, 8, requires_grad=True)
+    output = checkpoint(lambda q, owner=cache: ac._CachedAttention.apply(q, q, q, owner), q, use_reentrant=False)
+    del output, cache
+    gc.collect()
+    assert ref() is None
+
+
+def test_backend_rejection_is_explicit(monkeypatch):
+    monkeypatch.setattr(torch.ops.aten._fused_sdp_choice, "default", lambda *args: 0)
+    with pytest.raises(RuntimeError, match="selected backend=0"):
+        ac._CachedAttention.apply(*(torch.randn(1, 2, 7, 8) for _ in range(3)), ac.AttentionCache())
+
+
+def test_new_cache_owners_do_not_recompile_block_fragments():
+    # Earlier parity tests run with a dispatcher mode; force a fresh ordinary
+    # Dynamo capture rather than reusing its mode-specific skip decisions.
+    torch._dynamo.reset()
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    torch.manual_seed(11)
+    model = MiniMaxH3Transformer(_tiny_config())
+    model.enable_gradient_checkpointing()
+    model.set_attention_cache_blocks(2)
+    for index, block in enumerate(model.blocks):
+        model.blocks[index] = torch.compile(block, backend=backend)
+    counts = []
+    for _ in range(3):
+        model.zero_grad(set_to_none=True)
+        output = model(**_tiny_inputs())
+        (output.video.square().mean() + output.audio.square().mean()).backward()
+        counts.append(len(graphs))
+    assert counts[0] > 0
+    assert counts[0] == counts[1] == counts[2]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--sdpa"],
+        ["--sdpa", "--gradient_checkpointing", "--gradient_checkpointing_cpu_offload"],
+        ["--sdpa", "--gradient_checkpointing", "--compile", "--compile_fullgraph"],
+        ["--sdpa", "--gradient_checkpointing", "--h3_checkpoint_keep", "attention"],
+        ["--sdpa", "--gradient_checkpointing", "--h3_attn_autotune"],
+    ],
+)
+def test_unsupported_cache_configuration_is_rejected_before_loading(flags):
+    from musubi_tuner.minimax_h3_train_network import create_parser, MiniMaxH3NetworkTrainer
+
+    args = create_parser().parse_args([*flags, "--h3_attention_cache_blocks", "2"])
+    with pytest.raises(ValueError, match="--h3_attention_cache_blocks"):
+        MiniMaxH3NetworkTrainer().handle_model_specific_args(args)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA native flash SDPA")
+@pytest.mark.parametrize("compiled", [False, True])
+@_deterministic_native()
+def test_cuda_native_flash_checkpoint_parity_and_replay(compiled, monkeypatch):
+    """Bounded GPU gate: same strided layout as H3, three steps, native fwd count."""
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    attention = SimpleNamespace(
+        attention_mode="torch",
+        int8_attention=False,
+        attn_autotune=False,
+        block_sparse_config=None,
+        miowtion_bundle=None,
+        reference_sparse_layout=None,
+        auto_dispatch=False,
+    )
+
+    def block(q, k, v):
+        result = ac.cached_attention(attention, q, k, v, None)
+        return result.sin()
+
+    if compiled:
+        block = torch.compile(block, fullgraph=False)
+    for step in range(3):
+        torch.manual_seed(123 + step)
+        # Fused-QKV view: V has the same wide storage stride as released H3.
+        packed = torch.randn(1, 257, 3 * 4 * 128, device="cuda", dtype=torch.bfloat16)
+        query, key, value = (x.view(1, 257, 4, 128).detach().requires_grad_() for x in packed.chunk(3, dim=-1))
+        expected = (
+            torch.nn.functional.scaled_dot_product_attention(query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2))
+            .transpose(1, 2)
+            .flatten(2, 3)
+            .sin()
+        )
+        ref_grads = torch.autograd.grad(expected.float().square().mean(), (query, key, value))
+        cache = ac.AttentionCache()
+
+        def checkpointed(q, k, v):
+            with ac.attention_cache_context(cache):
+                return block(q, k, v)
+
+        from contextlib import nullcontext
+
+        counter = _OpCounter()
+        with nullcontext() if compiled else counter:
+            actual = checkpoint(checkpointed, query, key, value, use_reentrant=False)
+            grads = torch.autograd.grad(actual.float().square().mean(), (query, key, value))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for got, want in zip(grads, ref_grads):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+        assert cache.state is None
+        if not compiled:
+            assert counter.counts["aten::_scaled_dot_product_flash_attention"] == 1
+            assert counter.counts["aten::_scaled_dot_product_flash_attention_backward"] == 1

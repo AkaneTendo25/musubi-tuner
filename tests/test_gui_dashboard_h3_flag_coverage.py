@@ -82,6 +82,7 @@ def test_every_new_h3_training_control_emits_its_flag(tmp_path: Path) -> None:
         "h3_compile_attention": "opaque",
         "h3_swiglu_chunk_rows": 1024,
         "h3_checkpoint_keep": "attention",
+        "h3_attention_cache_blocks": 12,
         "h3_block_sparse_kv_fraction": 0.5,
         "h3_block_sparse_threshold": 0.8,
         "h3_block_sparse_start_block": 10,

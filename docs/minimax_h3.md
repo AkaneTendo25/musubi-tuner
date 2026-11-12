@@ -966,6 +966,8 @@ mutually exclusive.
 
 **`--h3_checkpoint_keep`.** Use `--sdpa --gradient_checkpointing --h3_checkpoint_keep attention` for attention-only selective activation checkpointing. It retains more activation memory than plain checkpointing. Higher modes retain the outputs named in the option table and include the lower modes. Selective checkpointing requires a visible fused attention kernel and is incompatible with checkpoint CPU offload, `--compile`, `--h3_int8_attention train`, block-sparse attention, layer-granularity swap, and fused ConvRot LoRA for `qkv`, `adaln`, or `mlp`.
 
+**`--h3_attention_cache_blocks N`.** Caches attention results for the first N checkpointed blocks to skip attention recomputation. Default: `0` (disabled).
+
 To train against the released pre-quantized transformer instead, pass it with `--int8_convrot_base`:
 
 ```shell

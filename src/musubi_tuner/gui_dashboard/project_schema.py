@@ -438,6 +438,7 @@ class TrainingConfig(BaseModel):
     h3_compile_attention: Literal["inline", "auto", "opaque"] = "inline"
     h3_swiglu_chunk_rows: int = 0
     h3_checkpoint_keep: Literal["none", "attention", "qkv", "adaln", "mlp"] = "none"
+    h3_attention_cache_blocks: int = Field(default=0, ge=0)
     h3_base_weights_runtime_attach: bool = False
     h3_sparse_router: Optional[str] = None
     h3_sparse_exact_blocks: int = 64

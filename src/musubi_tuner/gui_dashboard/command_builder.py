@@ -1115,6 +1115,7 @@ def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
             ("h3_compile_attention", "inline"),
             ("h3_swiglu_chunk_rows", 0),
             ("h3_checkpoint_keep", "none"),
+            ("h3_attention_cache_blocks", 0),
             ("h3_block_sparse_kv_fraction", 0.0),
             ("h3_block_sparse_threshold", 0.0),
             ("h3_block_sparse_start_block", 0),

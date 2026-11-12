@@ -5213,6 +5213,27 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 # requires gradient checkpointing at all) or a CPU-resident storage.
                 raise ValueError("partial H3 gradient checkpointing cannot be combined with block swap")
         checkpoint_keep = getattr(args, "h3_checkpoint_keep", "none")
+        attention_cache_blocks = getattr(args, "h3_attention_cache_blocks", 0)
+        if attention_cache_blocks < 0:
+            raise ValueError("--h3_attention_cache_blocks must be nonnegative")
+        if attention_cache_blocks:
+            if not args.gradient_checkpointing or args.gradient_checkpointing_cpu_offload or checkpoint_keep != "none":
+                raise ValueError(
+                    "--h3_attention_cache_blocks requires gradient checkpointing without CPU offload or --h3_checkpoint_keep"
+                )
+            if getattr(args, "compile_fullgraph", False):
+                raise ValueError(
+                    "--h3_attention_cache_blocks uses an opaque attention boundary; --compile_fullgraph is unsupported"
+                )
+            if not args.sdpa or getattr(args, "h3_int8_attention", "off") == "train" or getattr(args, "h3_attn_autotune", False):
+                raise ValueError("--h3_attention_cache_blocks requires dense --sdpa without train INT8 or autotune")
+            if (
+                getattr(args, "h3_block_sparse_kv_fraction", 0.0) > 0
+                or getattr(args, "h3_block_sparse_threshold", 0.0) > 0
+                or getattr(args, "h3_sparse_router", None)
+                or getattr(args, "h3_miowtion_predictor", None)
+            ):
+                raise ValueError("--h3_attention_cache_blocks cannot be combined with sparse attention")
         if checkpoint_keep != "none":
             # The policy keeps activations in the selective checkpoint cache,
             # which neither the CPU offload hooks nor a compiled block can see,
@@ -5787,6 +5808,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if callable(set_swapped):
             set_swapped(getattr(args, "h3_gradient_checkpointing_swapped", False))
         transformer.set_activation_cpu_offload_pin_memory(args.h3_gradient_checkpointing_cpu_offload_pin_memory)
+        transformer.set_attention_cache_blocks(getattr(args, "h3_attention_cache_blocks", 0))
         checkpoint_keep = getattr(args, "h3_checkpoint_keep", "none")
         if checkpoint_keep != "none":
             transformer.set_checkpoint_keep(checkpoint_keep)
@@ -11656,6 +11678,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_guide_specs": str(getattr(args, "h3_guide_specs", "") or "none"),
             "ss_h3_attn_auto_dispatch": str(args.h3_attn_auto_dispatch),
             "ss_h3_attn_autotune": str(bool(getattr(args, "h3_attn_autotune", False))),
+            "ss_h3_attention_cache_blocks": str(getattr(args, "h3_attention_cache_blocks", 0)),
             "ss_h3_varlen_padding": str(bool(getattr(args, "h3_varlen_padding", False))),
             "ss_h3_fused_indexed_adaln": str(args.h3_fused_indexed_adaln),
             "ss_h3_fused_swiglu": str(args.h3_fused_swiglu),
@@ -13347,6 +13370,14 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "their recomputation; requires --gradient_checkpointing and --blocks_to_swap and cannot be combined "
             "with --h3_gradient_checkpointing_blocks"
         ),
+    )
+    parser.add_argument(
+        "--h3_attention_cache_blocks",
+        type=int,
+        default=0,
+        help="experimental: save native flash SDPA output/LSE for the first N checkpointed main blocks; "
+        "supports trainable ring and compile with graph breaks; requires --sdpa and gradient checkpointing; "
+        "no masks, SAC, CPU activation offload, autotune, sparse attention or compile_fullgraph; zero disables",
     )
     parser.add_argument(
         "--h3_checkpoint_keep",

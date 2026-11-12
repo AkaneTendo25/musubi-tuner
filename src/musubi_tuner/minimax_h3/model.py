@@ -35,6 +35,7 @@ from diffusers.models.embeddings import get_timestep_embedding
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
+from musubi_tuner.minimax_h3.attention_cache import AttentionCache, attention_cache_context, cached_attention
 
 from musubi_tuner.minimax_h3.activation_offload import ReusableActivationOffloader
 from musubi_tuner.minimax_h3.adaln_indexing import gather_adaln
@@ -445,6 +446,7 @@ class MiniMaxH3Attention(nn.Module):
         # Route the attention kernel through ``_attention_core_opaque`` (see there); a no-op
         # outside torch.compile, where both are the same eager code.
         self.opaque_attention = False
+        self.attention_cache_enabled = False
         self.inner_dim = heads * head_dim
         self.qkv_proj = nn.Linear(hidden_size, 3 * self.inner_dim, bias=False)
         self.q_norm = nn.RMSNorm(head_dim, eps=qk_norm_eps)
@@ -523,8 +525,11 @@ class MiniMaxH3Attention(nn.Module):
         attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         query, key, value = self.project_qkv(hidden_states, rotary_emb)
-        core = self._attention_core_opaque if self.opaque_attention else self._attention_core
-        hidden_states = core(query, key, value, attention_mask)
+        if self.attention_cache_enabled:
+            hidden_states = cached_attention(self, query, key, value, attention_mask)
+        else:
+            core = self._attention_core_opaque if self.opaque_attention else self._attention_core
+            hidden_states = core(query, key, value, attention_mask)
         with h3_profile_scope("h3.out"):
             return self.out_proj(hidden_states)
 
@@ -898,9 +903,12 @@ class MiniMaxH3TransformerBlock(nn.Module):
                 norm_hidden_states = self._norm_and_modulate(self.norm1, hidden_states, shift_attn, scale_attn, adaln_indices)
             with h3_profile_scope("h3.attn"):
                 attn = self.attn
-                if attn.opaque_attention:
+                if attn.attention_cache_enabled or attn.opaque_attention:
                     query, key, value = attn.project_qkv(norm_hidden_states, rotary_emb)
-                    attention = attn._attention_core_opaque(query, key, value, attention_mask)
+                    if attn.attention_cache_enabled:
+                        attention = cached_attention(attn, query, key, value, attention_mask)
+                    else:
+                        attention = attn._attention_core_opaque(query, key, value, attention_mask)
                     with h3_profile_scope("h3.out"):
                         attention = attn.out_proj(attention)
                 else:
@@ -1006,6 +1014,7 @@ class MiniMaxH3Transformer(nn.Module):
         self.gradient_checkpointing_swapped = False
         self._swapped_block_set_cache: frozenset[int] | None = None
         self.checkpoint_keep = "none"
+        self.attention_cache_blocks = 0
         self._checkpoint_saved = SavedActivations()
         self._checkpointed_blocks = 0
         self.activation_cpu_offloading = False
@@ -1145,7 +1154,19 @@ class MiniMaxH3Transformer(nn.Module):
                     if module.checkpoint_keep_mlp:
                         module.install_mlp_region()
 
+    def set_attention_cache_blocks(self, blocks: int) -> None:
+        if blocks < 0 or blocks > len(self.blocks):
+            raise ValueError("H3 attention cache block count must be between zero and the number of main blocks")
+        self.attention_cache_blocks = blocks
+
     def _begin_checkpoint_pass(self) -> None:
+        remaining = self.attention_cache_blocks
+        if remaining and (self.checkpoint_keep != "none" or self.activation_cpu_offloading):
+            raise ValueError("H3 attention side-cache cannot be combined with SAC or activation CPU offload")
+        for index, block in enumerate(self.blocks):
+            enabled = remaining > 0 and self._is_checkpointed(index)
+            block.attn.attention_cache_enabled = enabled
+            remaining -= int(enabled)
         self._checkpoint_saved.reset()
         self._checkpointed_blocks = 0
 
@@ -1449,6 +1470,10 @@ class MiniMaxH3Transformer(nn.Module):
         attention_mask: torch.Tensor | None,
         reference_sparse_layout: H3ReferenceSparseLayout | None,
     ) -> torch.Tensor:
+        # This invocation (including a fused arm) owns its cache. The closure
+        # outlives forward until backward/graph disposal, independently of ring slots.
+        cache = AttentionCache() if block.attn.attention_cache_enabled else None
+
         def forward(value: torch.Tensor) -> torch.Tensor:
             # The dense trainable ring advances from forward order to reverse
             # order during checkpoint recomputation. Classic block swap uses
@@ -1456,7 +1481,8 @@ class MiniMaxH3Transformer(nn.Module):
             if self.blocks_to_swap and getattr(self.offloader, "recompute_requires_wait", False):
                 self.offloader.wait_for_block(block_index)
             block.attn.reference_sparse_layout = reference_sparse_layout
-            return block(value, timestep_embedding, adaln_indices, rotary_emb, attention_mask)
+            with attention_cache_context(cache):
+                return block(value, timestep_embedding, adaln_indices, rotary_emb, attention_mask)
 
         if self.activation_cpu_offloading:
             # Let checkpoint keep its saved input on CPU while the live block
