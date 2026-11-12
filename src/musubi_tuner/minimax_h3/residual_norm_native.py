@@ -58,9 +58,14 @@ def _flat_indices(indices: torch.Tensor, rows: int) -> torch.Tensor:
 
 
 def _index_backward(table: torch.Tensor, indices: torch.Tensor, selected_grad: torch.Tensor) -> torch.Tensor:
+    # Cast before either reduction; summing shared batch rows in BF16 already
+    # loses information even if the following indexed reduction uses FP32.
+    accumulation_dtype = torch.float32 if table.dtype in (torch.bfloat16, torch.float16) else table.dtype
+    selected_grad = selected_grad.to(accumulation_dtype)
     if indices.ndim == 1 and selected_grad.shape[0] != indices.numel():
         selected_grad = selected_grad.reshape(-1, indices.numel(), selected_grad.shape[-1]).sum(dim=0)
-    return torch.ops.aten._index_put_impl_.default(torch.zeros_like(table), [indices.reshape(-1)], selected_grad, True, True)
+    destination = torch.zeros_like(table, dtype=accumulation_dtype)
+    return torch.ops.aten._index_put_impl_.default(destination, [indices.reshape(-1)], selected_grad, True, True).to(table.dtype)
 
 
 class _ResidualNormAdaLNNative(torch.autograd.Function):

@@ -37,6 +37,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from musubi_tuner.minimax_h3.activation_offload import ReusableActivationOffloader
+from musubi_tuner.minimax_h3.adaln_indexing import gather_adaln
 from musubi_tuner.minimax_h3.block_sparse_attention import BlockSparseConfig, SequencePlan, block_sparse_attention, build_plan
 from musubi_tuner.minimax_h3.int8_attention import HAS_TRITON, int8_attention
 from musubi_tuner.minimax_h3.residual_norm_native import try_residual_norm_adaln_gated
@@ -861,12 +862,14 @@ class MiniMaxH3TransformerBlock(nn.Module):
         # Advanced indexing, not index_select: it gathers with the same values
         # for the shared [sequence] indices and additionally accepts the
         # per-item [batch, sequence] indices a layout-homogeneous batch builds.
+        selected_shift = gather_adaln(shift, adaln_indices)
+        selected_scale = gather_adaln(scale, adaln_indices)
         if self.fused_elementwise:
             # shift + normalized * (1 + scale) with the product kept in the fp32 accumulator and
             # rounded once: 2 kernels and 6 tensor passes instead of 3 and 8.
-            return torch.addcmul(shift[adaln_indices], normalized, 1.0 + scale[adaln_indices])
-        normalized = normalized * (1.0 + scale[adaln_indices])
-        return normalized + shift[adaln_indices]
+            return torch.addcmul(selected_shift, normalized, 1.0 + selected_scale)
+        normalized = normalized * (1.0 + selected_scale)
+        return normalized + selected_shift
 
     def _gated_residual(self, hidden_states: torch.Tensor, gate: torch.Tensor, branch: torch.Tensor) -> torch.Tensor:
         if self.fused_elementwise:
@@ -916,7 +919,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
                         self.norm2.eps,
                     )
                 if fused_residual_norm is None:
-                    hidden_states = self._gated_residual(hidden_states, gate_attn[adaln_indices], attention)
+                    hidden_states = self._gated_residual(hidden_states, gather_adaln(gate_attn, adaln_indices), attention)
 
             with h3_profile_scope("h3.norm"):
                 if fused_residual_norm is None:
@@ -926,7 +929,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             with h3_profile_scope("h3.mlp"):
                 feed_forward = self.mlp(norm_hidden_states)
             with h3_profile_scope("h3.gate"):
-                return self._gated_residual(hidden_states, gate_mlp[adaln_indices], feed_forward)
+                return self._gated_residual(hidden_states, gather_adaln(gate_mlp, adaln_indices), feed_forward)
 
 
 class MiniMaxH3FinalLayer(nn.Module):
@@ -954,8 +957,8 @@ class MiniMaxH3FinalLayer(nn.Module):
         media_indices = torch.cat((video_indices, audio_indices))
         media_timestep_indices = timestep_indices.index_select(0, media_indices)
         media = self.norm(hidden_states.index_select(1, media_indices))
-        media = media * (1.0 + scale.index_select(0, media_timestep_indices))
-        media = media + shift.index_select(0, media_timestep_indices)
+        media = media * (1.0 + gather_adaln(scale, media_timestep_indices))
+        media = media + gather_adaln(shift, media_timestep_indices)
         video_hidden, audio_hidden = media.split((video_indices.numel(), audio_indices.numel()), dim=1)
         video_dtype = self.video_out.weight.dtype
         audio_dtype = self.audio_out.weight.dtype

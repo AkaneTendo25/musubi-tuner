@@ -93,10 +93,13 @@ def test_index_backward_matches_shared_index_broadcast_reduction():
     indices = torch.tensor([1, 1, 2])
     selected_grad = torch.randn((2, 3, 3), dtype=torch.bfloat16)
 
-    (table[indices].unsqueeze(0) * selected_grad).sum().backward()
+    # Reference the complete reduction before rounding. A BF16 broadcast VJP
+    # rounds its intermediate batch sum and is no longer the intended contract.
+    reference = table.detach().double().requires_grad_()
+    (reference[indices].unsqueeze(0) * selected_grad.double()).sum().backward()
     result = residual_norm_native._index_backward(table.detach(), indices, selected_grad.reshape(-1, 3))
 
-    assert torch.equal(result, table.grad)
+    assert torch.equal(result, reference.grad.to(table.dtype))
 
 
 @requires_cuda_native
