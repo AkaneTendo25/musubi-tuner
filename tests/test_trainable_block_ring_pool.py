@@ -1,0 +1,309 @@
+"""CPU packing and checkpoint regressions; CUDA transfer behavior is tested separately."""
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, TrainableBlockRingOffloader, create_offloader
+from musubi_tuner.training.h3_dense_state import DenseStateHooks, logical_state
+from musubi_tuner.utils.safetensors_utils import mem_eff_save_file
+
+
+class Block(torch.nn.Module):
+    def __init__(self, index):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.arange(3, dtype=torch.bfloat16) + index)
+        self.bias = torch.nn.Parameter(torch.arange(3, dtype=torch.float32) + index)
+        self.register_buffer("tail", torch.tensor([index], dtype=torch.uint8))
+
+
+class _Stream:
+    def synchronize(self):
+        pass
+
+    def wait_event(self, event):
+        pass
+
+    def wait_stream(self, stream):
+        pass
+
+    def record_event(self):
+        return SimpleNamespace(record=lambda stream: None)
+
+
+@pytest.fixture
+def cpu_ring(monkeypatch):
+    allocations = []
+    empty = torch.empty
+    stream = _Stream()
+
+    def allocate(*args, **kwargs):
+        if kwargs.pop("pin_memory", False):
+            allocations.append(args[0])
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace(record=lambda _stream: None))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args: stream)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
+    monkeypatch.setattr("musubi_tuner.modules.custom_offloading_utils._clean_memory_on_device", lambda device: None)
+
+    def build(pool_blocks=1, num_blocks=8, blocks_to_swap=6, ring_size=1):
+        transformer = torch.nn.Module()
+        transformer.blocks = torch.nn.ModuleList([Block(i) for i in range(num_blocks)])
+        before = {name: value.clone() for name, value in transformer.state_dict().items()}
+        ring = TrainableBlockRingOffloader(
+            "test",
+            transformer.blocks,
+            num_blocks,
+            blocks_to_swap,
+            True,
+            torch.device("cuda"),
+            ring_size=ring_size,
+            pin_pool_blocks=pool_blocks,
+        )
+        ring.device = torch.device("cpu")
+        transformer.offloader = ring
+        ring.prepare_block_devices_before_forward(transformer.blocks)
+        return transformer, ring, before, allocations
+
+    return build
+
+
+@pytest.mark.parametrize("pool_blocks,group_sizes", [(1, [1] * 7), (3, [3, 3, 1]), (99, [7])])
+def test_pooled_masters_are_aligned_disjoint_and_preserve_values(cpu_ring, pool_blocks, group_sizes):
+    model, ring, before, allocations = cpu_ring(pool_blocks=pool_blocks)
+    assert ring._total_bytes == 513
+    stride = 768
+    assert allocations == [(count - 1) * stride + ring._total_bytes for count in group_sizes]
+    assert all(torch.equal(model.state_dict()[name], value) for name, value in before.items())
+
+    flats = [ring.cpu_flat[index] for index in ring.stream_idx]
+    cursor = 0
+    for count in group_sizes:
+        group = flats[cursor : cursor + count]
+        storage = group[0].untyped_storage().data_ptr()
+        assert [flat.untyped_storage().data_ptr() for flat in group] == [storage] * count
+        assert [flat.storage_offset() for flat in group] == [stride * i for i in range(count)]
+        for flat in group:
+            for view, (offset, _, dtype, _) in zip(ring._views(flat), ring._layout):
+                assert view.data_ptr() == storage + flat.storage_offset() + offset
+                assert view.storage_offset() * torch.empty((), dtype=dtype).element_size() == flat.storage_offset() + offset
+        cursor += count
+    assert len({flat.untyped_storage().data_ptr() for flat in flats}) == len(group_sizes)
+
+    other = flats[1].clone()
+    flats[0].fill_(17)
+    assert torch.equal(flats[1], other)
+
+
+def test_h3_size_groups_46_masters_into_four_elevens_and_a_pair(cpu_ring):
+    _, ring, _, allocations = cpu_ring(pool_blocks=11, num_blocks=50, blocks_to_swap=44, ring_size=2)
+    assert ring.S == 46
+    assert allocations == [10 * 768 + 513] * 4 + [768 + 513]
+
+
+@pytest.mark.parametrize("pool_blocks", [1, 3])
+def test_reprepare_keeps_or_rebuilds_masters_without_losing_updates(cpu_ring, pool_blocks):
+    model, ring, _, allocations = cpu_ring(pool_blocks=pool_blocks)
+    parameter_ids = [id(parameter) for parameter in model.parameters()]
+    original_allocations = list(allocations)
+    originals = {i: flat.data_ptr() for i, flat in ring.cpu_flat.items()}
+    ring.prepare_block_devices_before_forward(model.blocks)
+    assert allocations == original_allocations
+    assert {i: flat.data_ptr() for i, flat in ring.cpu_flat.items()} == originals
+
+    with torch.no_grad():
+        model.blocks[ring.in_slot[0]].weight.add_(13)
+    dirty = {name: value.clone() for name, value in model.state_dict().items()}
+    ring.offload_to_cpu(model.blocks)
+    assert all(torch.equal(model.state_dict()[name], value) for name, value in dirty.items())
+    with torch.no_grad():
+        for block in model.blocks:
+            block.weight.add_(5)
+            block.bias.mul_(2)
+            block.tail.add_(1)
+    updated = {name: value.clone() for name, value in model.state_dict().items()}
+    ring.prepare_block_devices_before_forward(model.blocks)
+    assert allocations == original_allocations * (1 if pool_blocks > 1 else 2)
+    if pool_blocks > 1:
+        assert {i: flat.data_ptr() for i, flat in ring.cpu_flat.items()} == originals
+    assert [id(parameter) for parameter in model.parameters()] == parameter_ids
+    assert all(torch.equal(model.state_dict()[name], value) for name, value in updated.items())
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["parameter_data", "buffer", "parameter_identity", "module", "storage_offset", "stride", "neg_view"],
+)
+def test_changed_binding_rebuilds_pool_and_preserves_current_values(cpu_ring, change):
+    model, ring, _, allocations = cpu_ring(pool_blocks=3)
+    ring.offload_to_cpu(model.blocks)
+    initial_allocations = list(allocations)
+    block_index = ring.stream_idx[1]
+    block = model.blocks[block_index]
+    with torch.no_grad():
+        if change == "parameter_data":
+            block.weight.data = block.weight.detach().clone().add_(17)
+        elif change == "buffer":
+            block.tail = block.tail.clone().add_(17)
+        elif change == "parameter_identity":
+            block.weight = torch.nn.Parameter(block.weight.detach().clone().add_(17))
+        elif change == "module":
+            model.blocks[block_index] = Block(27)
+        elif change == "storage_offset":
+            # Same allocation and dtype, but another block's distinct region.
+            block.weight.data = ring._views(ring.cpu_flat[ring.stream_idx[2]])[0]
+        elif change == "stride":
+            flat = ring.cpu_flat[block_index]
+            strided = flat[:10].view(torch.bfloat16)[::2]
+            strided.copy_(torch.tensor([10, 20, 30], dtype=torch.bfloat16))
+            block.weight.data = strided
+        else:
+            block.bias.data = block.bias.data._neg_view()
+    expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    parameter_ids = [id(parameter) for parameter in model.parameters()]
+    ring.prepare_block_devices_before_forward(model.blocks)
+    assert allocations == initial_allocations * 2
+    assert [id(parameter) for parameter in model.parameters()] == parameter_ids
+    assert all(torch.equal(model.state_dict()[name], value) for name, value in expected.items())
+
+
+def test_reuse_survives_repeated_full_evacuations(cpu_ring):
+    model, ring, _, allocations = cpu_ring(pool_blocks=3)
+    before = list(allocations)
+    original_masters = {i: flat.data_ptr() for i, flat in ring.cpu_flat.items()}
+    for _ in range(3):
+        with torch.no_grad():
+            model.blocks[ring.in_slot[0]].weight.add_(4)
+        expected = {name: value.clone() for name, value in model.state_dict().items()}
+        ring.offload_to_cpu(model.blocks)
+        ring.offload_to_cpu(model.blocks)
+        ring.prepare_block_devices_before_forward(model.blocks)
+        assert allocations == before
+        assert {i: flat.data_ptr() for i, flat in ring.cpu_flat.items()} == original_masters
+        assert all(torch.equal(model.state_dict()[name], value) for name, value in expected.items())
+
+
+def test_cpu_conversion_rebinding_is_detected_before_reuse(cpu_ring, monkeypatch):
+    model, ring, _, allocations = cpu_ring(pool_blocks=3)
+    ring.offload_to_cpu(model.blocks)
+    initial_allocations = list(allocations)
+    block = model.blocks[ring.stream_idx[1]]
+    original_to = block.to
+    calls = []
+
+    def convert(*args, **kwargs):
+        calls.append(args)
+        result = original_to(*args, **kwargs)
+        block.bias.data = block.bias.detach().clone().add_(9)
+        return result
+
+    monkeypatch.setattr(block, "to", convert)
+    expected = {name: value.clone() for name, value in model.state_dict().items()}
+    expected[f"blocks.{ring.stream_idx[1]}.bias"].add_(9)
+    ring.prepare_block_devices_before_forward(model.blocks)
+    assert len(calls) == 1
+    assert allocations == initial_allocations * 2
+    assert all(torch.equal(model.state_dict()[name], value) for name, value in expected.items())
+
+
+def test_changed_layout_still_rejected_after_evacuating(cpu_ring):
+    model, ring, _, _ = cpu_ring(pool_blocks=3)
+    ring.offload_to_cpu(model.blocks)
+    model.blocks[ring.stream_idx[1]].bias = torch.nn.Parameter(torch.ones(4))
+    with pytest.raises(ValueError, match="incompatible with the trainable ring layout"):
+        ring.prepare_block_devices_before_forward(model.blocks)
+
+
+@pytest.mark.parametrize("writer", [mem_eff_save_file, save_file])
+def test_both_checkpoint_writers_roundtrip_disjoint_pooled_views(cpu_ring, tmp_path, writer):
+    model, ring, _, _ = cpu_ring(pool_blocks=3)
+    owners = ring.checkpoint_to_cpu()
+    expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    path = tmp_path / "weights.safetensors"
+    writer(model.state_dict(), str(path))
+    loaded = load_file(str(path))
+    assert loaded.keys() == expected.keys()
+    assert all(torch.equal(loaded[name], value) for name, value in expected.items())
+    with torch.no_grad():
+        for name, target in model.state_dict().items():
+            target.zero_()
+            target.copy_(loaded[name])
+    ring.checkpoint_restore_devices(owners)
+    assert all(torch.equal(model.state_dict()[name], value) for name, value in expected.items())
+
+
+def test_dense_state_hooks_restore_pooled_masters_from_mmap(cpu_ring, tmp_path):
+    transformer, ring, _, _ = cpu_ring(pool_blocks=3)
+    network = SimpleNamespace(transformer=transformer)
+    accelerator = SimpleNamespace(unwrap_model=lambda model: model, is_main_process=True)
+    optimizer = torch.optim.SGD(transformer.parameters(), lr=0.1)
+    hooks = DenseStateHooks(accelerator, network, optimizer)
+    expected = {name: tensor.clone() for name, tensor in logical_state(transformer).items()}
+    hooks.save([network], [logical_state(transformer)], str(tmp_path))
+    hooks.complete_pending_state()
+    with torch.no_grad():
+        for tensor in logical_state(transformer).values():
+            tensor.zero_()
+    hooks.load([network], str(tmp_path))
+    assert ring.in_slot == [ring.stream_idx[0]]
+    assert all(torch.equal(logical_state(transformer)[name], value) for name, value in expected.items())
+
+
+def test_pool_size_requires_trainable_ring_and_positive_count():
+    args = SimpleNamespace(block_swap_pin_pool_blocks=0)
+    with pytest.raises(ValueError, match="must be >= 1"):
+        BlockSwapConfig.from_args(args, torch.device("cpu"), supports_backward=True)
+    args.block_swap_pin_pool_blocks = 3
+    with pytest.raises(ValueError, match="requires --block_swap_trainable_ring"):
+        BlockSwapConfig.from_args(args, torch.device("cpu"), supports_backward=True)
+
+
+@pytest.mark.parametrize("mem_eff", [True, False])
+def test_h3_entry_weight_writer_uses_pooled_views(cpu_ring, tmp_path, mem_eff):
+    from musubi_tuner.minimax_h3_train import MiniMaxH3FullFinetuneModule
+
+    transformer, _, _, _ = cpu_ring(pool_blocks=3)
+    model = MiniMaxH3FullFinetuneModule(transformer, mem_eff_save=mem_eff)
+    expected = {name: tensor.clone() for name, tensor in transformer.state_dict().items()}
+    path = tmp_path / "h3.safetensors"
+    model.save_weights(str(path), None, None)
+    loaded = load_file(str(path))
+    assert loaded.keys() == expected.keys()
+    assert all(torch.equal(loaded[name], value) for name, value in expected.items())
+
+
+def test_h3_entry_parser_and_validation(monkeypatch):
+    from musubi_tuner.minimax_h3_train import MiniMaxH3Trainer, create_parser
+
+    parser = create_parser()
+    default = parser.parse_args(["--sdpa"])
+    assert default.block_swap_pin_pool_blocks == 1
+    args = parser.parse_args(
+        [
+            "--sdpa",
+            "--blocks_to_swap",
+            "4",
+            "--block_swap_trainable_ring",
+            "--use_pinned_memory_for_block_swap",
+            "--block_swap_pin_pool_blocks",
+            "11",
+        ]
+    )
+    MiniMaxH3Trainer()._validate_full_finetune_args(args)
+    config = BlockSwapConfig.from_args(args, torch.device("cuda"), supports_backward=True)
+    assert config.pin_pool_blocks == 11
+    monkeypatch.setattr("musubi_tuner.modules.custom_offloading_utils.TrainableBlockRingOffloader", lambda *args, **kwargs: kwargs)
+    assert create_offloader("test", [], 50, 44, config)["pin_pool_blocks"] == 11
+    args.block_swap_trainable_ring = False
+    with pytest.raises(ValueError, match="requires --block_swap_trainable_ring"):
+        MiniMaxH3Trainer()._validate_full_finetune_args(args)
+    args.block_swap_pin_pool_blocks = 0
+    with pytest.raises(ValueError, match="must be >= 1"):
+        MiniMaxH3Trainer()._validate_full_finetune_args(args)

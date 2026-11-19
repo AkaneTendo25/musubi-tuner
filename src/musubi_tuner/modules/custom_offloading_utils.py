@@ -111,6 +111,7 @@ class BlockSwapConfig:
     granularity: str = "block"  # (h2d_only) transfer packed blocks or individual frozen Linear layers
     trainable_ring: bool = False  # dense FFT: coalesced bidirectional ring with optimizer writeback
     debug: bool = False
+    pin_pool_blocks: int = 1  # trainable ring: CPU masters per pinned allocation
 
     @classmethod
     def from_args(cls, args, device: torch.device, supports_backward: bool) -> BlockSwapConfig:
@@ -141,6 +142,11 @@ class BlockSwapConfig:
         if granularity == "layer" and not h2d_only:
             raise ValueError("--block_swap_granularity layer requires --block_swap_h2d_only")
         trainable_ring = bool(getattr(args, "block_swap_trainable_ring", False))
+        pin_pool_blocks = getattr(args, "block_swap_pin_pool_blocks", 1)
+        if pin_pool_blocks < 1:
+            raise ValueError("--block_swap_pin_pool_blocks must be >= 1")
+        if pin_pool_blocks > 1 and not trainable_ring:
+            raise ValueError("--block_swap_pin_pool_blocks requires --block_swap_trainable_ring")
         if trainable_ring:
             if h2d_only:
                 raise ValueError("--block_swap_trainable_ring cannot be combined with --block_swap_h2d_only")
@@ -161,6 +167,7 @@ class BlockSwapConfig:
             ring_size=ring_size,
             granularity=granularity,
             trainable_ring=trainable_ring,
+            pin_pool_blocks=pin_pool_blocks,
         )
 
 
@@ -181,6 +188,7 @@ def create_offloader(block_type: str, blocks: list[nn.Module], num_blocks: int, 
             ring_size=config.ring_size,
             use_pinned_memory=config.use_pinned_memory,
             debug=config.debug,
+            pin_pool_blocks=config.pin_pool_blocks,
         )
     if config.h2d_only:
         if config.granularity == "layer":
@@ -606,7 +614,10 @@ class TrainableBlockRingOffloader:
         ring_size: int = 2,
         use_pinned_memory: bool = True,
         debug: bool = False,
+        pin_pool_blocks: int = 1,
     ) -> None:
+        if pin_pool_blocks < 1:
+            raise ValueError("pin_pool_blocks must be >= 1")
         if device.type != "cuda":
             raise ValueError("trainable block ring requires CUDA")
         if not supports_backward:
@@ -625,6 +636,7 @@ class TrainableBlockRingOffloader:
         self.forward_only = False
         self.recompute_requires_wait = True
         self.debug = debug
+        self.pin_pool_blocks = pin_pool_blocks
         self.B = min(max(1, ring_size), num_blocks - blocks_to_swap)
         stream_count = min(num_blocks, blocks_to_swap + self.B)
         self.stream_idx = list(range(num_blocks - stream_count, num_blocks))
@@ -642,6 +654,7 @@ class TrainableBlockRingOffloader:
         self._layout: list[tuple[int, int, torch.dtype, torch.Size]] | None = None
         self._total_bytes = 0
         self._prepared = False
+        self._reuse_offloaded_masters = False
         self._phase = "forward"
         self._last_wait_rank: int | None = None
 
@@ -684,6 +697,44 @@ class TrainableBlockRingOffloader:
                 parameter.data = view
             else:
                 module._buffers[name] = view
+
+    def _masters_still_bound(self, blocks: list[nn.Module]) -> bool:
+        if self._layout is None or len(blocks) != self.num_blocks:
+            return False
+        if set(self.cpu_flat) != set(self.stream_idx) or set(self._entries) != set(self.stream_idx):
+            return False
+        for block_idx in self.stream_idx:
+            flat = self.cpu_flat[block_idx]
+            if (
+                flat.device.type != "cpu"
+                or flat.layout != torch.strided
+                or flat.dtype != torch.uint8
+                or flat.ndim != 1
+                or not flat.is_contiguous()
+                or flat.numel() != self._total_bytes
+            ):
+                return False
+            current = self._block_tensors(blocks[block_idx])
+            recorded = self._entries[block_idx]
+            views = self._views(flat)
+            if len(current) != len(recorded) or len(current) != len(views):
+                return False
+            for (module, name, parameter, tensor), (old_module, old_name, old_parameter), view in zip(current, recorded, views):
+                if module is not old_module or name != old_name or parameter is not old_parameter:
+                    return False
+                if (
+                    tensor.device.type != "cpu"
+                    or tensor.layout != torch.strided
+                    or tensor.dtype != view.dtype
+                    or tensor.shape != view.shape
+                    or tensor.stride() != view.stride()
+                    or tensor.storage_offset() != view.storage_offset()
+                    or tensor.is_conj() != view.is_conj()
+                    or tensor.is_neg() != view.is_neg()
+                    or tensor.untyped_storage()._cdata != view.untyped_storage()._cdata
+                ):
+                    return False
+        return True
 
     def _evict(self, slot: int, *, writeback: bool, retain_owner: bool = False) -> None:
         block_idx = self.in_slot[slot]
@@ -729,15 +780,29 @@ class TrainableBlockRingOffloader:
             return
 
         stream_set = set(self.stream_idx)
-        self.cpu_flat.clear()
-        self._entries.clear()
-        self._layout = None
+        try_reuse = self.pin_pool_blocks > 1 and self._reuse_offloaded_masters and len(blocks) == self.num_blocks
+        if try_reuse:
+            # Match the regular prepare's CPU conversion before checking bindings.
+            for block_idx in self.stream_idx:
+                blocks[block_idx].to("cpu")
+        reuse = try_reuse and self._masters_still_bound(blocks)
+        self._reuse_offloaded_masters = False
+        if not reuse:
+            self.cpu_flat.clear()
+            self._entries.clear()
+            self._layout = None
+        pool = None
+        stride = 0
         for block_idx, block in enumerate(blocks):
             if block_idx not in stream_set:
                 block.to(self.device)
                 continue
 
-            block.to("cpu")
+            if reuse:
+                self._bind(block_idx, self.cpu_flat[block_idx])
+                continue
+            if not try_reuse:
+                block.to("cpu")
             entries = self._block_tensors(block)
             tensors = [entry[3] for entry in entries]
             layout, total_bytes = self._make_layout(tensors)
@@ -749,12 +814,24 @@ class TrainableBlockRingOffloader:
             ]:
                 raise ValueError(f"{self.block_type} block {block_idx} is incompatible with the trainable ring layout")
 
-            flat = torch.empty(self._total_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+            if self.pin_pool_blocks == 1:
+                flat = torch.empty(self._total_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+            else:
+                rank = self.rank[block_idx]
+                pool_offset = rank % self.pin_pool_blocks
+                if pool_offset == 0:
+                    stride = (self._total_bytes + 255) // 256 * 256
+                    count = min(self.pin_pool_blocks, self.S - rank)
+                    pool = torch.empty((count - 1) * stride + self._total_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+                start = pool_offset * stride
+                flat = pool[start : start + self._total_bytes]
             for source, target in zip(tensors, self._views(flat)):
                 target.copy_(source)
             self._entries[block_idx] = [(module, name, parameter) for module, name, parameter, _ in entries]
             self.cpu_flat[block_idx] = flat
             self._bind(block_idx, flat)
+            if tensors:
+                del source, target
 
         self.ring_flat = [torch.empty(self._total_bytes, dtype=torch.uint8, device=self.device) for _ in range(self.B)]
         self.in_slot = [None] * self.B
@@ -866,6 +943,7 @@ class TrainableBlockRingOffloader:
             block.to("cpu")
         self.ring_flat.clear()
         self.load_event.clear()
+        self._reuse_offloaded_masters = self.pin_pool_blocks > 1 and (self._prepared or self._reuse_offloaded_masters)
         self._prepared = False
         self._phase = "forward"
         self._last_wait_rank = None

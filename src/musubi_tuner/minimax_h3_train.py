@@ -227,6 +227,11 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 )
         if args.block_swap_trainable_ring and not (args.blocks_to_swap or 0):
             raise ValueError("--block_swap_trainable_ring requires --blocks_to_swap")
+        pin_pool_blocks = getattr(args, "block_swap_pin_pool_blocks", 1)
+        if pin_pool_blocks < 1:
+            raise ValueError("--block_swap_pin_pool_blocks must be >= 1")
+        if pin_pool_blocks > 1 and not args.block_swap_trainable_ring:
+            raise ValueError("--block_swap_pin_pool_blocks requires --block_swap_trainable_ring")
         # Syntax only; block bounds and pattern matches need the loaded model.
         if args.h3_freeze_blocks:
             parse_block_spec(args.h3_freeze_blocks)
@@ -487,6 +492,12 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--block_swap_trainable_ring",
         action="store_true",
         help="stream trainable blocks through a coalesced pinned-memory GPU ring; requires fused backward",
+    )
+    parser.add_argument(
+        "--block_swap_pin_pool_blocks",
+        type=int,
+        default=1,
+        help="group this many trainable-ring CPU masters per pinned allocation (default: 1)",
     )
     parser.add_argument(
         "--h3_freeze_blocks",
