@@ -745,6 +745,8 @@ class MiniMaxH3FeedForward(nn.Module):
         # Set by ``MiniMaxH3Transformer.set_checkpoint_keep("mlp")``; gates the
         # region ``install_mlp_region`` wraps around the input projection.
         self.checkpoint_keep_mlp = False
+        # Plain Python state only: the Linear modules and their parameters stay unchanged.
+        self._quartet2_engine = None
 
     def install_mlp_region(self) -> None:
         """Wrap the input projection's own ``forward`` in the ``mlp`` checkpoint region, once.
@@ -779,7 +781,50 @@ class MiniMaxH3FeedForward(nn.Module):
                 activated = F.silu(gate) * value
         return self.fc2(activated)
 
+    def _forward_quartet2(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.chunk_rows or self.checkpoint_keep_mlp:
+            raise RuntimeError("Quartet-II FFN cannot use chunking or checkpoint keep=mlp")
+        if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.fc1.in_features:
+            raise ValueError("Quartet-II FFN received an incompatible input shape")
+        device_type = hidden_states.device.type
+        if device_type not in ("cpu", "cuda"):
+            raise RuntimeError("Quartet-II FFN requires CUDA")
+        autocast = torch.is_autocast_enabled(device_type)
+        if autocast and torch.get_autocast_dtype(device_type) != torch.bfloat16:
+            raise RuntimeError("Quartet-II FFN requires BF16 autocast")
+        if hidden_states.dtype == torch.float32:
+            if not autocast:
+                raise RuntimeError("Quartet-II FFN accepts FP32 inputs only under BF16 autocast")
+            hidden_bf16 = hidden_states.to(torch.bfloat16)
+        elif hidden_states.dtype == torch.bfloat16:
+            hidden_bf16 = hidden_states
+        else:
+            raise RuntimeError("Quartet-II FFN requires BF16 input, or FP32 with BF16 autocast")
+
+        # These are the only activation materializations: one contiguous flatten,
+        # one whole-FFN row pad, and a contiguous FC2 input if necessary.
+        flat = hidden_bf16.contiguous().view(-1, self.fc1.in_features)
+        rows = flat.shape[0]
+        if rows == 0:
+            raise ValueError("Quartet-II FFN does not support zero rows")
+        padding = (-rows) % 128
+        if padding:
+            flat = F.pad(flat, (0, 0, 0, padding))
+        projected = self._quartet2_engine.project(flat, self.fc1.weight, 0)
+        with h3_profile_scope("h3.swiglu"):
+            activated = None
+            if self.fused_swiglu and not torch.compiler.is_compiling():
+                activated = try_fused_swiglu(projected)
+            if activated is None:
+                gate, value = projected.chunk(2, dim=-1)
+                activated = F.silu(gate) * value
+        output = self._quartet2_engine.project(activated.contiguous(), self.fc2.weight, 1)
+        return output[:rows].reshape(*hidden_states.shape[:-1], self.fc2.out_features)
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # Inference and no-grad teacher arms retain the ordinary BF16 path.
+        if self._quartet2_engine is not None and self.training and torch.is_grad_enabled():
+            return self._forward_quartet2(hidden_states)
         if self.chunk_rows <= 0 or hidden_states.shape[-2] <= self.chunk_rows:
             return self._forward_rows(hidden_states)
         return torch.cat(
@@ -1027,6 +1072,7 @@ class MiniMaxH3Transformer(nn.Module):
         self.reference_sparse_config: H3ReferenceSparseConfig | None = None
         self.reference_sparse_router: H3UniversalSparseRouter | None = None
         self._refiner_cache: tuple[torch.Tensor, int, torch.dtype | None, torch.Tensor] | None = None
+        self._quartet2_engine = None
 
     def enable_reference_sparse_attention(
         self,
@@ -1126,6 +1172,8 @@ class MiniMaxH3Transformer(nn.Module):
         before; only activations change.
         """
         keep = validate_checkpoint_keep(keep)
+        if keep == "mlp" and self._quartet2_engine is not None:
+            raise ValueError("Quartet-II FFN cannot use checkpoint keep=mlp")
         attention_modes = {
             module.attention_mode for block in self.blocks for module in block.modules() if isinstance(module, MiniMaxH3Attention)
         }
@@ -1269,9 +1317,21 @@ class MiniMaxH3Transformer(nn.Module):
             if isinstance(module, MiniMaxH3FeedForward):
                 module.fused_swiglu = True
 
+    def enable_quartet2_ffn(self, backend) -> None:
+        """Install the training projection on main-block FFNs only."""
+        if self._quartet2_engine is not None:
+            raise ValueError("Quartet-II FFN is already enabled")
+        if self.checkpoint_keep == "mlp":
+            raise ValueError("Quartet-II FFN cannot use checkpoint keep=mlp")
+        from musubi_tuner.minimax_h3.quartet2_ffn import install_quartet2_ffns
+
+        self._quartet2_engine = install_quartet2_ffns([block.mlp for block in self.blocks], backend)
+
     def set_swiglu_chunk_rows(self, rows: int) -> None:
         if rows < 0:
             raise ValueError("H3 SwiGLU chunk rows must be non-negative")
+        if rows and self._quartet2_engine is not None:
+            raise ValueError("Quartet-II FFN cannot use chunked feed-forward layers")
         for block in self.blocks:
             block.mlp.chunk_rows = rows
 
@@ -1459,6 +1519,13 @@ class MiniMaxH3Transformer(nn.Module):
             self.offloader.set_forward_only(False)
             self.prepare_block_swap_before_forward()
 
+    def _quartet2_block_scope(self, token: tuple[int, int, int] | None):
+        if token is None:
+            return nullcontext()
+        if self._quartet2_engine is None:
+            raise RuntimeError("Quartet-II block token without an engine")
+        return self._quartet2_engine.block_scope(token)
+
     def _checkpointed_block(
         self,
         block: MiniMaxH3TransformerBlock,
@@ -1469,6 +1536,7 @@ class MiniMaxH3Transformer(nn.Module):
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         reference_sparse_layout: H3ReferenceSparseLayout | None,
+        quartet_token: tuple[int, int, int] | None,
     ) -> torch.Tensor:
         # This invocation (including a fused arm) owns its cache. The closure
         # outlives forward until backward/graph disposal, independently of ring slots.
@@ -1481,7 +1549,7 @@ class MiniMaxH3Transformer(nn.Module):
             if self.blocks_to_swap and getattr(self.offloader, "recompute_requires_wait", False):
                 self.offloader.wait_for_block(block_index)
             block.attn.reference_sparse_layout = reference_sparse_layout
-            with attention_cache_context(cache):
+            with self._quartet2_block_scope(quartet_token), attention_cache_context(cache):
                 return block(value, timestep_embedding, adaln_indices, rotary_emb, attention_mask)
 
         if self.activation_cpu_offloading:
@@ -1524,7 +1592,13 @@ class MiniMaxH3Transformer(nn.Module):
             return block_index in self._swapped_block_set()
         return block_index >= self._checkpoint_start
 
-    def _run_block(self, block: MiniMaxH3TransformerBlock, block_index: int, state: MiniMaxH3PackedState) -> torch.Tensor:
+    def _run_block(
+        self,
+        block: MiniMaxH3TransformerBlock,
+        block_index: int,
+        state: MiniMaxH3PackedState,
+        quartet_token: tuple[int, int, int] | None = None,
+    ) -> torch.Tensor:
         """One block applied to one packed sequence, checkpointed or not.
 
         The checkpoint decision reads ``torch.is_grad_enabled()``, which is what
@@ -1541,15 +1615,17 @@ class MiniMaxH3Transformer(nn.Module):
                 state.rotary_emb,
                 state.attention_mask,
                 state.reference_sparse_layout,
+                quartet_token,
             )
         block.attn.reference_sparse_layout = state.reference_sparse_layout
-        return block(
-            state.hidden_states,
-            state.timestep_embedding,
-            state.adaln_indices,
-            state.rotary_emb,
-            state.attention_mask,
-        )
+        with self._quartet2_block_scope(quartet_token):
+            return block(
+                state.hidden_states,
+                state.timestep_embedding,
+                state.adaln_indices,
+                state.rotary_emb,
+                state.attention_mask,
+            )
 
     def _finalize(self, state: MiniMaxH3PackedState) -> MiniMaxH3TransformerOutput:
         hidden_states = state.hidden_states
@@ -1626,12 +1702,14 @@ class MiniMaxH3Transformer(nn.Module):
         # such an arm registers no backward node and fires no hook.
         note_backward_arm = self._begin_backward_arms()
         self._begin_checkpoint_pass()
+        quartet_call = self._quartet2_engine.next_invocation() if self._quartet2_engine is not None and self.training else None
         for block_index, block in enumerate(self.blocks):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(block_index)
-            for state, context in zip(states, contexts):
+            for arm_index, (state, context) in enumerate(zip(states, contexts)):
                 with context():
-                    hidden_states = self._run_block(block, block_index, state)
+                    token = None if quartet_call is None else (quartet_call, block_index, arm_index)
+                    hidden_states = self._run_block(block, block_index, state, token)
                     if note_backward_arm is not None and hidden_states.requires_grad:
                         note_backward_arm(block_index)
                     state.hidden_states = hidden_states
@@ -1679,10 +1757,12 @@ class MiniMaxH3Transformer(nn.Module):
             self.reusable_activation_offloader.begin_forward()
         note_backward_arm = self._begin_backward_arms()
         self._begin_checkpoint_pass()
+        quartet_call = self._quartet2_engine.next_invocation() if self._quartet2_engine is not None and self.training else None
         for block_index, block in enumerate(self.blocks):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(block_index)
-            state.hidden_states = self._run_block(block, block_index, state)
+            token = None if quartet_call is None else (quartet_call, block_index, 0)
+            state.hidden_states = self._run_block(block, block_index, state, token)
             if note_backward_arm is not None and state.hidden_states.requires_grad:
                 note_backward_arm(block_index)
             if self.blocks_to_swap:

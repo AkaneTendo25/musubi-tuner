@@ -4487,6 +4487,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError("--h3_reamplify_scale is supported only for stock LoRA training")
 
     def handle_model_specific_args(self, args: argparse.Namespace):
+        if getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4":
+            raise ValueError("--h3_quartet2_backward supports nvfp4 only")
+        if getattr(args, "h3_quartet2_bf16_tail", 0) != 0 and not getattr(args, "h3_quartet2_ffn", False):
+            raise ValueError("--h3_quartet2_bf16_tail requires --h3_quartet2_ffn")
+        if getattr(args, "h3_quartet2_ffn", False) and not callable(getattr(self, "_validate_full_finetune_args", None)):
+            raise ValueError("--h3_quartet2_ffn supports BF16 full fine-tuning only, not LoRA")
         if getattr(args, "resume_as_new_shard", False) and not args.resume:
             raise ValueError("--resume_as_new_shard requires --resume")
         self._validate_repair_args(args)
@@ -13295,6 +13301,27 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "on by default when Triton is available, unsupported cases fall back safely and compiled blocks use "
             "their Inductor path"
         ),
+    )
+    parser.add_argument(
+        "--h3_quartet2_ffn",
+        action="store_true",
+        help=(
+            "experimental BF16 full-fine-tuning main-block FFN projections; requires a separately supplied "
+            "compatible native Quartet-II/FlashInfer cuDNN NVFP4 build and supported GPU"
+        ),
+    )
+    parser.add_argument(
+        "--h3_quartet2_backward",
+        choices=("nvfp4",),
+        default="nvfp4",
+        help="native Quartet-II backward precision",
+    )
+    parser.add_argument(
+        "--h3_quartet2_bf16_tail",
+        type=int,
+        default=0,
+        metavar="N",
+        help="use BF16 FFNs for the last N main blocks with --h3_quartet2_ffn",
     )
     parser.add_argument(
         "--no_h3_fused_swiglu",

@@ -150,6 +150,14 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         return not getattr(args, "skip_final_save", False)
 
     def _validate_full_finetune_args(self, args: argparse.Namespace) -> None:
+        if (
+            getattr(args, "h3_quartet2_ffn", False)
+            or getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4"
+            or getattr(args, "h3_quartet2_bf16_tail", 0) != 0
+        ):
+            from musubi_tuner.minimax_h3.quartet2_ffn import validate_quartet2_training_args
+
+            validate_quartet2_training_args(args)
         if args.mixed_precision != "bf16" or not args.full_bf16:
             raise ValueError("MiniMax H3 full fine-tuning requires --mixed_precision bf16 and --full_bf16")
         if args.full_fp16:
@@ -269,6 +277,13 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         accelerator = result[0]
         if accelerator.num_processes != 1:
             raise ValueError("MiniMax H3 block-swapped full fine-tuning currently supports one process/GPU")
+        if getattr(args, "h3_quartet2_ffn", False):
+            from musubi_tuner.minimax_h3.quartet2_ffn import load_quartet2_backend
+
+            # This runs before transformer loading and never installs a fallback.
+            self._quartet2_backend = load_quartet2_backend(
+                accelerator.device, backward=getattr(args, "h3_quartet2_backward", "nvfp4")
+            )
         return result
 
     def _build_network(self, args, accelerator, transformer, vae, weight_dtype):
@@ -293,6 +308,20 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 frozen_elements / 1e9,
                 trainable / 1e9,
             )
+        if getattr(args, "h3_quartet2_ffn", False):
+            backend = getattr(self, "_quartet2_backend", None)
+            if backend is None:
+                raise RuntimeError("Quartet-II native preflight was not run before model loading")
+            from musubi_tuner.minimax_h3.quartet2_ffn import (
+                select_quartet2_bf16_tail,
+                validate_quartet2_bf16_tail,
+            )
+
+            bf16_tail = getattr(args, "h3_quartet2_bf16_tail", 0)
+            validate_quartet2_bf16_tail(bf16_tail, len(transformer.blocks))
+            transformer.enable_quartet2_ffn(backend)
+            if bf16_tail:
+                select_quartet2_bf16_tail(transformer, bf16_tail)
         self._adaln_reduced = getattr(transformer, TABLE_KEY, None) is not None
         if self._adaln_reduced:
             reduced = [p for n, p in transformer.named_parameters() if ADALN_INFIX in n and p.requires_grad]
@@ -405,8 +434,21 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
 
     def _register_hooks_and_resume(self, args, accelerator, network):
         from musubi_tuner.training.h3_dense_state import register_dense_state_hooks
+        from musubi_tuner.minimax_h3.quartet2_ffn import register_quartet2_resume_precheck
 
+        quartet_enabled = bool(getattr(args, "h3_quartet2_ffn", False))
+        self._quartet2_resume_precheck = register_quartet2_resume_precheck(accelerator, network, quartet_enabled)
         self._dense_state_hooks = register_dense_state_hooks(accelerator, network, self._dense_optimizer)
+        if quartet_enabled:
+            from musubi_tuner.minimax_h3.quartet2_ffn import register_quartet2_state_hooks
+
+            self._quartet2_state_hooks = register_quartet2_state_hooks(
+                accelerator, network, resume_precheck=self._quartet2_resume_precheck
+            )
+        else:
+            from musubi_tuner.minimax_h3.quartet2_ffn import register_quartet2_disabled_state_hooks
+
+            self._quartet2_state_hooks = register_quartet2_disabled_state_hooks(accelerator, network)
         return super()._register_hooks_and_resume(args, accelerator, network)
 
     @staticmethod
@@ -462,6 +504,11 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 "ss_fused_backward_pass": str(args.fused_backward_pass),
                 "ss_adafactor_triton": str(args.adafactor_triton),
                 "ss_block_swap_trainable_ring": str(args.block_swap_trainable_ring),
+                "ss_h3_quartet2_ffn": str(bool(getattr(args, "h3_quartet2_ffn", False))),
+                "ss_h3_quartet2_backward": (
+                    getattr(args, "h3_quartet2_backward", "nvfp4") if getattr(args, "h3_quartet2_ffn", False) else "disabled"
+                ),
+                "ss_h3_quartet2_bf16_tail": str(getattr(args, "h3_quartet2_bf16_tail", 0)),
             }
         )
         if args.h3_freeze_blocks:

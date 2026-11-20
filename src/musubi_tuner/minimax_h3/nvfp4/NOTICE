@@ -1,0 +1,42 @@
+musubi-tuner self-contained NVFP4 runtime (h3-tuner)
+===================================================
+
+This directory contains a vendored, self-contained port of the native NVFP4
+quantization kernels from Quartet-II:
+
+    https://github.com/IST-DASLab/Quartet-II
+    commit 5f2a47e8f464b17ef4b1cac78db8d14edd1f3f7d
+    license: Apache-2.0 (see LICENSE in this directory)
+    upstream copyright: (c) 2025-2026, IST Austria, developed by Erik Schultheis
+
+The CUDA sources under csrc/ carry the h3-tuner "current-stream" port applied
+(explicit cudaStream_t plumbing; see .artifacts/quartet2-20261114/
+STREAM_PORT_MANIFEST.json for the exact upstream->port hashes). Device kernel
+code is byte-identical to the audited port; no numerical recipe was changed.
+
+Modifications relative to upstream:
+  * csrc/binding.cpp (nanobind/DLPack) replaced by csrc/h3nvfp4_abi.cu, a small
+    extern "C" ABI taking raw device pointers plus the caller's current CUDA
+    stream.
+  * python/quartet2/{linear,quant,rht,_native}.py merged into the vendored
+    {linear,quant,_native,_build}.py modules in this directory:
+      - FlashInfer mm_fp4 replaced by torch.nn.functional.scaled_mm
+        (E2M1 packed + E4M3 BlockWise1x16 scales, SWIZZLE_32_4_4, BF16 out);
+      - scipy.linalg.hadamard replaced by a pure-torch Sylvester construction;
+      - nvtx annotations removed (plain code paths);
+      - nanobind/DLPack dispatch replaced by ctypes + record_stream;
+      - the nanobind argument checks are restored as explicit validation in
+        the custom ops (device/dtype/dims/contiguity/output and scratch
+        capacities, scalar tensor shape, global_scale/amax non-aliasing);
+      - stochastic-rounding seeds are validated int64 values passed by value
+        instead of a host-dereferenced CPU tensor pointer; a missing seed is
+        still drawn once on the CPU default generator;
+      - custom ops are registered under the isolated "h3nvfp4::" namespace so
+        this copy can coexist with an installed quartet2 package;
+      - the bound entry points are four_six_fp4, rtn_fp4, eden_fp4,
+        transform_rht128_eden and rht128_requant; eden_fp4 is bound but not
+        reachable from the H3 recipe (no caller selects NVFP4QuantMode.EDEN).
+  * python/quartet2/pseudoquant.py and the transform_128/transform_rht128/
+    group_transform_128_eden/dequant_tp_had_quant host bindings plus the
+    quant_had_eden/dequant_tp_had_eden python helpers are not vendored: they
+    are not reachable from the H3 forward/backward recipe.
