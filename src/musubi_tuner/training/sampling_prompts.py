@@ -146,3 +146,21 @@ def should_sample_images(args, steps, epoch=None):
         if not should_sample_by_steps and not should_sample_by_epochs:
             return False
     return True
+
+
+class SampleEventDeduplicator:
+    """Suppress duplicate samples as training steps advance."""
+
+    def __init__(self):
+        self.last_completed_step = None
+
+    def run(self, args, steps, epoch, before, sample, after):
+        if not should_sample_images(args, steps, epoch) or self.last_completed_step == steps:
+            return False
+        before()
+        try:
+            sample()
+        finally:
+            after()
+        self.last_completed_step = steps
+        return True

@@ -68,7 +68,7 @@ from musubi_tuner.training.resume_utils import (
     restore_training_rng_state,
     validate_resume_state_dir,
 )
-from musubi_tuner.training.sampling_prompts import should_sample_images
+from musubi_tuner.training.sampling_prompts import SampleEventDeduplicator, should_sample_images
 from musubi_tuner.training.validation import ValidationEventDeduplicator, should_validate, validate_validation_args
 from musubi_tuner.training.timesteps import (
     compute_density_for_timestep_sampling,
@@ -2377,18 +2377,21 @@ class NetworkTrainer:
                 accelerator.print(f"removing old checkpoint: {old_ckpt_file}")
                 os.remove(old_ckpt_file)
 
+        sample_events = SampleEventDeduplicator()
+
         def _do_sample(epoch_arg, steps_arg):
-            if not should_sample_images(args, steps_arg, epoch_arg):
-                return
-            self.on_before_sample_images(
-                accelerator, args, epoch_arg, steps_arg, vae, transformer, network, sample_parameters, dit_dtype
-            )
-            try:
-                self.sample_images(accelerator, args, epoch_arg, steps_arg, vae, transformer, sample_parameters, dit_dtype)
-            finally:
-                self.on_after_sample_images(
+            return sample_events.run(
+                args,
+                steps_arg,
+                epoch_arg,
+                lambda: self.on_before_sample_images(
                     accelerator, args, epoch_arg, steps_arg, vae, transformer, network, sample_parameters, dit_dtype
-                )
+                ),
+                lambda: self.sample_images(accelerator, args, epoch_arg, steps_arg, vae, transformer, sample_parameters, dit_dtype),
+                lambda: self.on_after_sample_images(
+                    accelerator, args, epoch_arg, steps_arg, vae, transformer, network, sample_parameters, dit_dtype
+                ),
+            )
 
         validation_events = ValidationEventDeduplicator()
 
