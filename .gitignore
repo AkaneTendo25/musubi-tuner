@@ -19,3 +19,6 @@ references/
 artifacts/
 .artifacts/
 /.zcodeignore
+.reports/
+.private/
+.tmp/
