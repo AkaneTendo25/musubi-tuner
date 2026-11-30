@@ -16,6 +16,7 @@ from musubi_tuner.minimax_h3.model_loader import infer_transformer_config, resol
 from musubi_tuner.minimax_h3.weights import CheckpointInspectionError
 from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer, read_config_from_file
 from musubi_tuner.minimax_h3_train_network import setup_parser as setup_h3_parser
+from musubi_tuner.training.sampling_prompts import should_sample_images
 from musubi_tuner.utils.safetensors_utils import mem_eff_save_file
 
 logger = logging.getLogger(__name__)
@@ -237,6 +238,19 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 )
         if args.block_swap_trainable_ring and not (args.blocks_to_swap or 0):
             raise ValueError("--block_swap_trainable_ring requires --blocks_to_swap")
+        short_residency = getattr(args, "h3_short_batch_swap", None)
+        if short_residency is not None:
+            short_swap, max_latent_frames = short_residency
+            if not args.block_swap_trainable_ring or not 0 < short_swap < (args.blocks_to_swap or 0):
+                raise ValueError("--h3_short_batch_swap requires a trainable ring and a smaller positive swap count")
+            if max_latent_frames < 1 or args.gradient_accumulation_steps != 1:
+                raise ValueError("--h3_short_batch_swap requires a positive latent-frame limit and one microbatch per step")
+            if (
+                not args.gradient_checkpointing
+                or getattr(args, "h3_gradient_checkpointing_swapped", False)
+                or getattr(args, "h3_gradient_checkpointing_blocks", None) not in (None, 50)
+            ):
+                raise ValueError("--h3_short_batch_swap requires gradient checkpointing for all blocks")
         pin_pool_blocks = getattr(args, "block_swap_pin_pool_blocks", 1)
         if pin_pool_blocks < 1:
             raise ValueError("--block_swap_pin_pool_blocks must be >= 1")
@@ -354,6 +368,61 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         )
         if accelerator.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(accelerator.device)
+
+    def process_batch(
+        self,
+        args,
+        accelerator,
+        transformer,
+        network,
+        batch,
+        latents,
+        noise,
+        noise_scheduler,
+        dit_dtype,
+        network_dtype,
+        vae,
+        global_step,
+    ):
+        short_residency = getattr(args, "h3_short_batch_swap", None)
+        if short_residency is not None:
+            short_swap, max_latent_frames = short_residency
+            video = batch.get("latents", latents)
+            target_swap = args.blocks_to_swap
+            if video.ndim == 5 and video.shape[2] <= max_latent_frames:
+                target_swap = short_swap
+            model = accelerator.unwrap_model(network).transformer
+            model.offloader.set_trainable_residency(target_swap)
+        return super().process_batch(
+            args,
+            accelerator,
+            transformer,
+            network,
+            batch,
+            latents,
+            noise,
+            noise_scheduler,
+            dit_dtype,
+            network_dtype,
+            vae,
+            global_step,
+        )
+
+    def validate(self, accelerator, args, transformer, network, global_step, epoch) -> None:
+        if getattr(args, "h3_short_batch_swap", None) is not None:
+            model = accelerator.unwrap_model(network).transformer
+            model.offloader.set_trainable_residency(args.blocks_to_swap)
+        super().validate(accelerator, args, transformer, network, global_step, epoch)
+
+    def sample_images(self, accelerator, args, epoch, steps, vae, transformer, sample_parameters, dit_dtype):
+        if (
+            getattr(args, "h3_short_batch_swap", None) is not None
+            and sample_parameters is not None
+            and should_sample_images(args, steps, epoch)
+        ):
+            model = accelerator.unwrap_model(transformer)
+            model.offloader.set_trainable_residency(args.blocks_to_swap)
+        return super().sample_images(accelerator, args, epoch, steps, vae, transformer, sample_parameters, dit_dtype)
 
     def on_post_optimizer_step(
         self,
@@ -541,6 +610,13 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--block_swap_trainable_ring",
         action="store_true",
         help="stream trainable blocks through a coalesced pinned-memory GPU ring; requires fused backward",
+    )
+    parser.add_argument(
+        "--h3_short_batch_swap",
+        type=int,
+        nargs=2,
+        metavar=("SWAP", "MAX_LATENT_FRAMES"),
+        help="use this smaller swap count for video batches within the latent-frame limit",
     )
     parser.add_argument(
         "--block_swap_pin_pool_blocks",

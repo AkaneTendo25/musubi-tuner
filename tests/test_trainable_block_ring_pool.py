@@ -75,6 +75,31 @@ def cpu_ring(monkeypatch):
     return build
 
 
+def test_residency_round_trip_keeps_parameters_and_common_masters(cpu_ring):
+    model, ring, _, allocations = cpu_ring(pool_blocks=3)
+    parameter = model.blocks[1].weight
+    pinned_master = ring.cpu_flat[1]
+    common = dict(ring.cpu_flat)
+    del common[1]
+    allocation_count = len(allocations)
+
+    ring.set_trainable_residency(5)
+    assert ring.stream_idx == list(range(2, 8))
+    assert model.blocks[1].weight is parameter
+    assert parameter.untyped_storage().data_ptr() != pinned_master.untyped_storage().data_ptr()
+    parameter.data.add_(7)
+    expected = parameter.detach().clone()
+
+    ring.offload_to_cpu(model.blocks)
+    ring.prepare_block_devices_before_forward(model.blocks)
+    assert ring.stream_idx == list(range(1, 8))
+    assert ring.cpu_flat[1] is pinned_master
+    assert all(ring.cpu_flat[index] is flat for index, flat in common.items())
+    assert len(allocations) == allocation_count
+    assert model.blocks[1].weight is parameter
+    torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("pool_blocks,group_sizes", [(1, [1] * 7), (3, [3, 3, 1]), (99, [7])])
 def test_pooled_masters_are_aligned_disjoint_and_preserve_values(cpu_ring, pool_blocks, group_sizes):
     model, ring, before, allocations = cpu_ring(pool_blocks=pool_blocks)

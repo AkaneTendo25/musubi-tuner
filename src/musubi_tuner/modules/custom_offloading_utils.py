@@ -655,6 +655,7 @@ class TrainableBlockRingOffloader:
         self._total_bytes = 0
         self._prepared = False
         self._reuse_offloaded_masters = False
+        self._promoted_flats: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._phase = "forward"
         self._last_wait_rank: int | None = None
 
@@ -934,7 +935,54 @@ class TrainableBlockRingOffloader:
         self.copy_stream.synchronize()
         torch.cuda.current_stream(self.device).wait_stream(self.copy_stream)
 
+    @torch.no_grad()
+    def set_trainable_residency(self, blocks_to_swap: int) -> None:
+        """Change the streamed suffix at a quiescent optimizer boundary."""
+        if blocks_to_swap == self.blocks_to_swap:
+            return
+        if not self._prepared:
+            raise RuntimeError("trainable residency requires a prepared ring")
+        if not 0 < blocks_to_swap <= self.num_blocks - self.B:
+            raise ValueError("trainable residency must leave room for the existing ring")
+        stream_idx = list(range(self.num_blocks - blocks_to_swap - self.B, self.num_blocks))
+        old_indices, new_indices = set(self.stream_idx), set(stream_idx)
+        promote = sorted(old_indices - new_indices)
+        demote = sorted(new_indices - old_indices)
+        if any(index not in self._promoted_flats for index in demote):
+            raise ValueError("trainable residency can only restore previously streamed blocks")
+
+        owners = self.checkpoint_to_cpu()
+        try:
+            promoted = {
+                index: (self.cpu_flat[index], self.cpu_flat[index].to(self.device, non_blocking=True, copy=True))
+                for index in promote
+            }
+            for index in demote:
+                host, device = self._promoted_flats[index]
+                host.copy_(device, non_blocking=True)
+            torch.cuda.current_stream(self.device).synchronize()
+        except Exception:
+            torch.cuda.current_stream(self.device).synchronize()
+            self.checkpoint_restore_devices(owners)
+            raise
+
+        for index, (host, device) in promoted.items():
+            self._bind(index, device)
+            self._promoted_flats[index] = (host, device)
+            del self.cpu_flat[index]
+        for index in demote:
+            host, _ = self._promoted_flats.pop(index)
+            self.cpu_flat[index] = host
+            self._bind(index, host)
+        self.blocks_to_swap = blocks_to_swap
+        self.stream_idx = stream_idx
+        self.rank = {index: rank for rank, index in enumerate(stream_idx)}
+        self.S = len(stream_idx)
+        self.checkpoint_restore_devices()
+
     def offload_to_cpu(self, blocks: list[nn.Module]) -> None:
+        if self._promoted_flats:
+            self.set_trainable_residency(self.blocks_to_swap + len(self._promoted_flats))
         self.copy_stream.synchronize()
         for slot in range(self.B):
             self._evict(slot, writeback=True)

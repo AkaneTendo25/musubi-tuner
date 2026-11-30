@@ -27,6 +27,48 @@ def test_h3_full_finetune_parser_has_memory_optimized_defaults():
     MiniMaxH3Trainer()._validate_full_finetune_args(args)
 
 
+def test_h3_short_batch_swap_dispatches_before_forward(monkeypatch):
+    args = create_parser().parse_args(
+        [
+            "--sdpa",
+            "--block_swap_trainable_ring",
+            "--blocks_to_swap",
+            "44",
+            "--h3_short_batch_swap",
+            "36",
+            "7",
+        ]
+    )
+    trainer = MiniMaxH3Trainer()
+    trainer._validate_full_finetune_args(args)
+    calls = []
+    transformer = SimpleNamespace(offloader=SimpleNamespace(set_trainable_residency=calls.append))
+    network = SimpleNamespace(transformer=transformer)
+    accelerator = SimpleNamespace(unwrap_model=lambda model: model)
+    base = MiniMaxH3Trainer.__bases__[0]
+    monkeypatch.setattr(base, "process_batch", lambda *args: calls.append("forward"))
+    monkeypatch.setattr(base, "validate", lambda *args: calls.append("validation"))
+    monkeypatch.setattr(base, "sample_images", lambda *args: calls.append("sampling"))
+    monkeypatch.setattr("musubi_tuner.minimax_h3_train.should_sample_images", lambda args, steps, epoch: steps == 2)
+    for frames in (7, 17):
+        latents = torch.empty(1, 1, frames, 1, 1)
+        trainer.process_batch(args, accelerator, transformer, network, {}, latents, None, None, None, None, None, 0)
+    assert calls == [36, "forward", 44, "forward"]
+
+    calls.clear()
+    latents = torch.empty(1, 1, 7, 1, 1)
+    trainer.process_batch(args, accelerator, transformer, network, {}, latents, None, None, None, None, None, 0)
+    trainer.validate(accelerator, args, transformer, network, 1, 0)
+    trainer.process_batch(args, accelerator, transformer, network, {}, latents, None, None, None, None, None, 1)
+    trainer.sample_images(accelerator, args, 0, 1, None, transformer, [{}], None)
+    trainer.sample_images(accelerator, args, 0, 2, None, transformer, [{}], None)
+    assert calls == [36, "forward", 44, "validation", 36, "forward", "sampling", 44, "sampling"]
+
+    args.gradient_accumulation_steps = 2
+    with pytest.raises(ValueError, match="one microbatch"):
+        trainer._validate_full_finetune_args(args)
+
+
 def test_h3_triton_adafactor_rejects_relative_step_mode():
     args = create_parser().parse_args(
         ["--sdpa", "--adafactor_triton", "--optimizer_args", "scale_parameter=True", "relative_step=True"]

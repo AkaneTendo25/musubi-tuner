@@ -1703,6 +1703,7 @@ manual-learning-rate Adafactor arguments; if you replace `--optimizer_args`, inc
 | `--block_swap_trainable_ring` | Use coalesced bidirectional block transfers and write updated weights back to pinned CPU masters. Requires block swap, gradient checkpointing, fused backward, and `--use_pinned_memory_for_block_swap`. |
 | `--block_swap_ring_size N` | Number of reusable GPU block buffers for the trainable ring; `2` enables double buffering. |
 | `--block_swap_pin_pool_blocks N` | Group up to `N` trainable-ring CPU masters per pinned allocation; default `1`. |
+| `--h3_short_batch_swap SWAP MAX_LATENT_FRAMES` | Use a smaller trainable-ring swap count for video batches within this latent-frame limit. Requires full gradient checkpointing and one microbatch per step. |
 | `--h3_adaln_rank 16` | Train the rank-reduced AdaLN projections instead of the full 13.0B AdaLN weights; the saved checkpoint carries `adaln_t_table` and the reduced weights (metadata `ss_h3_adaln_layout=pruned`). Rejected on already-pruned and INT8 ConvRot sources. |
 | `--h3_freeze_blocks 0-19,45` | Keep these transformer blocks frozen: they get no gradient, no optimizer state, and are saved unchanged. Indices outside the model are an error. |
 | `--h3_freeze_params REGEX ...` | Keep every transformer parameter whose name matches one of the regexes (`re.search`) frozen, e.g. `adaln_proj` for all AdaLN projections or `mlp\.` for the feed-forward layers. A pattern that matches nothing is an error. Both freeze options are recorded in the checkpoint metadata. |
