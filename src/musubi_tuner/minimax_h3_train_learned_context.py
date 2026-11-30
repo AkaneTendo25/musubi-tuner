@@ -112,6 +112,8 @@ class MiniMaxH3LearnedContextTrainer(MiniMaxH3NetworkTrainer):
             raise ValueError("H3 learned-context training does not accept LoRA network/dropout/max-norm options")
         if args.h3_base_preservation_loss_weight > 0:
             raise ValueError("base-preservation loss is not supported for H3 learned-context training")
+        if float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0) > 0:
+            raise ValueError("audio-preservation loss is not supported for H3 learned-context training")
         if args.h3_guidance_distillation_scale is not None:
             raise ValueError("guidance-distillation is not supported for H3 learned-context training")
         if args.h3_caption_dropout_rate > 0:

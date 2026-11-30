@@ -40,6 +40,7 @@ from musubi_tuner.minimax_h3.architecture import (
     VIDEO_FPS,
     VIDEO_LATENT_CHANNELS,
     align_frame_count,
+    is_valid_frame_count,
     temporal_shape,
 )
 from musubi_tuner.minimax_h3.assets import default_text_encoder_assets
@@ -59,6 +60,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_DOP_TEXT_TOKEN_TAGS_KEY,
     H3_EMPTY_TEXT_HIDDEN_KEY,
     H3_EMPTY_TEXT_TOKEN_TAGS_KEY,
+    H3_MAX_CAPTION_TOKENS_KEY,
     H3_REFERENCE_KINDS_KEY,
     H3_REFERENCE_MODALITY_PROBABILITIES_KEY,
     H3_TEACHER_CONDITION_IDS as _TEACHER_CONDITION_IDS,
@@ -67,6 +69,8 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEACHER_TOKEN_TAGS_KEY as _TEACHER_TAGS_KEY,
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
+    H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+    H3_VIDEO_GEOMETRY_KEY,
 )
 from musubi_tuner.minimax_h3.component_loader import load_audio_vae_decoder, load_video_vae_decoder
 from musubi_tuner.minimax_h3.crepa import H3CREPA, H3CREPAConfig, parse_crepa_config
@@ -106,7 +110,7 @@ from musubi_tuner.minimax_h3.masking import (
     video_mask_to_rows,
 )
 from musubi_tuner.minimax_h3.media import MediaAsset, MediaModality
-from musubi_tuner.minimax_h3.model import h3_profile_scope
+from musubi_tuner.minimax_h3.model import MiniMaxH3TokenTag, h3_profile_scope
 from musubi_tuner.minimax_h3.packing import AUDIO_CHANNELS, MiniMaxH3GuideGeometry
 from musubi_tuner.minimax_h3.references import (
     REFERENCE_IMAGE_SHORT_EDGE,
@@ -2320,6 +2324,47 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             self._preservation_probability_generator = generator
         return self._sparse_branch_active(accelerator, probability, generator)
 
+    def _audio_preservation_active(self, accelerator: Accelerator, probability: float) -> bool:
+        """Draw one audio-preservation decision shared by every distributed rank.
+
+        A dedicated private ``random.Random`` stream, seeded distinctly from the
+        base-preservation generator, so enabling the arm never shifts the global
+        CPU draws the other sparse objectives, caption dropout and the noise
+        samplers consume. The seed omits the process index on purpose: every rank
+        must draw the same synchronized fraction of steps.
+        """
+        if probability >= 1.0:
+            return True
+        generator = self._audio_preservation_probability_generator
+        if generator is None:
+            seed = 0 if self._audio_preservation_seed is None else int(self._audio_preservation_seed)
+            material = f"minimax-h3-audio-preservation:{seed}".encode("utf-8")
+            generator = random.Random(int.from_bytes(hashlib.blake2b(material, digest_size=8).digest(), "little"))
+            self._audio_preservation_probability_generator = generator
+        active = generator.random() < probability
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            selected = torch.tensor(1 if active else 0, device=accelerator.device)
+            torch.distributed.broadcast(selected, src=0)
+            return bool(selected.item())
+        return active
+
+    def _audio_preservation_noise_stream(self, accelerator: Accelerator) -> torch.Generator:
+        """The private CPU generator the synthetic audio arm samples from.
+
+        Lazily seeded deterministically from ``args.seed`` and the process index,
+        so the global torch and CUDA RNG states are never perturbed by the arm's
+        noise, no matter how often it fires.
+        """
+        generator = self._audio_preservation_noise_generator
+        if generator is None:
+            seed = 0 if self._audio_preservation_seed is None else int(self._audio_preservation_seed)
+            process_index = int(getattr(accelerator, "process_index", 0) or 0)
+            material = f"minimax-h3-audio-preservation-noise:{seed}:{process_index}".encode("utf-8")
+            generator = torch.Generator()
+            generator.manual_seed(int.from_bytes(hashlib.blake2b(material, digest_size=8).digest(), "little"))
+            self._audio_preservation_noise_generator = generator
+        return generator
+
     def _null_anchor_probability_active(self, accelerator: Accelerator, probability: float) -> bool:
         """The same, for the null anchor's own sparse draw (--h3_guidance_null_anchor_probability)."""
         if probability >= 1.0:
@@ -2749,6 +2794,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._rollout_probability_generator: torch.Generator | None = None
         self._rollout_inactive_probability_generator: torch.Generator | None = None
         self._preservation_probability_generator: torch.Generator | None = None
+        self._audio_preservation_probability_generator: random.Random | None = None
+        self._audio_preservation_noise_generator: torch.Generator | None = None
+        self._audio_preservation_seed: int | None = None
         self._dop_probability_generator: torch.Generator | None = None
         self._teacher_network = None
         self._rollout_noise_generator: torch.Generator | None = None
@@ -4673,6 +4721,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 "guidance distillation": args.h3_guidance_distillation_scale is not None
                 or bool(getattr(args, "h3_guidance_scale_range", None)),
                 "base preservation": float(args.h3_base_preservation_loss_weight) > 0,
+                "audio preservation": float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0) > 0,
                 "field preservation": float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0) > 0,
                 "DOP": float(args.h3_dop_loss_weight) > 0,
                 "two-teacher training": float(getattr(args, "h3_two_teacher_loss_weight", 0.0) or 0.0) > 0,
@@ -4802,6 +4851,31 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError("--h3_guidance_distillation_probability requires --h3_guidance_distillation_scale")
         if not math.isfinite(args.h3_base_preservation_loss_weight) or args.h3_base_preservation_loss_weight < 0:
             raise ValueError("--h3_base_preservation_loss_weight must be finite and non-negative")
+        audio_preservation_weight = float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0)
+        if not math.isfinite(audio_preservation_weight) or audio_preservation_weight < 0:
+            raise ValueError("--h3_audio_preservation_loss_weight must be finite and non-negative")
+        audio_preservation_probability = float(getattr(args, "h3_audio_preservation_probability", 1.0) or 0.0)
+        if not math.isfinite(audio_preservation_probability) or not 0 < audio_preservation_probability <= 1:
+            raise ValueError("--h3_audio_preservation_probability must be finite and lie in (0, 1]")
+        if not is_valid_frame_count(getattr(args, "h3_audio_preservation_frames", 56)):
+            raise ValueError("--h3_audio_preservation_frames must be a valid H3 frame count (at least 5 and frame_count % 17 == 5)")
+        if audio_preservation_weight > 0 and getattr(args, "h3_reusable_activation_offload", False):
+            raise ValueError(
+                "--h3_audio_preservation_loss_weight cannot be combined with --h3_reusable_activation_offload: "
+                "the reusable activation offloader is not arm-indexed for the two trainable arms of one fused forward"
+            )
+        if audio_preservation_weight > 0 and getattr(args, "h3_sparse_teacher_eval_only", False):
+            raise ValueError("--h3_audio_preservation_loss_weight cannot be combined with --h3_sparse_teacher_eval_only")
+        if (
+            audio_preservation_weight > 0
+            and bool(getattr(args, "blocks_to_swap", 0))
+            and not getattr(args, "block_swap_h2d_only", False)
+            and (getattr(args, "h3_fuse_frozen_teachers", False) or getattr(args, "h3_rollout_supervision", False))
+        ):
+            raise ValueError(
+                "--h3_audio_preservation_loss_weight with --h3_fuse_frozen_teachers or --h3_rollout_supervision "
+                "under --blocks_to_swap requires --block_swap_h2d_only"
+            )
         field_weight = float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0)
         field_steps = int(getattr(args, "h3_field_preservation_steps", 0) or 0)
         if not math.isfinite(field_weight) or field_weight < 0:
@@ -6451,6 +6525,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             args.h3_base_preservation_loss_weight > 0
             or args.h3_dop_loss_weight > 0
             or float(getattr(args, "h3_sparse_teacher_loss_weight", 0.0) or 0.0) > 0
+            or float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0) > 0
         ):
             if network is None:
                 raise ValueError("H3 auxiliary losses require a trainable network")
@@ -7873,6 +7948,159 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
         return enter
 
+    @contextmanager
+    def _audio_preservation_backend_layout(self):
+        """Force a pure FL2VA dual-route layout while an audio-preservation arm packs.
+
+        The arm is a data-free ``[text | audio]`` T2VA sequence regardless of the
+        run's training mode, so ref2va, ref2va_omni and non-default reference
+        routes must not reach its packing. The original values are restored even
+        when the build raises.
+        """
+        backend = self.backend
+        original_mode = getattr(backend, "mode", None)
+        original_route = getattr(backend, "reference_route", None)
+        backend.mode = "fl2va"
+        backend.reference_route = "dual"
+        try:
+            yield
+        finally:
+            backend.mode = original_mode
+            backend.reference_route = original_route
+
+    def _audio_preservation_arm_build(self, fork_devices: list, cpu_rng: torch.Tensor, cuda_rng: list, set_enabled):
+        """One fresh build context per invocation for an audio-preservation fused arm.
+
+        The RNG fork replays the primary arm's entry state, so the student and
+        frozen arms draw identical stochastic conditioning rows, and restoring on
+        exit keeps the ambient stream exactly where the unfused primary forward
+        alone would have left it. ``set_enabled`` is the network toggle for the
+        frozen arm and ``None`` for the graph-carrying student.
+        """
+
+        @contextmanager
+        def combined():
+            if set_enabled is None:
+                inner = _forked_build_replay(fork_devices, cpu_rng, cuda_rng)
+            else:
+                inner = _forked_frozen_build(fork_devices, set_enabled, cpu_rng, cuda_rng)
+            with inner, self._audio_preservation_backend_layout():
+                yield
+
+        return combined
+
+    @staticmethod
+    def _one_audio_preservation_item(batch: dict, key: str, *, expected_ndim: int) -> torch.Tensor:
+        if key not in batch:
+            raise KeyError(f"MiniMax H3 training cache is missing {key}")
+        value = batch[key]
+        if isinstance(value, (list, tuple)):
+            if len(value) != 1:
+                raise ValueError(f"H3 {key} must contain exactly one batch item")
+            value = value[0]
+        elif isinstance(value, torch.Tensor) and value.ndim == expected_ndim + 1 and value.shape[0] == 1:
+            value = value[0]
+        if not isinstance(value, torch.Tensor):
+            raise TypeError(f"H3 {key} must be a tensor or one-element tensor sequence")
+        if value.ndim != expected_ndim:
+            raise ValueError(f"H3 {key} must have {expected_ndim} dimensions after selecting one batch item")
+        return value
+
+    def _audio_preservation_arms(self, args, accelerator, transformer, network, batch, video_latents):
+        """Build the student and frozen arms of the synthetic ``[text | audio]`` preservation pair.
+
+        Everything about the pair is data-free: the clean audio latents, the noise
+        and the sigma are drawn from the arm's private CPU generator, so neither
+        the global torch stream nor any CUDA stream advances, and the batch is a
+        minimal t2va presentation of the current item's caption with every visual,
+        one-frame, keyframe, reference and control row stripped.
+        """
+        unwrapped = accelerator.unwrap_model(transformer)
+        config = getattr(unwrapped, "config", None)
+        audio_channels = int(getattr(config, "audio_in_channels", 32))
+        patch_size = tuple(getattr(config, "patch_size", VIDEO_DIT_PATCH_SIZE))
+        frames = int(getattr(args, "h3_audio_preservation_frames", 56))
+        num_audio_latents = temporal_shape(frames).audio_latent_frames
+        device = accelerator.device
+        latent_dtype = self.dit_dtype
+        generator = self._audio_preservation_noise_stream(accelerator)
+        shape = (1, 2, audio_channels, num_audio_latents)
+        z0 = torch.randn(shape, generator=generator, dtype=torch.float32).to(device=device, dtype=latent_dtype)
+        eps = torch.randn(shape, generator=generator, dtype=torch.float32).to(device=device, dtype=latent_dtype)
+        u = torch.rand((1,), generator=generator, dtype=torch.float32).clamp(1e-4, 1.0 - 1e-4).to(device=device)
+        inputs = prepare_joint_noisy_inputs(
+            None,
+            z0,
+            None,
+            eps,
+            u,
+            video_shift=float(args.h3_shift_video),
+            audio_shift=float(args.h3_shift_audio),
+        )
+
+        text_hidden = self._one_audio_preservation_item(batch, H3_TEXT_HIDDEN_KEY, expected_ndim=2)
+        text_tags = None
+        if H3_TEXT_TOKEN_TAGS_KEY in batch:
+            text_tags = self._one_audio_preservation_item(batch, H3_TEXT_TOKEN_TAGS_KEY, expected_ndim=1)
+        if text_tags is not None:
+            # Strip the Qwen <Picture>/<Video> rows fl2va/i2va/ref2va caches carry:
+            # the arm is a pure T2VA text presentation, so only TEXT-tagged rows
+            # survive. A degenerate all-visual cache has no text rows to condition
+            # on and skips the arm cleanly instead of packing visual rows.
+            keep = text_tags == int(MiniMaxH3TokenTag.TEXT)
+            if not bool(keep.any()):
+                return None, None
+            text_hidden = text_hidden[keep]
+            text_tags = text_tags[keep]
+        if video_latents is not None:
+            latent_height, latent_width = (int(value) for value in video_latents.shape[-2:])
+        elif H3_VIDEO_GEOMETRY_KEY in batch:
+            geometry = self._one_audio_preservation_item(batch, H3_VIDEO_GEOMETRY_KEY, expected_ndim=1)
+            latent_height, latent_width = int(geometry[0]), int(geometry[1])
+        else:
+            latent_height, latent_width = 30, 52
+        patch_h, patch_w = int(patch_size[-2]), int(patch_size[-1])
+        latent_height = max(patch_h, (latent_height // patch_h) * patch_h)
+        latent_width = max(patch_w, (latent_width // patch_w) * patch_w)
+        audio_batch = {
+            H3_TEXT_HIDDEN_KEY: [text_hidden],
+            H3_CONDITIONING_TASK_KEY: [torch.tensor(H3_CONDITIONING_TASK_IDS["t2va"], dtype=torch.long)],
+            H3_VIDEO_GEOMETRY_KEY: [torch.tensor([latent_height, latent_width], dtype=torch.long)],
+        }
+        if text_tags is not None:
+            audio_batch[H3_TEXT_TOKEN_TAGS_KEY] = [text_tags]
+        # The cache identity keys the packer validates against the backend, when
+        # the primary cache carries them. One-frame, keyframe, reference and
+        # Qwen-control visuals keys are deliberately omitted: the arm must stay a
+        # pure [text | audio] layout even for image or reference training runs.
+        for key in (H3_MAX_CAPTION_TOKENS_KEY, H3_TEXT_VISUAL_MAX_PIXELS_KEY):
+            if key in batch:
+                audio_batch[key] = batch[key]
+
+        call = {
+            "batch": audio_batch,
+            "video_hidden_states": None,
+            "audio_hidden_states": inputs.audio.to(device=device, dtype=latent_dtype),
+            "video_timestep": inputs.video_timestep.to(device),
+            "audio_timestep": inputs.audio_timestep.to(device),
+            "conditioning": "prompt",
+        }
+        set_enabled = self._runtime_network_toggle(accelerator, network, "--h3_audio_preservation_loss_weight")
+        fork_devices = [device] if device.type == "cuda" else []
+        entry_cpu_rng = torch.get_rng_state()
+        entry_cuda_rng = [torch.cuda.get_rng_state(fork_device) for fork_device in fork_devices]
+        student = H3FusedArm(
+            call=call,
+            build=self._audio_preservation_arm_build(fork_devices, entry_cpu_rng, entry_cuda_rng, None),
+            run=lambda: torch.random.fork_rng(devices=fork_devices),
+        )
+        frozen = H3FusedArm(
+            call=call,
+            build=self._audio_preservation_arm_build(fork_devices, entry_cpu_rng, entry_cuda_rng, set_enabled),
+            run=self._frozen_arm_context(set_enabled),
+        )
+        return student, frozen
+
     def _fused_rollout_pair(
         self,
         accelerator: Accelerator,
@@ -9094,6 +9322,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             or getattr(args, "h3_repair_reference", None) is not None
             or self._reamplify_schedule is not None
             or float(args.h3_base_preservation_loss_weight) > 0
+            or float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0) > 0
             or float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0) > 0
             or float(args.h3_dop_loss_weight) > 0
             or float(getattr(args, "h3_two_teacher_loss_weight", 0.0) or 0.0) > 0
@@ -9360,6 +9589,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         preservation_active = args.h3_base_preservation_loss_weight > 0 and self._base_preservation_active(
             accelerator, args.h3_base_preservation_probability
         )
+        self._audio_preservation_seed = getattr(args, "seed", None)
+        audio_preservation_weight = float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0)
+        audio_preservation_active = audio_preservation_weight > 0 and self._audio_preservation_active(
+            accelerator, float(getattr(args, "h3_audio_preservation_probability", 1.0))
+        )
         dop_active = args.h3_dop_loss_weight > 0 and self._dop_probability_active(accelerator, args.h3_dop_probability)
         guidance_active = args.h3_guidance_distillation_scale is not None and self._guidance_distillation_active(
             accelerator, args.h3_guidance_distillation_probability
@@ -9399,6 +9633,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 global_step,
                 preservation_active_override=preservation_active,
                 dop_active_override=dop_active,
+                audio_preservation_active_override=audio_preservation_active,
                 auxiliary_backward_scale=1.0,
                 guidance_active_override=guidance_active,
                 recipe_override=recipe,
@@ -9452,6 +9687,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     global_step,
                     preservation_active_override=preservation_active,
                     dop_active_override=dop_active,
+                    audio_preservation_active_override=audio_preservation_active,
                     auxiliary_backward_scale=1.0 / batch_size,
                     guidance_active_override=guidance_active,
                     recipe_override=recipe,
@@ -9575,6 +9811,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         *,
         preservation_active_override: bool | None = None,
         dop_active_override: bool | None = None,
+        audio_preservation_active_override: bool | None = None,
         auxiliary_backward_scale: float = 1.0,
         guidance_active_override: bool | None = None,
         recipe_override: str | None = None,
@@ -9866,6 +10103,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             self._base_preservation_active(accelerator, args.h3_base_preservation_probability)
             if preservation_active_override is None
             else preservation_active_override
+        )
+        audio_preservation_weight = float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0)
+        if self._audio_preservation_seed is None:
+            self._audio_preservation_seed = getattr(args, "seed", None)
+        audio_preservation_active = audio_preservation_weight > 0 and (
+            self._audio_preservation_active(accelerator, float(getattr(args, "h3_audio_preservation_probability", 1.0)))
+            if audio_preservation_active_override is None
+            else audio_preservation_active_override
         )
         dop_active = (
             args.h3_dop_loss_weight > 0
@@ -10761,6 +11006,17 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 auxiliary_backward_scale=auxiliary_backward_scale,
             )
 
+        audio_student_arm = audio_frozen_arm = None
+        audio_student_prediction = audio_frozen_prediction = None
+        if audio_preservation_active:
+            # Built here rather than beside the frozen teachers above: the pair
+            # rides the primary fused forward on the training layout, so it needs
+            # no auxiliary block-swap bracket of its own. Inactive steps build and
+            # allocate nothing.
+            audio_student_arm, audio_frozen_arm = self._audio_preservation_arms(
+                args, accelerator, transformer, network, batch, video_latents
+            )
+
         use_crepa = self._crepa is not None and has_video and not is_image and observed != "video"
         if self._crepa is not None:
             self._crepa.begin_step(use_crepa, global_step)
@@ -10768,6 +11024,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             with torch.no_grad() if getattr(args, "h3_sparse_teacher_eval_only", False) else nullcontext():
                 if fused_primary_prediction is not None:
                     raw_prediction = fused_primary_prediction
+                elif primary_replay_rng is None and audio_student_arm is not None:
+                    primary_arm = H3FusedArm(call=self._predict_call(accelerator, batch, inputs, conditioning=conditioning))
+                    raw_prediction, audio_student_prediction, audio_frozen_prediction = self._predict_fused(
+                        accelerator,
+                        transformer,
+                        [primary_arm, audio_student_arm, audio_frozen_arm],
+                    )
                 elif primary_replay_rng is None:
                     raw_prediction = self._predict(
                         accelerator,
@@ -10793,6 +11056,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 self._crepa.clear_step()
             raise
         prediction = raw_prediction
+        if audio_student_arm is not None and audio_student_prediction is None:
+            # A step whose primary prediction was already produced by the rollout
+            # machinery cannot retroactively join that fused pass; the audio pair
+            # is an independent sequence, so a separate fused call is exact.
+            audio_student_prediction, audio_frozen_prediction = self._predict_fused(
+                accelerator, transformer, [audio_student_arm, audio_frozen_arm]
+            )
         inactive_rollout_term = None
         if rollout_inactive:
             if inactive_mode == "teacher_velocity":
@@ -11357,6 +11627,22 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if args.h3_base_preservation_loss_weight > 0:
             metrics["h3/base_preservation_active"] = float(preservation_active)
             metrics.setdefault("loss/base_preservation", 0.0)
+        audio_preservation_term = None
+        if audio_student_prediction is not None and audio_frozen_prediction is not None:
+            audio_preservation_mse = torch.nn.functional.mse_loss(
+                audio_student_prediction.audio.float(),
+                audio_frozen_prediction.audio.detach().float(),
+            )
+            scaled_audio_preservation = audio_preservation_mse * (1.0 / float(args.h3_audio_preservation_probability))
+            audio_preservation_term = scaled_audio_preservation * audio_preservation_weight
+            loss = loss + audio_preservation_term
+            metrics["loss/audio_preservation"] = scaled_audio_preservation.detach()
+            metrics["h3/audio_preservation_active"] = loss.detach().new_tensor(1.0)
+        if audio_preservation_weight > 0:
+            # Reported every configured step, so a run whose sparse draw never
+            # fired is a visible flat zero rather than a missing tag.
+            metrics.setdefault("loss/audio_preservation", loss.detach().new_tensor(0.0))
+            metrics.setdefault("h3/audio_preservation_active", loss.detach().new_tensor(0.0))
         if field_preservation_term is not None:
             loss = loss + field_preservation_term
             metrics["loss/field_preservation"] = field_preservation_term.detach()
@@ -11456,6 +11742,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             metrics.update(self._crepa.status_metrics())
         if (
             base_preservation_term is not None
+            or audio_preservation_term is not None
             or field_preservation_term is not None
             or guidance_rescaled
             or dop_term is not None
@@ -11472,6 +11759,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             average_loss = loss
             if base_preservation_term is not None:
                 average_loss = average_loss - base_preservation_term
+            if audio_preservation_term is not None:
+                # An auxiliary penalty like the base-preservation term: the
+                # reported average stays the data loss a run without the flag
+                # would have logged, so two runs stay comparable.
+                average_loss = average_loss - audio_preservation_term
             if field_preservation_term is not None:
                 average_loss = average_loss - field_preservation_term
             if repair_reference_term is not None:
@@ -11780,6 +12072,17 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_mask_mode": args.h3_mask_mode,
             "ss_h3_mask_audio": str(args.h3_mask_audio),
             "ss_h3_base_preservation_loss_weight": str(args.h3_base_preservation_loss_weight),
+            **(
+                {
+                    "ss_h3_audio_preservation_loss_weight": str(
+                        float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0)
+                    ),
+                    "ss_h3_audio_preservation_probability": str(float(getattr(args, "h3_audio_preservation_probability", 1.0))),
+                    "ss_h3_audio_preservation_frames": str(int(getattr(args, "h3_audio_preservation_frames", 56))),
+                }
+                if float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0) > 0
+                else {}
+            ),
             "ss_h3_field_preservation_weight": str(float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0)),
             "ss_h3_field_preservation_steps": str(int(getattr(args, "h3_field_preservation_steps", 0) or 0)),
             "ss_h3_projection_scale": str(getattr(args, "h3_projection_scale", None) or "off"),
@@ -13043,6 +13346,34 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help=(
             "probability of evaluating the frozen-base preservation branch on a batch; active losses are divided by "
             "this probability to preserve the expected gradient, and the draw is synchronized across distributed ranks"
+        ),
+    )
+    parser.add_argument(
+        "--h3_audio_preservation_loss_weight",
+        type=float,
+        default=0.0,
+        help=(
+            "optional data-free [text | audio] frozen-base preservation loss weight for image-only or silent training; "
+            "penalizes drift of the adapter's audio velocity prediction from the frozen base on a synthetic audio window "
+            "fused with the primary forward (or in a separate fused pass after rollout/fused-teacher steps). 0 disables it"
+        ),
+    )
+    parser.add_argument(
+        "--h3_audio_preservation_probability",
+        type=float,
+        default=1.0,
+        help=(
+            "probability of evaluating the audio preservation arm on a batch, synchronized across distributed ranks; "
+            "active losses are divided by this probability to preserve the expected gradient"
+        ),
+    )
+    parser.add_argument(
+        "--h3_audio_preservation_frames",
+        type=int,
+        default=56,
+        help=(
+            "valid H3 17k+5 frame count sizing the synthetic audio window through "
+            "temporal_shape(frames).audio_latent_frames (56 gives 93 audio latents)"
         ),
     )
     parser.add_argument(

@@ -190,6 +190,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             )
         if args.h3_base_preservation_loss_weight > 0:
             raise ValueError("--h3_base_preservation_loss_weight is not supported by MiniMax H3 full fine-tuning")
+        if float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0) > 0:
+            raise ValueError("--h3_audio_preservation_loss_weight is not supported by MiniMax H3 full fine-tuning")
         if getattr(args, "h3_rollout_supervision", False):
             # The teacher is the frozen base reached by switching the trainable
             # network off. A full fine-tune has no such switch: its trainable
