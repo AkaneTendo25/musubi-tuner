@@ -112,6 +112,7 @@ class BlockSwapConfig:
     trainable_ring: bool = False  # dense FFT: coalesced bidirectional ring with optimizer writeback
     debug: bool = False
     pin_pool_blocks: int = 1  # trainable ring: CPU masters per pinned allocation
+    split_trainable_ring: bool = False
 
     @classmethod
     def from_args(cls, args, device: torch.device, supports_backward: bool) -> BlockSwapConfig:
@@ -143,6 +144,9 @@ class BlockSwapConfig:
             raise ValueError("--block_swap_granularity layer requires --block_swap_h2d_only")
         trainable_ring = bool(getattr(args, "block_swap_trainable_ring", False))
         pin_pool_blocks = getattr(args, "block_swap_pin_pool_blocks", 1)
+        split_trainable_ring = bool(getattr(args, "h3_split_trainable_ring", False))
+        if split_trainable_ring and (not trainable_ring or ring_size != 3):
+            raise ValueError("--h3_split_trainable_ring requires the trainable ring with exactly three slots")
         if pin_pool_blocks < 1:
             raise ValueError("--block_swap_pin_pool_blocks must be >= 1")
         if pin_pool_blocks > 1 and not trainable_ring:
@@ -168,6 +172,7 @@ class BlockSwapConfig:
             granularity=granularity,
             trainable_ring=trainable_ring,
             pin_pool_blocks=pin_pool_blocks,
+            split_trainable_ring=split_trainable_ring,
         )
 
 
@@ -178,7 +183,13 @@ def create_offloader(block_type: str, blocks: list[nn.Module], num_blocks: int, 
     offloader type plugs in here without touching any architecture.
     """
     if config.trainable_ring:
-        return TrainableBlockRingOffloader(
+        if config.split_trainable_ring:
+            from musubi_tuner.modules.displaced_trainable_ring import DisplacedRing
+
+            ring_class = DisplacedRing
+        else:
+            ring_class = TrainableBlockRingOffloader
+        return ring_class(
             block_type,
             blocks,
             num_blocks,

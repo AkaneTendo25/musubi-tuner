@@ -635,6 +635,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="stream trainable blocks through a coalesced pinned-memory GPU ring; requires fused backward",
     )
     parser.add_argument(
+        "--h3_split_trainable_ring",
+        action="store_true",
+        help="use separate H2D and D2H streams with displaced prefetch in the three-slot trainable ring",
+    )
+    parser.add_argument(
         "--h3_short_batch_swap",
         type=int,
         nargs=2,
