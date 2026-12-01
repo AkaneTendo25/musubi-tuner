@@ -152,7 +152,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
 
     def _validate_full_finetune_args(self, args: argparse.Namespace) -> None:
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
-        if mx_mode not in {"off", "forward", "forward_dx"}:
+        if mx_mode not in {"off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"}:
             raise ValueError(f"unsupported MXFP8 attention mode: {mx_mode}")
         if mx_mode != "off" and getattr(args, "h3_checkpoint_keep", "none") not in {"none", "attention"}:
             raise ValueError("--h3_attention_mxfp8 cannot use --h3_checkpoint_keep qkv/adaln/mlp")
@@ -620,7 +620,7 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument("--full_bf16", action="store_true", help="train MiniMax H3 weights directly in BF16")
     parser.add_argument(
         "--h3_attention_mxfp8",
-        choices=("off", "forward", "forward_dx"),
+        choices=("off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"),
         default="off",
         help="experimental SM120 MXFP8 QKV and output projections for BF16 full fine-tuning",
     )
