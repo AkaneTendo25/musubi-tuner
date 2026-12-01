@@ -114,6 +114,39 @@ def test_pinned_capacity_keeps_the_scale_slot_out_of_the_power_of_two() -> None:
     assert _pinned_capacity(numel, required) < numel * 2
 
 
+@pytest.mark.parametrize(("growth_mib", "bf16_mib", "fp8_mib"), [(4, 20, 20), (8, 24, 24)])
+def test_pinned_capacity_uses_byte_quanta_without_losing_fp8_scale(growth_mib, bf16_mib, fp8_mib) -> None:
+    mib = 1 << 20
+    bf16_numel = 9 * mib
+    assert _pinned_capacity(bf16_numel, bf16_numel, 2, growth_mib) * 2 == bf16_mib * mib
+    fp8_numel = 17 * mib
+    _, required = _fp8_payload_layout(fp8_numel)
+    assert _pinned_capacity(fp8_numel, required, 1, growth_mib) == fp8_mib * mib
+    assert _pinned_capacity(fp8_numel, required, 1, growth_mib) >= required
+    # Tiny saved tensors retain the smaller geometric capacity.
+    assert _pinned_capacity(1000, 1000, 2, growth_mib) == 1024
+    # A power-of-two payload with its scale remains representable.
+    numel = 16 * mib
+    _, required = _fp8_payload_layout(numel)
+    assert _pinned_capacity(numel, required, 1, growth_mib) == required
+
+
+def test_invalid_growth_is_rejected_before_cuda_initialization() -> None:
+    with pytest.raises(ValueError, match="unsupported activation offload growth"):
+        ReusableActivationOffloader(growth_mib=2)
+
+
+def test_model_passes_growth_to_offloader(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from musubi_tuner.minimax_h3 import model
+
+    target = SimpleNamespace()
+    monkeypatch.setattr(model, "ReusableActivationOffloader", lambda *, growth_mib: growth_mib)
+    model.MiniMaxH3Transformer.enable_reusable_activation_offload(target, growth_mib=8)
+    assert target.reusable_activation_offloader == 8
+
+
 def test_offload_dtype_rejects_unknown_values() -> None:
     offloader = _offloader_without_cuda()
     with pytest.raises(ValueError, match="unsupported activation offload dtype"):
@@ -404,3 +437,67 @@ def test_cpu_offload_dtype_requires_the_reusable_cpu_offload_path() -> None:
     without_reusable = create_parser().parse_args(base + ["--gradient_checkpointing", "--gradient_checkpointing_cpu_offload"])
     with pytest.raises(ValueError, match="requires --h3_reusable_activation_offload"):
         MiniMaxH3NetworkTrainer().handle_model_specific_args(without_reusable)
+
+
+@pytest.mark.parametrize("growth", [0, 4, 8])
+def test_activation_growth_flows_from_cli_to_transformer(growth) -> None:
+    from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer, create_parser
+
+    args = create_parser().parse_args(
+        [
+            "--sdpa",
+            "--gradient_checkpointing",
+            "--gradient_checkpointing_cpu_offload",
+            "--h3_reusable_activation_offload",
+            "--h3_activation_offload_growth_mib",
+            str(growth),
+        ]
+    )
+    trainer = MiniMaxH3NetworkTrainer()
+    trainer.handle_model_specific_args(args)
+
+    class Captured(Exception):
+        pass
+
+    class FakeTransformer:
+        def set_gradient_checkpointing_blocks(self, _):
+            pass
+
+        def set_activation_cpu_offload_pin_memory(self, _):
+            pass
+
+        def set_attention_cache_blocks(self, _):
+            pass
+
+        def enable_reusable_activation_offload(self, growth_mib=0):
+            assert growth_mib == growth
+            raise Captured
+
+    with pytest.raises(Captured):
+        trainer.on_transformer_loaded(args, None, FakeTransformer())
+
+
+def test_activation_growth_toml_validation(tmp_path) -> None:
+    from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer, create_parser, read_config_from_file
+
+    config_path = tmp_path / "activation.toml"
+    config_path.write_text("[training]\nh3_activation_offload_growth_mib = 2\n", encoding="utf-8")
+    argv = ["--sdpa", "--config_file", str(config_path)]
+    parser = create_parser()
+    args = read_config_from_file(parser.parse_args(argv), parser, argv)
+    with pytest.raises(ValueError, match="must be 0, 4, or 8"):
+        MiniMaxH3NetworkTrainer().handle_model_specific_args(args)
+
+    config_path.write_text(
+        "[training]\nh3_activation_offload_growth_mib = 8\n"
+        "gradient_checkpointing = true\ngradient_checkpointing_cpu_offload = true\n"
+        "h3_reusable_activation_offload = true\n",
+        encoding="utf-8",
+    )
+    args = read_config_from_file(parser.parse_args(argv), parser, argv)
+    MiniMaxH3NetworkTrainer().handle_model_specific_args(args)
+    assert args.h3_activation_offload_growth_mib == 8
+
+    args = parser.parse_args(["--sdpa", "--h3_activation_offload_growth_mib", "4"])
+    with pytest.raises(ValueError, match="requires --h3_reusable_activation_offload"):
+        MiniMaxH3NetworkTrainer().handle_model_specific_args(args)

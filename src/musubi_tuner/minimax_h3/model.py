@@ -1123,8 +1123,8 @@ class MiniMaxH3Transformer(nn.Module):
     def set_activation_cpu_offload_pin_memory(self, enabled: bool) -> None:
         self.activation_cpu_offload_pin_memory = bool(enabled)
 
-    def enable_reusable_activation_offload(self) -> None:
-        self.reusable_activation_offloader = ReusableActivationOffloader()
+    def enable_reusable_activation_offload(self, growth_mib: int = 0) -> None:
+        self.reusable_activation_offloader = ReusableActivationOffloader(growth_mib=growth_mib)
 
     def set_gradient_checkpointing_blocks(self, blocks: int | None) -> None:
         if blocks is not None and not 0 <= blocks <= len(self.blocks):

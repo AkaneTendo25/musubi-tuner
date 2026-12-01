@@ -5345,6 +5345,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError(
                 "--h3_reusable_activation_offload requires --gradient_checkpointing and --gradient_checkpointing_cpu_offload"
             )
+        growth_mib = getattr(args, "h3_activation_offload_growth_mib", 0)
+        if type(growth_mib) is not int or growth_mib not in (0, 4, 8):
+            raise ValueError("--h3_activation_offload_growth_mib must be 0, 4, or 8")
+        if growth_mib and not args.h3_reusable_activation_offload:
+            raise ValueError("--h3_activation_offload_growth_mib requires --h3_reusable_activation_offload")
         if getattr(args, "gradient_checkpointing_cpu_offload_dtype", "none") != "none":
             if not (args.gradient_checkpointing and args.gradient_checkpointing_cpu_offload):
                 raise ValueError(
@@ -5983,7 +5988,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if callable(set_int8_attention_mode):
             set_int8_attention_mode(getattr(args, "h3_int8_attention", "off"))
         if args.h3_reusable_activation_offload:
-            transformer.enable_reusable_activation_offload()
+            growth_mib = getattr(args, "h3_activation_offload_growth_mib", 0)
+            if growth_mib:
+                transformer.enable_reusable_activation_offload(growth_mib=growth_mib)
+            else:
+                transformer.enable_reusable_activation_offload()
             offload_dtype = getattr(args, "gradient_checkpointing_cpu_offload_dtype", "none")
             if offload_dtype != "none":
                 transformer.reusable_activation_offloader.set_offload_dtype(offload_dtype)
@@ -13769,6 +13778,13 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "reuse pinned CPU buffers for checkpoint activations and prefetch them in reverse block order; "
             "requires --gradient_checkpointing --gradient_checkpointing_cpu_offload"
         ),
+    )
+    parser.add_argument(
+        "--h3_activation_offload_growth_mib",
+        type=int,
+        choices=(0, 4, 8),
+        default=0,
+        help="round reusable activation buffer capacity to 4 or 8 MiB instead of powers of two; 0 keeps the default",
     )
     parser.add_argument(
         "--gradient_checkpointing_cpu_offload_dtype",

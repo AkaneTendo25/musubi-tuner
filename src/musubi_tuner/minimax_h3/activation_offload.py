@@ -11,6 +11,7 @@ import torch
 logger = logging.getLogger(__name__)
 
 OFFLOAD_DTYPES = ("none", "fp8_e4m3")
+OFFLOAD_GROWTH_MIB = (0, 4, 8)
 
 # Below this payload size a tensor contributes nothing measurable to PCIe
 # traffic or pinned residency, so it is never worth trading accuracy for.
@@ -37,7 +38,7 @@ def _fp8_payload_layout(numel: int) -> tuple[int, int]:
     return scale_offset, scale_offset + _SCALE_BYTES
 
 
-def _pinned_capacity(numel: int, required: int) -> int:
+def _pinned_capacity(numel: int, required: int, element_size: int = 1, growth_mib: int = 0) -> int:
     """Size the pooled pinned buffer for an activation of ``numel`` elements.
 
     Power-of-two growth avoids repeatedly leaving differently sized allocations
@@ -47,7 +48,14 @@ def _pinned_capacity(numel: int, required: int) -> int:
     under a power of two, and rounding four extra bytes up would double the very
     allocation this compression exists to halve.
     """
-    return max(1 << max(numel - 1, 0).bit_length(), numel) + max(required - numel, 0)
+    geometric = max(1 << max(numel - 1, 0).bit_length(), numel) + max(required - numel, 0)
+    if not growth_mib:
+        return geometric
+    quantum = growth_mib * (1 << 20)
+    rounded_bytes = ((required * element_size + quantum - 1) // quantum) * quantum
+    rounded_elements = (rounded_bytes + element_size - 1) // element_size
+    # Keep small saves at their existing smaller capacities.
+    return min(geometric, rounded_elements)
 
 
 @dataclass
@@ -71,7 +79,9 @@ class _OffloadedTensor:
 class ReusableActivationOffloader:
     """Reuse pinned checkpoint-input buffers and prefetch reverse-order inputs."""
 
-    def __init__(self, offload_dtype: str = "none") -> None:
+    def __init__(self, offload_dtype: str = "none", growth_mib: int = 0) -> None:
+        if type(growth_mib) is not int or growth_mib not in OFFLOAD_GROWTH_MIB:
+            raise ValueError(f"unsupported activation offload growth {growth_mib!r}; expected one of {OFFLOAD_GROWTH_MIB}")
         if not torch.cuda.is_available():
             raise RuntimeError("reusable H3 activation offload requires CUDA")
         # Keep one geometrically grown allocation per saved-tensor position.
@@ -82,6 +92,7 @@ class ReusableActivationOffloader:
         self._pool: dict[tuple[int, int, torch.dtype, bool], torch.Tensor] = {}
         self._handles: dict[tuple[int, int], _OffloadedTensor] = {}
         self._offload_dtype = "none"
+        self._growth_mib = growth_mib
         self.set_offload_dtype(offload_dtype)
         self._stream = torch.cuda.Stream()
         # A dedicated D2H stream keeps the save-side copy off the compute stream,
@@ -175,7 +186,8 @@ class ReusableActivationOffloader:
                 required = tensor.numel()
                 storage_dtype = tensor.dtype
             if storage is None or storage.numel() < required:
-                capacity = _pinned_capacity(tensor.numel(), required)
+                element_size = 1 if compressed else tensor.element_size()
+                capacity = _pinned_capacity(tensor.numel(), required, element_size, self._growth_mib)
                 storage = torch.empty(capacity, dtype=storage_dtype, device="cpu", pin_memory=True)
                 self._pool[key] = storage
             cpu = storage[:required] if compressed else storage[:required].view(tensor.shape)
