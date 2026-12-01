@@ -778,7 +778,7 @@ Uses scale `alpha / sqrt(rank)`. `--max_train_steps` includes warmup and must ex
 
 **Choose rank for the exported size:** lossless standard-LoRA export doubles the training rank after warmup: 16 -> 32, 32 -> 64. No compression or inference-code changes; larger adapters cost more to store and apply. Save dtype rounding still applies.
 
-Resume with `--save_state` and `--resume`, retaining rank, alpha, SDS arguments and total steps. Exported `--network_weights` cannot resume SDS training.
+Resume with `--save_state` and `--resume`, retaining rank, alpha, and SDS arguments. Extending `--max_train_epochs` / `--max_train_steps` on resume is supported (with a warning; the basis-refresh schedule is re-stretched to the new total steps), while shrinking total steps below the checkpoint value is rejected. Exported `--network_weights` cannot resume SDS training.
 
 Linear adapters only. Incompatible with NoRA, `init=bimi`, split adapters, dropout options, `--dim_from_weights`, `--scale_weight_norms`, `--fused_backward_pass`, H3 adapter EMA, `--h3_lora_fused_bf16` and `--h3_convrot_int8_lora_fused`.
 

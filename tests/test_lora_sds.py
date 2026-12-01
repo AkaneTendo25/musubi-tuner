@@ -292,8 +292,8 @@ def test_rank_and_training_budget_constraints():
     with pytest.raises(ValueError, match="warmup"):
         _sds(total=2)
     _, network, _, _ = _active()
-    with pytest.raises(ValueError, match="mismatch"):
-        network.configure_sds_training(12)
+    with pytest.raises(ValueError, match="smaller"):
+        network.configure_sds_training(10)
 
 
 @pytest.mark.parametrize("rank", [0, -1])
@@ -380,3 +380,106 @@ def test_bf16_autocast_forward_backward_transition_and_export(device):
     for p in network.parameters():
         assert p.isfinite().all()
     assert network.export_state_dict()["lora_unet_block_proj.lora_down.weight"].shape[0] == 6
+
+
+def test_resume_can_extend_total_steps_after_completion_and_supports_second_resume(tmp_path, caplog, monkeypatch):
+    from accelerate import Accelerator
+
+    accelerator = Accelerator(cpu=True)
+    model, network, _, optimizer = _sds(warmup=2, phases=3, total=11)
+    # Keep state_dict schema unchanged so existing pre-patch checkpoints remain loadable.
+    sds_buffer_keys = {k for k in network.state_dict() if k.startswith("sds_")}
+    assert sds_buffer_keys == {"sds_optimizer_step", "sds_total_steps", "sds_warmup_config", "sds_update_phases_config"}
+
+    network, optimizer = accelerator.prepare(network, optimizer)
+    for i in range(11):
+        _update(model, network, optimizer, i)
+    assert network.sds_completed_steps == 11
+
+    state_dir = tmp_path / "epoch5_state"
+    accelerator.save_state(str(state_dir))
+    accelerator.free_memory()
+
+    # Exact issue #125 flow: extend total_steps from 11 to 25 on resume after finishing the initial run.
+    resumed_model, resumed, resumed_baseline, resumed_optimizer = _sds(warmup=2, phases=3, total=25)
+    resumed, resumed_optimizer = accelerator.prepare(resumed, resumed_optimizer)
+    accelerator.load_state(str(state_dir))
+    with caplog.at_level("WARNING", logger="musubi_tuner.networks.lora"):
+        resumed.configure_sds_training(25)
+    assert any("extending total_steps from 11 to 25" in rec.message for rec in caplog.records)
+    assert resumed.sds_completed_steps == 11
+    assert int(resumed.sds_total_steps.item()) == 25
+
+    refresh_at = []
+    module = resumed.unet_loras[0]
+    original_refresh = module.refresh_sds_bases
+
+    def tracked_refresh():
+        refresh_at.append(resumed.sds_completed_steps)
+        original_refresh()
+
+    monkeypatch.setattr(module, "refresh_sds_bases", tracked_refresh)
+
+    mid_state_dir = tmp_path / "extended_mid_state"
+    for i in range(11, 25):
+        _update(resumed_model, resumed, resumed_optimizer, i)
+        if i == 17:
+            accelerator.save_state(str(mid_state_dir))
+
+    # Re-stretched schedule for main_total=23, phases=3 over steps 12..25 (main_step 10..23):
+    # main_step 10..15 -> interval 2 (even: 10, 12, 14 -> steps 12, 14, 16)
+    # main_step 16..23 -> interval 3 (div by 3: 18, 21 -> steps 20, 23)
+    assert refresh_at == [12, 14, 16, 20, 23]
+    assert resumed.sds_completed_steps == 25
+    for p in resumed.parameters():
+        assert p.isfinite().all()
+
+    exported = resumed.export_state_dict()
+    infer_model = copy.deepcopy(resumed_baseline)
+    infer = create_network_from_weights(["_Block"], 1.7, exported, unet=infer_model, for_inference=True)
+    infer.apply_to(None, infer_model, apply_text_encoder=False, apply_unet=True)
+    assert not infer.load_state_dict(exported).missing_keys
+    x = torch.randn(2, 4, 7)
+    torch.testing.assert_close(infer_model(x), resumed_model(x), atol=3e-6, rtol=3e-6)
+
+    reference_state = copy.deepcopy(resumed.state_dict())
+    reference_out = resumed_model(x).detach()
+    accelerator.free_memory()
+
+    # A subsequent resume within the extended run (same total_steps=25) must be bit-identical.
+    second_model, second, _, second_optimizer = _sds(warmup=2, phases=3, total=25)
+    second, second_optimizer = accelerator.prepare(second, second_optimizer)
+    accelerator.load_state(str(mid_state_dir))
+    second.configure_sds_training(25)
+    assert second.sds_completed_steps == 18
+    for i in range(18, 25):
+        _update(second_model, second, second_optimizer, i)
+    for key, value in reference_state.items():
+        torch.testing.assert_close(value, second.state_dict()[key], atol=0, rtol=0)
+    torch.testing.assert_close(second_model(x), reference_out, atol=0, rtol=0)
+    accelerator.free_memory()
+
+
+def test_resume_extending_during_warmup_matches_fresh_extended_run(caplog):
+    short_model, short_net, _, short_opt = _sds(warmup=2, phases=3, total=11)
+    _update(short_model, short_net, short_opt, 0)
+    raw = copy.deepcopy(short_net.state_dict())
+    opt = copy.deepcopy(short_opt.state_dict())
+
+    resumed_model, resumed, _, resumed_opt = _sds(warmup=2, phases=3, total=25)
+    resumed.load_state_dict(raw)
+    resumed_opt.load_state_dict(opt)
+    with caplog.at_level("WARNING", logger="musubi_tuner.networks.lora"):
+        resumed.configure_sds_training(25)
+    assert any("extending total_steps from 11 to 25" in rec.message for rec in caplog.records)
+
+    fresh_model, fresh, _, fresh_opt = _sds(warmup=2, phases=3, total=25)
+    _update(fresh_model, fresh, fresh_opt, 0)
+    for i in range(1, 15):
+        _update(resumed_model, resumed, resumed_opt, i)
+        _update(fresh_model, fresh, fresh_opt, i)
+
+    for key, value in fresh.state_dict().items():
+        torch.testing.assert_close(value, resumed.state_dict()[key], atol=0, rtol=0)
+    x = torch.randn(2, 7)
+    assert torch.equal(fresh_model(x), resumed_model(x))

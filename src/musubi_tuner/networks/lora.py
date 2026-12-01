@@ -1023,8 +1023,21 @@ class LoRANetwork(torch.nn.Module):
                 f"warmup={saved_warmup}, phases={saved_phases}; current run has "
                 f"warmup={self.sds_warmup_steps}, phases={self.sds_update_phases}"
             )
-        if saved_step and saved_total and saved_total != total_steps:
-            raise ValueError(f"SDS-LoRA resume total_steps mismatch: checkpoint has {saved_total}, current run has {total_steps}")
+        if saved_step and saved_total and total_steps < saved_total:
+            raise ValueError(
+                f"SDS-LoRA resume total_steps cannot be smaller than checkpoint total_steps: "
+                f"checkpoint has {saved_total}, current run has {total_steps}"
+            )
+        if saved_step and total_steps < saved_step:
+            raise ValueError(f"SDS-LoRA resume total_steps ({total_steps}) cannot be smaller than completed steps ({saved_step})")
+        if saved_step and saved_total and total_steps > saved_total:
+            logger.warning(
+                "SDS-LoRA resume extending total_steps from %d to %d at step %d; "
+                "basis-refresh schedule will be re-stretched to the new total_steps",
+                saved_total,
+                total_steps,
+                saved_step,
+            )
         self.sds_total_steps.fill_(total_steps)
         self.sds_warmup_config.fill_(self.sds_warmup_steps)
         self.sds_update_phases_config.fill_(self.sds_update_phases)
@@ -1062,7 +1075,7 @@ class LoRANetwork(torch.nn.Module):
             return
         main_step = step - self.sds_warmup_steps
         main_total = total_steps - self.sds_warmup_steps
-        interval = max(1, math.ceil(self.sds_update_phases * main_step / main_total))
+        interval = min(self.sds_update_phases, max(1, math.ceil(self.sds_update_phases * main_step / main_total)))
         if main_step % interval == 0:
             for module in modules:
                 module.refresh_sds_bases()
