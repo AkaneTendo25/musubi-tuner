@@ -821,6 +821,7 @@ versions.
 | `--h3_compile_attention {inline,auto,opaque}` | `inline` | With `--compile`, how the attention kernel call is presented to Dynamo. `inline` (the default) traces the kernel call and leaves graph partitioning as without this flag. Details below. |
 | `--h3_quartet2_ffn` | off | Enable experimental NVFP4 FFNs in BF16 full fine-tuning. Requires Linux, Blackwell, CUDA nvcc, and PyTorch with NVFP4 scaled_mm. |
 | `--h3_quartet2_bf16_tail N` | `0` | Keep the last N main-block FFNs in BF16. On the 50-block model, `--h3_quartet2_ffn --h3_quartet2_bf16_tail 10` selects a 40/10 split. Leave at least one native block and resume with the same selection. |
+| `--h3_attention_mxfp8 {off,forward,forward_dx}` | `off` | Use MXFP8 for QKV and attention output projections during SM120 full fine-tuning. `forward_dx` also uses MXFP8 for input gradients. |
 | `--h3_swiglu_chunk_rows N` | `0` | Process each main-block feed-forward layer in sequence-row chunks to reduce peak VRAM. Start with `2048`; smaller values may save more memory but add overhead. Incompatible with `--compile`. |
 | `--h3_gradient_checkpointing_cpu_offload_pin_memory` | off | Pin CPU-offloaded checkpoint activations for faster transfers. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload` and substantial free system RAM. |
 | `--h3_reusable_activation_offload` | off | Reuse pinned CPU checkpoint buffers and prefetch them for backward. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload` and sufficient system RAM. |

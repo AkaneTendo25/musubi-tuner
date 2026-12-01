@@ -151,6 +151,11 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         return not getattr(args, "skip_final_save", False)
 
     def _validate_full_finetune_args(self, args: argparse.Namespace) -> None:
+        mx_mode = getattr(args, "h3_attention_mxfp8", "off")
+        if mx_mode not in {"off", "forward", "forward_dx"}:
+            raise ValueError(f"unsupported MXFP8 attention mode: {mx_mode}")
+        if mx_mode != "off" and getattr(args, "h3_checkpoint_keep", "none") not in {"none", "attention"}:
+            raise ValueError("--h3_attention_mxfp8 cannot use --h3_checkpoint_keep qkv/adaln/mlp")
         if (
             getattr(args, "h3_quartet2_ffn", False)
             or getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4"
@@ -293,6 +298,10 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         accelerator = result[0]
         if accelerator.num_processes != 1:
             raise ValueError("MiniMax H3 block-swapped full fine-tuning currently supports one process/GPU")
+        if getattr(args, "h3_attention_mxfp8", "off") != "off":
+            from musubi_tuner.minimax_h3.mxfp8_attention import preflight
+
+            preflight(accelerator.device)
         if getattr(args, "h3_quartet2_ffn", False):
             from musubi_tuner.minimax_h3.quartet2_ffn import load_quartet2_backend
 
@@ -338,6 +347,12 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             transformer.enable_quartet2_ffn(backend)
             if bf16_tail:
                 select_quartet2_bf16_tail(transformer, bf16_tail)
+        mx_mode = getattr(args, "h3_attention_mxfp8", "off")
+        if mx_mode != "off":
+            from musubi_tuner.minimax_h3.mxfp8_attention import install
+
+            install(transformer, mx_mode)
+            logger.info("MiniMax H3 MXFP8 attention training mode: %s", mx_mode)
         self._adaln_reduced = getattr(transformer, TABLE_KEY, None) is not None
         if self._adaln_reduced:
             reduced = [p for n, p in transformer.named_parameters() if ADALN_INFIX in n and p.requires_grad]
@@ -582,6 +597,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 "ss_h3_quartet2_bf16_tail": str(getattr(args, "h3_quartet2_bf16_tail", 0)),
             }
         )
+        if getattr(args, "h3_attention_mxfp8", "off") != "off":
+            metadata["ss_h3_attention_mxfp8"] = args.h3_attention_mxfp8
         if args.h3_freeze_blocks:
             metadata["ss_h3_freeze_blocks"] = args.h3_freeze_blocks
         if args.h3_freeze_params:
@@ -601,6 +618,12 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.description = "Full-parameter BF16 training for MiniMax H3 FL2VA and Ref2VA"
     parser.add_argument("--full_fp16", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--full_bf16", action="store_true", help="train MiniMax H3 weights directly in BF16")
+    parser.add_argument(
+        "--h3_attention_mxfp8",
+        choices=("off", "forward", "forward_dx"),
+        default="off",
+        help="experimental SM120 MXFP8 QKV and output projections for BF16 full fine-tuning",
+    )
     parser.add_argument(
         "--skip_final_save",
         action="store_true",
