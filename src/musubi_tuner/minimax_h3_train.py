@@ -22,6 +22,32 @@ from musubi_tuner.utils.safetensors_utils import mem_eff_save_file
 logger = logging.getLogger(__name__)
 
 
+def _match_immiscible_noise(video: torch.Tensor, noise: torch.Tensor) -> torch.Tensor:
+    """Assign the existing video noise draws by minimum total Euclidean distance."""
+    if not isinstance(video, torch.Tensor) or not isinstance(noise, torch.Tensor):
+        raise ValueError("--h3_immiscible requires video latents and noise as tensors")
+    if video.layout != torch.strided or noise.layout != torch.strided:
+        raise ValueError("--h3_immiscible requires strided video latents and noise")
+    if video.ndim != 5 or video.shape != noise.shape:
+        raise ValueError("--h3_immiscible requires matching homogeneous video latents and noise [B,C,T,H,W]")
+    if video.shape[0] not in (1, 2):
+        raise ValueError("--h3_immiscible supports video batch sizes 1 or 2 only")
+    if any(size == 0 for size in video.shape[1:]):
+        raise ValueError("--h3_immiscible requires nonempty video latent dimensions")
+    if video.device != noise.device:
+        raise ValueError("--h3_immiscible requires video latents and noise on the same device")
+    if not video.is_floating_point() or not noise.is_floating_point():
+        raise ValueError("--h3_immiscible requires floating-point video latents and noise")
+    if video.shape[0] == 1:
+        return noise
+
+    data = video.float().flatten(1)
+    draws = noise.float().flatten(1)
+    identity = (data - draws).norm(dim=1).sum()
+    swapped = (data - draws.flip(0)).norm(dim=1).sum()
+    return torch.where(swapped < identity, noise.flip(0), noise)
+
+
 def parse_block_spec(spec: str) -> set[int]:
     """Parse ``"0-19,45"`` into block indices; bounds are checked against the model later."""
     indices: set[int] = set()
@@ -151,6 +177,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         return not getattr(args, "skip_final_save", False)
 
     def _validate_full_finetune_args(self, args: argparse.Namespace) -> None:
+        if getattr(args, "h3_immiscible", False) and getattr(args, "h3_multi_timestep_per_clip", False):
+            raise ValueError("--h3_immiscible cannot be combined with --h3_multi_timestep_per_clip")
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
         if mx_mode not in {"off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"}:
             raise ValueError(f"unsupported MXFP8 attention mode: {mx_mode}")
@@ -432,6 +460,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 target_swap = short_swap
             model = accelerator.unwrap_model(network).transformer
             model.offloader.set_trainable_residency(target_swap)
+        if getattr(args, "h3_immiscible", False):
+            noise = _match_immiscible_noise(batch.get("latents", latents), noise)
         return super().process_batch(
             args,
             accelerator,
@@ -674,6 +704,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         nargs=2,
         metavar=("SWAP", "MAX_LATENT_FRAMES"),
         help="use this smaller swap count for video batches within the latent-frame limit",
+    )
+    parser.add_argument(
+        "--h3_immiscible",
+        action="store_true",
+        help="assign existing video noise draws by minimum Euclidean distance for batch size 1 or 2",
     )
     parser.add_argument(
         "--block_swap_pin_pool_blocks",
