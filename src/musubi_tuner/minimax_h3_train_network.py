@@ -5501,6 +5501,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
     def on_train_start(self, args, accelerator, network, transformer, optimizer) -> None:
         super().on_train_start(args, accelerator, network, transformer, optimizer)
+        if getattr(args, "block_swap_h2d_only", False):
+            from musubi_tuner.minimax_h3.lora_streaming import install_lora_streaming_boundaries
+
+            install_lora_streaming_boundaries(accelerator.unwrap_model(transformer), accelerator.unwrap_model(network))
         self._refresh_privileged_teacher_ema_after_prepare(args, accelerator, network)
         self._install_fused_optimizer(args, accelerator, optimizer)
         if getattr(args, "h3_fused_elementwise", False) and isinstance(network, torch.nn.Module):
