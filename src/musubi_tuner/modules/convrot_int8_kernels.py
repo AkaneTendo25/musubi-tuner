@@ -687,7 +687,7 @@ if HAS_TRITON:
             stride_dr=down2d.stride(1),
             stride_ur=up_transposed.stride(0),
             stride_un=up_transposed.stride(1),
-            block_r=triton.next_power_of_2(rank),
+            block_r=max(16, triton.next_power_of_2(rank)),
         )
         return output.reshape(*x.shape[:-1], n)
 
