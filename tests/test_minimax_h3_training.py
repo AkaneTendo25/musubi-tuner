@@ -2627,6 +2627,37 @@ def test_h3_timestep_bucket_pool_round_trips_through_accelerator_state_hooks(tmp
     assert trainer.timestep_range_pool == [(0.0, 0.25), (0.5, 0.75)]
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_h3_trainer_installs_opt_in_convrot_bf16_dequant(enabled):
+    from musubi_tuner.modules.convrot_int8_utils import apply_convrot_int8_monkey_patch
+
+    class Transformer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = nn.Linear(8, 5, bias=False)
+
+        def set_gradient_checkpointing_blocks(self, _value):
+            pass
+
+        def set_activation_cpu_offload_pin_memory(self, _value):
+            pass
+
+        def set_attention_cache_blocks(self, _value):
+            pass
+
+    transformer = Transformer()
+    apply_convrot_int8_monkey_patch(transformer, {"layer.scale_weight": torch.ones(5, 1)}, groupsize=4)
+    args = create_parser().parse_args(["--h3_convrot_int8"] + (["--h3_convrot_int8_fused_bf16_dequant"] if enabled else []))
+    args.h3_fused_qk_norm_rope = False
+    args.h3_fused_indexed_adaln = False
+    args.h3_fused_swiglu = False
+    accelerator = SimpleNamespace(register_save_state_pre_hook=lambda _: None, register_load_state_pre_hook=lambda _: None)
+
+    MiniMaxH3NetworkTrainer().on_transformer_loaded(args, accelerator, transformer)
+
+    assert getattr(transformer.layer, "_convrot_fused_bf16_dequant", False) is enabled
+
+
 class MiniMaxH3TransformerBlock(nn.Module):
     def __init__(self):
         super().__init__()

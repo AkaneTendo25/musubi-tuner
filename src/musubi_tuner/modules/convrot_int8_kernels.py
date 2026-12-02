@@ -169,12 +169,42 @@ def dequantize_int8_convrot_weight(q: torch.Tensor, scale: torch.Tensor, group_s
     return _rotate_weight(q.float() * scale, h, group_size)
 
 
+def dequantize_int8_weight_bf16(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Dequantize contiguous INT8 rows using the same BF16 scale rounding as PyTorch."""
+    if (
+        HAS_TRITON
+        and weight.is_cuda
+        and weight.dtype == torch.int8
+        and weight.ndim == 2
+        and weight.is_contiguous()
+        and 0 < weight.numel() <= 2**31 - 1024
+        and scale.device == weight.device
+        and scale.dtype == torch.float32
+        and scale.is_contiguous()
+        and scale.numel() == weight.shape[0]
+    ):
+        result = torch.empty_like(weight, dtype=torch.bfloat16)
+        _dequantize_int8_bf16_kernel[(triton.cdiv(weight.numel(), 1024),)](
+            weight, scale, result, weight.numel(), weight.shape[1], 1024
+        )
+        return result
+    return weight.to(torch.bfloat16) * scale.reshape(-1, 1).to(torch.bfloat16)
+
+
 # =============================================================================
 # Triton kernels (from comfy_kitchen/backends/triton/quantization.py INT8 section:
 # per-row activation quantization + INT8 GEMM with fused dequantization epilogue)
 # =============================================================================
 
 if HAS_TRITON:
+
+    @triton.jit
+    def _dequantize_int8_bf16_kernel(weight, scale, output, elements: tl.constexpr, columns: tl.constexpr, block: tl.constexpr):
+        index = tl.program_id(0) * block + tl.arange(0, block)
+        valid = index < elements
+        value = tl.load(weight + index, valid, 0).to(tl.float32)
+        factor = tl.load(scale + index // columns, valid, 0).to(tl.bfloat16).to(tl.float32)
+        tl.store(output + index, value * factor, valid)
 
     @triton.jit
     def _quantize_rowwise_kernel(

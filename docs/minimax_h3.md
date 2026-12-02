@@ -964,6 +964,7 @@ mutually exclusive.
 | `--h3_convrot_int8` | Quantize the released BF16 checkpoint to ConvRot INT8 at load. Rejects `--fp8_base` and `--int8_convrot_base`. |
 | `--h3_convrot_int8_fwd bf16` | Default `int8`. `bf16` evaluates the matmul in BF16 without changing stored weights; usually faster on GPUs with fast BF16, measure both. |
 | `--h3_convrot_int8_bwd int8` | Default `bf16`. INT8 input-gradient path; incompatible with `--h3_convrot_int8_fwd bf16`, which leaves no rotated activations. With `--h3_convrot_int8` it requires Triton; on a pre-quantized `--int8_convrot_base` it falls back to `torch._int_mm` and then to a dense matmul. |
+| `--h3_convrot_int8_fused_bf16_dequant` | Opt-in fused INT8-to-BF16 dequantization for input gradients. Requires online `--h3_convrot_int8`, INT8 forward and BF16 backward. Uses the regular dequantization for unsupported tensors or without CUDA/Triton. |
 | `--h3_convrot_int8_lora_fused` | Fuse LoRA application into supported ConvRot INT8 linear calls. Requires an INT8 ConvRot base (online or pre-quantized), `--h3_convrot_int8_fwd int8`, `--h3_convrot_int8_bwd int8`, and triton. |
 | `--fp8_base` | Scaled FP8. `--h3_fp8_quantization_mode` selects `block` (default, finest), `channel`, or `tensor`. |
 | `--int8_convrot_base` | Load the released pre-quantized checkpoint instead of quantizing at load (see below). |

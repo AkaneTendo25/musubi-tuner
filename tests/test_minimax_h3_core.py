@@ -3796,6 +3796,16 @@ def test_h3_online_convrot_targets_only_transformer_weights():
         ({"h3_convrot_int8": True, "int8_convrot_base": True}, "drop --fp8_base"),
         ({"h3_convrot_int8_bwd": "int8"}, "requires --h3_convrot_int8"),
         ({"h3_convrot_int8_fwd": "bf16"}, "requires --h3_convrot_int8"),
+        ({"h3_convrot_int8_fused_bf16_dequant": True}, "requires --h3_convrot_int8"),
+        ({"int8_convrot_base": True, "h3_convrot_int8_fused_bf16_dequant": True}, "requires --h3_convrot_int8"),
+        (
+            {"h3_convrot_int8": True, "h3_convrot_int8_fwd": "bf16", "h3_convrot_int8_fused_bf16_dequant": True},
+            "requires --h3_convrot_int8",
+        ),
+        (
+            {"h3_convrot_int8": True, "h3_convrot_int8_bwd": "int8", "h3_convrot_int8_fused_bf16_dequant": True},
+            "requires --h3_convrot_int8",
+        ),
         (
             {"h3_convrot_int8": True, "h3_convrot_int8_fwd": "bf16", "h3_convrot_int8_bwd": "int8"},
             "no rotated activations",
@@ -3811,6 +3821,16 @@ def test_h3_online_convrot_rejects_conflicting_quantization(flags, message):
 
     with pytest.raises(ValueError, match=message):
         MiniMaxH3NetworkTrainer().handle_model_specific_args(args)
+
+
+def test_h3_online_convrot_fused_bf16_dequant_is_opt_in():
+    from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer, create_parser
+
+    parser = create_parser()
+    assert not parser.parse_args([]).h3_convrot_int8_fused_bf16_dequant
+    args = parser.parse_args(["--sdpa", "--h3_convrot_int8", "--h3_convrot_int8_fused_bf16_dequant"])
+    MiniMaxH3NetworkTrainer().handle_model_specific_args(args)
+    assert args.h3_convrot_int8_fused_bf16_dequant
 
 
 def _convrot_linear(in_features=256, out_features=128, bias=True, seed=0):

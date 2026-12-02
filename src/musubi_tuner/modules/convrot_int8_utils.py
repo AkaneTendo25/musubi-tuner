@@ -30,6 +30,7 @@ from musubi_tuner.modules.convrot_int8_kernels import (
     HAS_TRITON,
     _build_hadamard,
     _rotate_activation,
+    dequantize_int8_weight_bf16,
     int8_linear,
     int8_lora_linear,
     quantize_int8_convrot_weight,
@@ -187,7 +188,7 @@ def _unrotated_weight(wq: torch.Tensor, w_scale: torch.Tensor, groupsize: int, d
 class ConvRotInt8LinearFn(torch.autograd.Function):
     @staticmethod
     @torch.amp.custom_fwd(device_type="cuda")
-    def forward(ctx, x, wq, w_scale, bias, groupsize, bwd_mode, fwd_mode="int8", streamed_module=None):
+    def forward(ctx, x, wq, w_scale, bias, groupsize, bwd_mode, fwd_mode="int8", streamed_module=None, fused_bf16_dequant=False):
         # x: [..., K] bf16/fp16, wq: [N, K] int8 (rotated basis), w_scale: [N, 1] fp32
         # F.linear casts its inputs to the autocast dtype under autocast; the fused kernel
         # bypasses F.linear, so replicate that here. In K2 the fp32 modulation adds promote
@@ -217,6 +218,7 @@ class ConvRotInt8LinearFn(torch.autograd.Function):
         ctx.groupsize = groupsize
         ctx.bwd_mode = bwd_mode
         ctx.fwd_mode = fwd_mode
+        ctx.fused_bf16_dequant = fused_bf16_dequant
         ctx.bias_needs_grad = bias is not None and bias.requires_grad
         return out
 
@@ -249,13 +251,16 @@ class ConvRotInt8LinearFn(torch.autograd.Function):
                     gx_rot = int8_linear(g_scaled, transpose_int8_contiguous_or_fallback(wq), one, None, grad_out.dtype, False, gs)
                 else:
                     # transient bf16 dequant of the rotated weight (stays in rotated basis)
-                    w_rot = wq.to(grad_out.dtype) * w_scale.reshape(-1, 1).to(grad_out.dtype)
+                    if ctx.fused_bf16_dequant and grad_out.dtype == torch.bfloat16:
+                        w_rot = dequantize_int8_weight_bf16(wq, w_scale)
+                    else:
+                        w_rot = wq.to(grad_out.dtype) * w_scale.reshape(-1, 1).to(grad_out.dtype)
                     gx_rot = g2d @ w_rot  # [M, K]
                 h = _build_hadamard(gs, device=gx_rot.device, dtype=gx_rot.dtype)
                 grad_x = _rotate_activation(gx_rot, h, gs).reshape(*grad_out.shape[:-1], wq.shape[1])
 
         grad_bias = g2d.sum(dim=0) if ctx.bias_needs_grad else None
-        return grad_x, None, None, grad_bias, None, None, None, None
+        return grad_x, None, None, grad_bias, None, None, None, None, None
 
 
 class ConvRotInt8LoRAFn(torch.autograd.Function):
@@ -340,6 +345,7 @@ def convrot_int8_linear_forward_patch(self: nn.Linear, x):
         self._convrot_bwd_mode,
         getattr(self, "_convrot_fwd_mode", "int8"),
         self if getattr(self, "_musubi_h2d_streamed_weight", False) else None,
+        getattr(self, "_convrot_fused_bf16_dequant", False),
     )
 
 
@@ -410,6 +416,17 @@ def apply_convrot_int8_monkey_patch(
 
     logger.info(f"Number of ConvRot INT8 monkey-patched Linear layers: {patched_count}")
     return model
+
+
+def enable_convrot_int8_fused_bf16_dequant(model) -> int:
+    """Enable fused BF16 dequantization on online ConvRot INT8 linear layers."""
+    count = 0
+    for module in model.modules():
+        if isinstance(module, nn.Linear) and hasattr(module, "_convrot_groupsize"):
+            module._convrot_fused_bf16_dequant = True
+            count += 1
+    logger.info("Enabled fused ConvRot INT8 BF16 dequantization on %d Linear layers", count)
+    return count
 
 
 def enable_convrot_int8_lora_fusion(model) -> int:

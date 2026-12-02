@@ -5103,6 +5103,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if args.h3_convrot_int8 and (args.fp8_base or args.int8_convrot_base):
             raise ValueError("--h3_convrot_int8 quantizes the BF16 checkpoint itself; drop --fp8_base/--int8_convrot_base")
         convrot_int8_active = args.h3_convrot_int8 or args.int8_convrot_base
+        if getattr(args, "h3_convrot_int8_fused_bf16_dequant", False) and not (
+            args.h3_convrot_int8 and args.h3_convrot_int8_fwd == "int8" and args.h3_convrot_int8_bwd == "bf16"
+        ):
+            raise ValueError(
+                "--h3_convrot_int8_fused_bf16_dequant requires --h3_convrot_int8 with "
+                "--h3_convrot_int8_fwd int8 and --h3_convrot_int8_bwd bf16"
+            )
         if args.h3_convrot_int8_bwd == "int8" and not convrot_int8_active:
             raise ValueError("--h3_convrot_int8_bwd int8 requires --h3_convrot_int8 or --int8_convrot_base")
         if args.h3_convrot_int8_fwd == "bf16" and not convrot_int8_active:
@@ -6029,6 +6036,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         set_swiglu_chunk_rows = getattr(transformer, "set_swiglu_chunk_rows", None)
         if callable(set_swiglu_chunk_rows):
             set_swiglu_chunk_rows(getattr(args, "h3_swiglu_chunk_rows", 0))
+        if getattr(args, "h3_convrot_int8_fused_bf16_dequant", False):
+            from musubi_tuner.modules.convrot_int8_utils import enable_convrot_int8_fused_bf16_dequant
+
+            enabled = enable_convrot_int8_fused_bf16_dequant(transformer)
+            if enabled == 0:
+                raise RuntimeError("--h3_convrot_int8_fused_bf16_dequant found no ConvRot INT8 Linear layers")
         if args.h3_convrot_int8_lora_fused:
             from musubi_tuner.modules.convrot_int8_utils import enable_convrot_int8_lora_fusion
 
@@ -12092,6 +12105,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_convrot_int8": str(args.h3_convrot_int8),
             "ss_h3_convrot_int8_bwd": args.h3_convrot_int8_bwd,
             "ss_h3_convrot_int8_fwd": args.h3_convrot_int8_fwd,
+            "ss_h3_convrot_int8_fused_bf16_dequant": str(bool(getattr(args, "h3_convrot_int8_fused_bf16_dequant", False))),
             "ss_h3_convrot_int8_lora_fused": str(args.h3_convrot_int8_lora_fused),
             "ss_h3_adaln_rank": str(args.h3_adaln_rank if args.h3_adaln_rank is not None else "full"),
             "ss_h3_reference_image_short_edge": str(args.reference_image_short_edge),
@@ -13572,6 +13586,14 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "INT8 kernel; 'bf16' undoes the rotation on the weight instead and hands the vendor GEMM an ordinary "
             "matrix. The stored weights and the arithmetic result are the same either way, so this trades "
             "quantized compute for a better-tuned kernel and is worth measuring on GPUs with fast BF16"
+        ),
+    )
+    parser.add_argument(
+        "--h3_convrot_int8_fused_bf16_dequant",
+        action="store_true",
+        help=(
+            "fuse INT8 weight conversion and row scaling in BF16 input-gradient computation; requires "
+            "--h3_convrot_int8 with INT8 forward and BF16 backward, and falls back for unsupported tensors"
         ),
     )
     parser.add_argument(
