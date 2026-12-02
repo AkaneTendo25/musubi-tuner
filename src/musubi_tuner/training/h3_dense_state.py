@@ -76,10 +76,26 @@ def install_adafactor_state_restore(optimizer):
             len(saved["params"]) != len(current["params"]) for saved, current in zip(saved_groups, _optimizer.param_groups)
         ):
             raise ValueError("dense Adafactor checkpoint parameter groups do not match")
+        apollo_enabled = bool(getattr(_optimizer, "_h3_apollo_mini", False))
+        if any(saved.get("h3_apollo_mini", False) is not apollo_enabled for saved in saved_groups):
+            raise ValueError("dense optimizer checkpoint APOLLO-Mini mode does not match the current run")
+        if apollo_enabled:
+            from musubi_tuner.modules.apollo_mini import validate_apollo_state
+
+            for saved in saved_groups:
+                if (
+                    saved.get("scale_parameter", True)
+                    or saved.get("relative_step", True)
+                    or saved.get("beta1") is not None
+                    or float(saved.get("weight_decay") or 0) != 0
+                ):
+                    raise ValueError("invalid APOLLO-Mini checkpoint optimizer settings")
         pending.clear()
         for saved, current in zip(saved_groups, _optimizer.param_groups):
             for key, parameter in zip(saved["params"], current["params"]):
                 state = state_dict["state"].get(key, {})
+                if apollo_enabled:
+                    validate_apollo_state(parameter, state)
                 pending[parameter] = {name: value for name, value in state.items() if isinstance(value, torch.Tensor)}
 
     def after_load(_optimizer):
@@ -153,6 +169,7 @@ class DenseStateHooks:
                     "format_version": FORMAT_VERSION,
                     "tensors": {name: {"shape": list(tensor.shape), "dtype": str(tensor.dtype)} for name, tensor in state.items()},
                     "optimizer_groups": optimizer_signature(self.transformer, self.optimizer),
+                    "h3_apollo_mini": bool(getattr(self.optimizer, "_h3_apollo_mini", False)),
                 }
                 temporary = output / "model.safetensors.tmp"
                 mem_eff_save_file(state, str(temporary), {"format": "pt", "h3_dense_state": str(FORMAT_VERSION)})
@@ -177,6 +194,7 @@ class DenseStateHooks:
         state = logical_state(self.transformer)
         expected = {name: {"shape": list(tensor.shape), "dtype": str(tensor.dtype)} for name, tensor in state.items()}
         manifest = None
+        apollo_enabled = bool(getattr(self.optimizer, "_h3_apollo_mini", False))
         if manifest_path.is_file():
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             if manifest.get("format_version") != FORMAT_VERSION:
@@ -185,6 +203,10 @@ class DenseStateHooks:
                 raise ValueError("dense H3 checkpoint tensor names/shapes/dtypes do not match the current transformer")
             if manifest.get("optimizer_groups") != optimizer_signature(self.transformer, self.optimizer):
                 raise ValueError("dense H3 checkpoint optimizer parameter names/order/trainability do not match")
+            if manifest.get("h3_apollo_mini", False) is not apollo_enabled:
+                raise ValueError("dense optimizer checkpoint APOLLO-Mini mode does not match the current run")
+        elif apollo_enabled:
+            raise ValueError("APOLLO-Mini resume requires a dense H3 optimizer manifest")
         with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as reader:
             if manifest is None and "h3_dense_state" in (reader.metadata() or {}):
                 raise ValueError("dense H3 checkpoint publication is incomplete: h3_dense_state.json is missing")

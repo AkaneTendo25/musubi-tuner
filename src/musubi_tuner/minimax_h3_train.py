@@ -269,6 +269,17 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                     "--adafactor_triton requires manual-LR Adafactor arguments: "
                     "--optimizer_args scale_parameter=False relative_step=False warmup_init=False"
                 )
+        if getattr(args, "h3_apollo_mini", False):
+            if not args.adafactor_triton:
+                raise ValueError("--h3_apollo_mini requires --adafactor_triton")
+            if optimizer_args.get("beta1", "none") != "none":
+                raise ValueError("--h3_apollo_mini requires Adafactor beta1=None")
+            try:
+                weight_decay = float(optimizer_args.get("weight_decay", "0"))
+            except ValueError:
+                raise ValueError("--h3_apollo_mini requires Adafactor weight_decay=0") from None
+            if weight_decay != 0:
+                raise ValueError("--h3_apollo_mini requires Adafactor weight_decay=0")
         if args.block_swap_trainable_ring and not (args.blocks_to_swap or 0):
             raise ValueError("--block_swap_trainable_ring requires --blocks_to_swap")
         if getattr(args, "h3_multi_timestep_per_clip", False):
@@ -603,7 +614,12 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         # replacement would update early. Patch only the underlying optimizer so
         # the wrapper retains its step/zero_grad semantics.
         raw_optimizer = getattr(optimizer, "optimizer", optimizer)
-        if args.adafactor_triton:
+        if getattr(args, "h3_apollo_mini", False):
+            from musubi_tuner.modules.apollo_mini import patch_apollo_mini
+
+            patch_apollo_mini(raw_optimizer)
+            logger.info("MiniMax H3 dense training uses APOLLO-Mini on supported BF16 matrices")
+        elif args.adafactor_triton:
             from musubi_tuner.modules.adafactor_triton import patch_adafactor_triton
 
             patch_adafactor_triton(raw_optimizer)
@@ -643,6 +659,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 "ss_training_type": "full_finetune",
                 "ss_fused_backward_pass": str(args.fused_backward_pass),
                 "ss_adafactor_triton": str(args.adafactor_triton),
+                "ss_h3_apollo_mini": str(bool(getattr(args, "h3_apollo_mini", False))),
                 "ss_block_swap_trainable_ring": str(args.block_swap_trainable_ring),
                 "ss_h3_quartet2_ffn": str(bool(getattr(args, "h3_quartet2_ffn", False))),
                 "ss_h3_quartet2_backward": (
@@ -672,6 +689,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.description = "Full-parameter BF16 training for MiniMax H3 FL2VA and Ref2VA"
     parser.add_argument("--full_fp16", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--full_bf16", action="store_true", help="train MiniMax H3 weights directly in BF16")
+    parser.add_argument(
+        "--h3_apollo_mini",
+        action="store_true",
+        help="use experimental APOLLO-Mini on supported dense BF16 matrices; requires --adafactor_triton",
+    )
     parser.add_argument(
         "--h3_attention_mxfp8",
         choices=("off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"),
