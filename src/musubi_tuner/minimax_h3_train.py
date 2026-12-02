@@ -243,6 +243,17 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 )
         if args.block_swap_trainable_ring and not (args.blocks_to_swap or 0):
             raise ValueError("--block_swap_trainable_ring requires --blocks_to_swap")
+        if getattr(args, "h3_multi_timestep_per_clip", False):
+            if args.gradient_accumulation_steps != 1:
+                raise ValueError("--h3_multi_timestep_per_clip requires one optimizer update per clip pair")
+            if args.num_timestep_buckets is not None:
+                raise ValueError("--h3_multi_timestep_per_clip does not support --num_timestep_buckets")
+            if getattr(args, "h3_projection_scale", None) is not None:
+                raise ValueError("--h3_multi_timestep_per_clip does not support --h3_projection_scale")
+            for name in ("h3_timestep_focus_probability", "h3_sparse_teacher_loss_weight", "h3_sparse_router"):
+                if getattr(args, name, 0):
+                    raise ValueError(f"--h3_multi_timestep_per_clip does not support --{name}")
+            args.h3_batched_microbatch = True
         short_residency = getattr(args, "h3_short_batch_swap", None)
         if short_residency is not None:
             short_swap, max_latent_frames = short_residency
@@ -399,6 +410,19 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         vae,
         global_step,
     ):
+        if getattr(args, "h3_multi_timestep_per_clip", False):
+            if latents.ndim != 5 or latents.shape[0] != 1:
+                raise ValueError("--h3_multi_timestep_per_clip requires one video clip per dataset batch")
+            batch = {
+                key: torch.cat((value, value))
+                if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == 1
+                else value * 2
+                if isinstance(value, (list, tuple)) and len(value) == 1
+                else value
+                for key, value in batch.items()
+            }
+            latents = torch.cat((latents, latents))
+            noise = torch.cat((noise, torch.randn_like(noise)))
         short_residency = getattr(args, "h3_short_batch_swap", None)
         if short_residency is not None:
             short_swap, max_latent_frames = short_residency
@@ -638,6 +662,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--h3_split_trainable_ring",
         action="store_true",
         help="use separate H2D and D2H streams with displaced prefetch in the three-slot trainable ring",
+    )
+    parser.add_argument(
+        "--h3_multi_timestep_per_clip",
+        action="store_true",
+        help="train on two independent noise and timestep draws per clip in one update",
     )
     parser.add_argument(
         "--h3_short_batch_swap",

@@ -8363,6 +8363,71 @@ def test_native_h3_backend_batches_layout_homogeneous_items():
     assert torch.isfinite(transformer.blocks[0].attn.qkv_proj.weight.grad).all()
 
 
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))]
+)
+def test_native_h3_independent_batch_timesteps(device):
+    torch.manual_seed(3)
+    config = MiniMaxH3TransformerConfig(
+        num_attention_heads=2,
+        attention_head_dim=16,
+        hidden_size=24,
+        num_layers=2,
+        num_refiner_layers=1,
+        ffn_dim=32,
+        in_channels=4,
+        audio_in_channels=6,
+        patch_size=(1, 2, 2),
+        text_dim=8,
+        freq_dim=8,
+        time_embed_hidden_dim=24,
+        time_embed_dim=16,
+        rope_freq_dim=2,
+    )
+    transformer = MiniMaxH3Transformer(config).to(device)
+    backend = _NativeTrainingBackend(transformer)
+
+    def item(seed: int, tokens: int, sigma: float):
+        generator = torch.Generator(device=device).manual_seed(101)
+        noise_generator = torch.Generator(device=device).manual_seed(seed)
+        video = torch.randn(1, 4, 2, 4, 4, generator=generator, device=device)
+        audio = torch.randn(1, 2, 6, 3, generator=generator, device=device)
+        video_noise = torch.randn(video.shape, generator=noise_generator, device=device)
+        audio_noise = torch.randn(audio.shape, generator=noise_generator, device=device)
+        inputs = prepare_joint_noisy_inputs(video, audio, video_noise, audio_noise, torch.tensor([sigma], device=device))
+        batch = {
+            H3_TEXT_HIDDEN_KEY: [torch.randn(tokens, 8, generator=generator, device=device)],
+            H3_TEXT_TOKEN_TAGS_KEY: [torch.ones(tokens, dtype=torch.long, device=device)],
+            H3_CONDITIONING_TASK_KEY: [torch.tensor(H3_CONDITIONING_TASK_IDS["t2va"], device=device)],
+        }
+        return {
+            "batch": batch,
+            "video_hidden_states": inputs.video,
+            "audio_hidden_states": inputs.audio,
+            "video_timestep": inputs.video_timestep,
+            "audio_timestep": inputs.audio_timestep,
+        }, inputs
+
+    calls = [item(101, tokens=4, sigma=0.25)[0], item(202, tokens=4, sigma=0.875)[0]]
+    solo = [backend.predict_training(transformer, **call) for call in calls]
+    batch = backend.predict_training_batched(transformer, calls, text_rows_padded_to=4, independent_timesteps=True)
+    for merged, separate in zip(batch, solo, strict=True):
+        torch.testing.assert_close(merged.video, separate.video, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(merged.audio, separate.audio, rtol=1e-5, atol=1e-6)
+
+    def loss(predictions):
+        return sum(p.video.square().mean() + p.audio.square().mean() for p in predictions) / 2
+
+    weights = [transformer.blocks[0].attn.qkv_proj.weight, transformer.video_patch_proj.weight]
+    sequential_grads = torch.autograd.grad(loss(solo), weights)
+    batched_grads = torch.autograd.grad(loss(batch), weights)
+    for merged, separate in zip(batched_grads, sequential_grads, strict=True):
+        torch.testing.assert_close(merged, separate, rtol=1e-4, atol=1e-6)
+
+    with pytest.raises(ValueError, match="shared packed timestep"):
+        backend.predict_training_batched(transformer, calls, text_rows_padded_to=4)
+
+
 def _flag_args(*extra):
     argv = ["--sdpa"]
     for value in extra:
@@ -8515,6 +8580,8 @@ def test_batched_microbatch_groups_long_sequences_by_exact_text_length():
     # length, so neither forward carries padding or an attention mask.
     assert backend.invocations == [(1, 2), (1, 4)]
     assert torch.isfinite(loss)
+    assert loss.item() == pytest.approx(metrics["loss/video"])
+    assert metrics[h3_train_network.LOSS_FOR_AVERAGE_KEY] == pytest.approx(metrics["loss/video"])
 
 
 def test_batched_microbatch_keeps_one_maskless_group_for_equal_long_texts():
@@ -8698,3 +8765,36 @@ def test_h3_sample_keep_dit_resident_oom_falls_back_to_evacuation(monkeypatch):
 
     assert transformer.calls == [("offload",), ("restore", "cpu"), ("inference",)]
     assert decoder.decoded == 2
+
+
+def test_independent_batched_caption_dropout_uses_empty_layout():
+    class EmptyLayoutBackend(_RecordingBatchedBackend):
+        def predict_training_batched(self, transformer, calls, text_rows_padded_to, *, independent_timesteps):
+            assert independent_timesteps
+            assert [call["conditioning"] for call in calls] == ["empty", "empty"]
+            return super().predict_training_batched(transformer, calls, text_rows_padded_to)
+
+    backend = EmptyLayoutBackend()
+    args, trainer = _grouping_trainer(backend)
+    args.h3_multi_timestep_per_clip = True
+    args.h3_caption_dropout_rate = 1.0
+    video, batch = _long_video_batch(5, 5)
+    batch[H3_EMPTY_TEXT_HIDDEN_KEY] = [torch.randn(2, 8), torch.randn(2, 8)]
+    batch[H3_EMPTY_TEXT_TOKEN_TAGS_KEY] = [torch.ones(2, dtype=torch.long)] * 2
+    loss, metrics = trainer.process_batch(
+        args,
+        _FakeAccelerator(),
+        object(),
+        _ToggleNetwork(object()),
+        batch,
+        video,
+        torch.randn_like(video),
+        None,
+        torch.float32,
+        torch.float32,
+        None,
+        0,
+    )
+    assert backend.invocations == [(2, 2)]
+    assert metrics["h3/batched_microbatch"] == 1.0
+    assert torch.isfinite(loss)

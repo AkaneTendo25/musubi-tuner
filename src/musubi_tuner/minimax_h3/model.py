@@ -1008,7 +1008,7 @@ class MiniMaxH3FinalLayer(nn.Module):
     ) -> MiniMaxH3TransformerOutput:
         shift, scale = self.adaln_proj(timestep_embedding).to(hidden_states.dtype).chunk(2, dim=-1)
         media_indices = torch.cat((video_indices, audio_indices))
-        media_timestep_indices = timestep_indices.index_select(0, media_indices)
+        media_timestep_indices = timestep_indices.index_select(-1, media_indices)
         media = self.norm(hidden_states.index_select(1, media_indices))
         media = media * (1.0 + gather_adaln(scale, media_timestep_indices))
         media = media + gather_adaln(shift, media_timestep_indices)
@@ -1851,12 +1851,11 @@ class MiniMaxH3Transformer(nn.Module):
         sequence_length = position_ids.shape[0]
         if position_ids.shape != (sequence_length, 3):
             raise ValueError(f"position_ids must have shape (sequence_length, 3), got {tuple(position_ids.shape)}")
-        # timestep_indices stay shared across the batch: layout-homogeneous
-        # items share the step's sigma schedule, so every item's row ``s`` reads
-        # the same modulation entry. token_tags may carry a batch axis -- the
-        # per-item padding that text padded to a common length produces.
-        if timestep_indices.shape != (sequence_length,):
-            raise ValueError(f"H3 timestep_indices must have shape (sequence,), got {tuple(timestep_indices.shape)}")
+        if timestep_indices.shape != (sequence_length,) and timestep_indices.shape != (
+            video_hidden_states.shape[0],
+            sequence_length,
+        ):
+            raise ValueError("H3 timestep_indices must match the packed sequence and optional batch axis")
         if token_tags.ndim not in (1, 2) or token_tags.shape[-1] != sequence_length:
             raise ValueError(f"H3 token_tags must have shape (sequence,) or (batch, sequence), got {tuple(token_tags.shape)}")
         if reference_sparse_layout is not None:

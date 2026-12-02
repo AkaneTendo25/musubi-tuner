@@ -1605,7 +1605,7 @@ class _NativeTrainingBackend:
     _BATCHED_SHARED_KEYS = ("timestep", "timestep_indices", "position_ids", "video_indices", "audio_indices", "text_indices")
 
     def predict_training_batched(
-        self, transformer: torch.nn.Module, calls: Sequence[dict], text_rows_padded_to: int
+        self, transformer: torch.nn.Module, calls: Sequence[dict], text_rows_padded_to: int, *, independent_timesteps: bool = False
     ) -> list[H3ModelPrediction]:
         """One transformer pass over several layout-homogeneous training forwards.
 
@@ -1625,11 +1625,14 @@ class _NativeTrainingBackend:
         if len(prepared) == 1:
             return [prepared[0].decode(transformer(**prepared[0].kwargs))]
         first = prepared[0].kwargs
+        shared_keys = self._BATCHED_SHARED_KEYS
+        if independent_timesteps:
+            shared_keys = tuple(key for key in shared_keys if key not in ("timestep", "timestep_indices"))
         layout_diffs: list[torch.Tensor] = []
         for item_kwargs in (item.kwargs for item in prepared[1:]):
             if set(item_kwargs) != set(first):
                 raise ValueError("H3 batched micro-batch items disagree on the prepared argument set; refusing to stack")
-            for key in self._BATCHED_SHARED_KEYS:
+            for key in shared_keys:
                 expected, actual = first[key], item_kwargs[key]
                 if expected.shape != actual.shape or expected.dtype != actual.dtype or expected.device != actual.device:
                     raise ValueError(f"H3 batched micro-batch items disagree on the shared packed {key}; refusing to stack")
@@ -1644,7 +1647,7 @@ class _NativeTrainingBackend:
             # One device read for every shared-key comparison; the named key is
             # recovered on the failure path only.
             for item_kwargs in (item.kwargs for item in prepared[1:]):
-                for key in self._BATCHED_SHARED_KEYS:
+                for key in shared_keys:
                     if not torch.equal(first[key], item_kwargs[key]):
                         raise ValueError(f"H3 batched micro-batch items disagree on the shared packed {key}; refusing to stack")
         merged = dict(first)
@@ -1657,6 +1660,16 @@ class _NativeTrainingBackend:
                 merged[key] = torch.stack(parts)
             else:
                 merged[key] = torch.cat(parts)
+        if independent_timesteps:
+            tables, indices = [], []
+            offset = 0
+            for item in prepared:
+                table = item.kwargs["timestep"]
+                tables.append(table)
+                indices.append(item.kwargs["timestep_indices"] + offset)
+                offset += table.shape[0]
+            merged["timestep"] = torch.cat(tables)
+            merged["timestep_indices"] = torch.stack(indices)
         merged["token_tags_have_padding"] = any(item.kwargs["token_tags_have_padding"] for item in prepared)
         output = transformer(**merged)
         prediction = prepared[0].decode(output)

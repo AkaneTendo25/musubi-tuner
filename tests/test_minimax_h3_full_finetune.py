@@ -283,3 +283,46 @@ def test_triton_adafactor_updates_supported_bf16_matrix():
     assert state["exp_avg_sq_col"].dtype == torch.float32
     assert torch.isfinite(parameter).all()
     assert not torch.equal(parameter, before)
+
+
+def test_multi_timestep_per_clip_reuses_cache_and_draws_fresh_noise(monkeypatch):
+    args = create_parser().parse_args(["--sdpa", "--h3_multi_timestep_per_clip"])
+    trainer = MiniMaxH3Trainer()
+    trainer._validate_full_finetune_args(args)
+    assert args.h3_batched_microbatch is True
+    args.gradient_accumulation_steps = 2
+    with pytest.raises(ValueError, match="one optimizer update"):
+        trainer._validate_full_finetune_args(args)
+    args.gradient_accumulation_steps = 1
+    args.num_timestep_buckets = 4
+    with pytest.raises(ValueError, match="num_timestep_buckets"):
+        trainer._validate_full_finetune_args(args)
+    args.num_timestep_buckets = None
+    args.h3_projection_scale = 1.0
+    with pytest.raises(ValueError, match="h3_projection_scale"):
+        trainer._validate_full_finetune_args(args)
+    args.h3_projection_scale = None
+    for name in ("h3_timestep_focus_probability", "h3_sparse_teacher_loss_weight", "h3_sparse_router"):
+        setattr(args, name, 1)
+        with pytest.raises(ValueError, match=name):
+            trainer._validate_full_finetune_args(args)
+        setattr(args, name, 0)
+
+    latent = torch.zeros(1, 4, 2, 4, 4)
+    noise = torch.zeros_like(latent)
+    tags = torch.arange(5)
+    batch = {"latents": latent, "text": [tags]}
+    received = {}
+
+    def record(self, args, accelerator, transformer, network, batch, latents, noise, *rest):
+        received.update(batch=batch, latents=latents, noise=noise)
+        return "packed"
+
+    monkeypatch.setattr(MiniMaxH3Trainer.__bases__[0], "process_batch", record)
+    monkeypatch.setattr(torch, "randn_like", lambda x: torch.full_like(x, 2.0))
+    assert trainer.process_batch(args, None, None, None, batch, latent, noise, None, None, None, None, 0) == "packed"
+    assert received["latents"].shape[0] == 2
+    assert torch.equal(received["latents"][0], received["latents"][1])
+    assert received["batch"]["text"] == [tags, tags]
+    assert received["noise"][0].eq(0).all() and received["noise"][1].eq(2).all()
+    assert latent.shape[0] == 1 and len(batch["text"]) == 1
