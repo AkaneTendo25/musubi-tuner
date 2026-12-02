@@ -301,7 +301,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         if getattr(args, "h3_attention_mxfp8", "off") != "off":
             from musubi_tuner.minimax_h3.mxfp8_attention import preflight
 
-            preflight(accelerator.device)
+            preflight(accelerator.device, getattr(args, "h3_attention_mxfp8", "off"))
         if getattr(args, "h3_quartet2_ffn", False):
             from musubi_tuner.minimax_h3.quartet2_ffn import load_quartet2_backend
 

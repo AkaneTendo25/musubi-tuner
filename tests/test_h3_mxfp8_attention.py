@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import io
 from types import SimpleNamespace
 import sys
@@ -108,10 +109,19 @@ def model(blocks=1):
     return transformer
 
 
-@pytest.mark.parametrize("mode", ["forward", "forward_dx"])
+@pytest.mark.parametrize("mode", ["forward", "forward_dx", mx.TMA_QKV_DW_MODE])
 def test_training_replay_eval_and_no_grad(monkeypatch, mode):
     monkeypatch.setattr(mx, "PROJECTIONS", {"qkv_proj": (4, 3), "out_proj": (3, 4)})
     calls = []
+    tma_requests = []
+    project = mx.project
+
+    def observe_project(x, weight, mx_dx, tma_dw):
+        if tma_dw:
+            tma_requests.append(tuple(weight.shape))
+        return project(x, weight, mx_dx, tma_dw)
+
+    monkeypatch.setattr(mx, "project", observe_project)
 
     def fake_native(a, weight):
         calls.append(tuple(weight.shape))
@@ -151,6 +161,11 @@ def test_training_replay_eval_and_no_grad(monkeypatch, mode):
         assert len(calls) >= (4 if mode == "forward" else 6)
         assert (4, 3) in calls and (3, 4) in calls
 
+    if mode == mx.TMA_QKV_DW_MODE:
+        assert tma_requests and set(tma_requests) == {(4, 3)}
+    else:
+        assert not tma_requests
+
     transformer.eval()
     calls.clear()
     block.attn(x)
@@ -175,7 +190,7 @@ def test_compiled_forward_reuses_graph_after_warmup(monkeypatch):
     assert len(graphs) == 1
 
 
-@pytest.mark.parametrize("mode", ["forward", "forward_dx"])
+@pytest.mark.parametrize("mode", ["forward", "forward_dx", mx.TMA_QKV_DW_MODE])
 def test_four_block_save_resume_lifecycle(monkeypatch, mode):
     monkeypatch.setattr(mx, "PROJECTIONS", {"qkv_proj": (4, 3), "out_proj": (3, 4)})
     calls = []
@@ -255,6 +270,105 @@ def test_install_rejects_conflicts_before_mutating(monkeypatch):
 def test_cpu_preflight_rejects_before_importing_triton():
     with pytest.raises(RuntimeError, match="SM120"):
         mx.preflight(torch.device("cpu"))
+
+
+def test_tma_preflight_builds_qkv_descriptors_only_for_tma_mode(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (12, 0))
+    monkeypatch.setattr(torch.cuda, "device", lambda _device: nullcontext())
+    monkeypatch.setitem(
+        sys.modules,
+        "musubi_tuner.minimax_h3.mxfp8_attention_quant",
+        SimpleNamespace(validate_scaled_mm_api=lambda: None),
+    )
+
+    class ProbeTensor:
+        def __init__(self, shape):
+            self.shape = torch.Size(shape)
+            self.dtype = torch.bfloat16
+
+        def stride(self):
+            return (self.shape[1], 1)
+
+        def data_ptr(self):
+            return 16
+
+    probes = []
+
+    def fake_empty(shape, **_kwargs):
+        probes.append(tuple(shape))
+        return ProbeTensor(shape)
+
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    descriptors = []
+
+    def observe_descriptor(tensor, block_shape):
+        descriptors.append((tuple(tensor.shape), tuple(block_shape)))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "musubi_tuner.minimax_h3.tma_qkv_dw",
+        SimpleNamespace(
+            BLOCK_K=32,
+            BLOCK_M=64,
+            BLOCK_N=256,
+            TensorDescriptor=SimpleNamespace(from_tensor=observe_descriptor),
+        ),
+    )
+    device = torch.device("cuda")
+    mx.preflight(device, mx.TMA_QKV_DW_MODE)
+    assert probes == [(128, 21504), (128, 5376)]
+    assert descriptors == [((128, 21504), (32, 64)), ((128, 5376), (32, 256))]
+
+    probes.clear()
+    descriptors.clear()
+    mx.preflight(device, "forward_dx")
+    assert not probes and not descriptors
+
+    cause = ValueError("invalid test descriptor")
+
+    def reject_descriptor(*_args):
+        raise cause
+
+    sys.modules["musubi_tuner.minimax_h3.tma_qkv_dw"].TensorDescriptor.from_tensor = reject_descriptor
+    with pytest.raises(RuntimeError, match="TensorDescriptor.from_tensor") as error:
+        mx.preflight(device, mx.TMA_QKV_DW_MODE)
+    assert error.value.__cause__ is cause
+
+
+def test_tma_qkv_backward_dispatches_on_sm120(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires SM120 CUDA")
+    from musubi_tuner.minimax_h3 import tma_qkv_dw
+
+    calls = []
+    weight_grad = tma_qkv_dw.weight_grad
+
+    def observe(dy, x):
+        calls.append((dy.shape, x.shape))
+        return weight_grad(dy, x)
+
+    monkeypatch.setattr(tma_qkv_dw, "weight_grad", observe)
+    output, hidden = mx.PROJECTIONS["qkv_proj"]
+    x = torch.ones((1808, hidden), device="cuda", dtype=torch.bfloat16)
+    dy = torch.ones((1808, output), device=x.device, dtype=x.dtype)
+    weight = torch.zeros((output, hidden), device=x.device, dtype=x.dtype)
+    _, dw = mx._backward(dy, x, weight, False, True)
+    assert calls == [(dy.shape, x.shape)]
+    torch.testing.assert_close(dw, dy.T @ x, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["off", "forward_dx", mx.TMA_QKV_DW_MODE])
+def test_full_finetune_passes_attention_mode_to_preflight(monkeypatch, mode):
+    from musubi_tuner.minimax_h3_train import MiniMaxH3Trainer
+    from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer
+
+    accelerator = SimpleNamespace(device=torch.device("cuda"), num_processes=1)
+    monkeypatch.setattr(MiniMaxH3NetworkTrainer, "_prepare_accelerator_and_dtypes", lambda _self, _args: (accelerator,))
+    calls = []
+    monkeypatch.setattr(mx, "preflight", lambda device, selected_mode: calls.append((device, selected_mode)))
+    result = MiniMaxH3Trainer()._prepare_accelerator_and_dtypes(SimpleNamespace(h3_attention_mxfp8=mode, h3_quartet2_ffn=False))
+    assert result == (accelerator,)
+    assert calls == ([] if mode == "off" else [(accelerator.device, mode)])
 
 
 def test_bf16_default_needs_no_install(monkeypatch):

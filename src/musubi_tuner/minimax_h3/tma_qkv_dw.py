@@ -5,6 +5,8 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+BLOCK_M, BLOCK_N, BLOCK_K = 64, 256, 32
+
 
 @triton.jit
 def _weight_grad(
@@ -26,7 +28,7 @@ def _weight_grad(
 def weight_grad(dy: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     tokens, outputs = dy.shape
     inputs = x.shape[1]
-    bm, bn, bk = 64, 256, 32
+    bm, bn, bk = BLOCK_M, BLOCK_N, BLOCK_K
     grad = dy.new_empty((outputs, inputs))
     with torch.cuda.device(dy.device):
         desc_dy = TensorDescriptor.from_tensor(dy, [bk, bm])

@@ -12,7 +12,7 @@ PROJECTIONS = {"qkv_proj": (21504, 5376), "out_proj": (5376, 7168)}
 TMA_QKV_DW_MODE = "forward_dx_tma_qkv_dw"
 
 
-def preflight(device: torch.device) -> None:
+def preflight(device: torch.device, mode: str | None = None) -> None:
     """Reject unsupported systems before loading the transformer."""
     if device.type != "cuda" or torch.cuda.get_device_capability(device) != (12, 0):
         raise RuntimeError("MXFP8 attention requires an SM120 CUDA device")
@@ -21,6 +21,29 @@ def preflight(device: torch.device) -> None:
     except ImportError as exc:
         raise RuntimeError("MXFP8 attention requires the PyTorch Triton runtime") from exc
     validate_scaled_mm_api()
+    if mode == TMA_QKV_DW_MODE:
+        _preflight_tma_qkv_dw(device)
+
+
+def _preflight_tma_qkv_dw(device: torch.device) -> None:
+    """Exercise the TMA descriptors used by QKV dW before loading the transformer."""
+    try:
+        from musubi_tuner.minimax_h3.tma_qkv_dw import BLOCK_K, BLOCK_M, BLOCK_N, TensorDescriptor
+    except Exception as exc:
+        raise RuntimeError("MXFP8 TMA QKV dW requires compatible Triton TensorDescriptor.from_tensor support") from exc
+
+    outputs, inputs = PROJECTIONS["qkv_proj"]
+    with torch.cuda.device(device):
+        # Keep the probe tiny while retaining the real projection widths and
+        # descriptor tile shapes. These are the same descriptors used by
+        # weight_grad on every training batch.
+        dy = torch.empty((128, outputs), device=device, dtype=torch.bfloat16)
+        x = torch.empty((128, inputs), device=device, dtype=torch.bfloat16)
+        try:
+            TensorDescriptor.from_tensor(dy, [BLOCK_K, BLOCK_M])
+            TensorDescriptor.from_tensor(x, [BLOCK_K, BLOCK_N])
+        except Exception as exc:
+            raise RuntimeError("MXFP8 TMA QKV dW requires compatible Triton TensorDescriptor.from_tensor support") from exc
 
 
 def _round128(value: int) -> int:
