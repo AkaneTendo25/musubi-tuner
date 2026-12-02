@@ -1803,6 +1803,14 @@ def test_rollout_is_recorded_in_adapter_metadata(tmp_path):
     assert MiniMaxH3NetworkTrainer().extra_metadata(_flag_args())["ss_h3_rollout_supervision"] == "False"
 
 
+def test_frozen_nvfp4_is_recorded_only_when_enabled_in_adapter_metadata():
+    trainer = MiniMaxH3NetworkTrainer()
+    args = _flag_args()
+    assert "ss_h3_frozen_nvfp4" not in trainer.extra_metadata(args)
+    args.h3_frozen_nvfp4 = True
+    assert trainer.extra_metadata(args)["ss_h3_frozen_nvfp4"] == "True"
+
+
 def test_full_finetune_rejects_rollout_supervision(tmp_path):
     from musubi_tuner.minimax_h3_train import MiniMaxH3Trainer, create_parser as create_full_parser
 
@@ -4549,8 +4557,22 @@ def test_privileged_teacher_ema_state_roundtrip_and_rejects_non_fp32_shadow(tmp_
     assert restored._privileged_teacher_ema_updates == 1
     assert restored._privileged_teacher_ema_last_step == 1
 
-    weights_path = tmp_path / "h3_privileged_teacher_ema-rank0.safetensors"
     state_path = tmp_path / "h3_privileged_teacher_ema-rank0.json"
+    assert "h3_frozen_nvfp4" not in json.loads(state_path.read_text(encoding="utf-8"))["identity"]["precision"]
+    args.h3_frozen_nvfp4 = True
+    with pytest.raises(ValueError, match="resume identity does not match"):
+        loader.load_hooks[0]([], tmp_path)
+    packed_dir = tmp_path / "packed"
+    packed_dir.mkdir()
+    accelerator.save_hooks[0]([], [], packed_dir)
+    assert (
+        json.loads((packed_dir / state_path.name).read_text(encoding="utf-8"))["identity"]["precision"]["h3_frozen_nvfp4"] is True
+    )
+    args.h3_frozen_nvfp4 = False
+    with pytest.raises(ValueError, match="resume identity does not match"):
+        loader.load_hooks[0]([], packed_dir)
+
+    weights_path = tmp_path / "h3_privileged_teacher_ema-rank0.safetensors"
     state = json.loads(state_path.read_text(encoding="utf-8"))
     state["last_successful_step"] = 2
     state_path.write_text(json.dumps(state), encoding="utf-8")

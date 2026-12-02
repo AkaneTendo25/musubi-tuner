@@ -1,0 +1,235 @@
+"""CPU coverage for frozen NVFP4 LoRA block weights."""
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+from torch import nn
+from torch.nn import functional as F
+
+from musubi_tuner.minimax_h3.comfy_quant import quantize_linear_nvfp4_weight_only
+from musubi_tuner.minimax_h3.frozen_nvfp4 import FrozenNvfp4Quantizer, decode_weight, pack_weight, prepare_linear, validate_options
+from musubi_tuner.modules.custom_offloading_utils import LoRAStreamOffloader
+from musubi_tuner.utils.lora_utils import load_safetensors_with_lora_and_fp8
+
+
+@pytest.mark.parametrize("rows,width", [(7, 32), (13, 48), (128, 256)])
+def test_odd_rectangular_forward_and_overwritten_ring_backward(rows, width):
+    torch.manual_seed(7)
+    weight = torch.randn(rows, width, dtype=torch.bfloat16)
+    source = nn.Linear(width, rows, bias=False, device="meta")
+    oracle = quantize_linear_nvfp4_weight_only(source, weight, output_dtype=torch.bfloat16, quantize_device=torch.device("cpu"))
+    packed = pack_weight(weight)
+    decoded = decode_weight(packed, rows, width, torch.bfloat16)
+    assert torch.equal(decoded, oracle.dequantize_weight(torch.bfloat16))
+    layer = prepare_linear(source, packed.clone())
+    assert type(layer) is nn.Linear and layer.weight.dtype == torch.uint8 and not layer.weight.requires_grad
+    assert layer in LoRAStreamOffloader._swap_modules(None, layer)
+    inputs = torch.randn(4, width, dtype=torch.bfloat16, requires_grad=True)
+    actual = layer(inputs)
+    assert torch.equal(actual, F.linear(inputs, decoded))
+    grad = torch.randn_like(actual)
+    layer.weight.data.fill_(255)
+    assert torch.equal(torch.autograd.grad(actual, inputs, grad)[0], grad @ decoded)
+
+
+def test_rebinding_and_lora_gradients(monkeypatch):
+    try:
+        from musubi_tuner.networks.lora import LoRAModule
+    except ImportError:
+        # The local CPU environment may have an incompatible Transformers/HF Hub;
+        # this test needs only the unused annotation CLIPTextModel.
+        import sys
+        import types
+
+        stub = types.ModuleType("transformers")
+        stub.CLIPTextModel = type("CLIPTextModel", (), {})
+        monkeypatch.setitem(sys.modules, "transformers", stub)
+        from musubi_tuner.networks.lora import LoRAModule
+    torch.manual_seed(10)
+    layer = nn.Linear(32, 7, bias=False)
+    first = pack_weight(torch.randn(7, 32, dtype=torch.bfloat16))
+    second = pack_weight(torch.randn(7, 32, dtype=torch.bfloat16))
+    prepare_linear(layer, first)
+    lora = LoRAModule("test", layer, lora_dim=4).to(torch.bfloat16)
+    with torch.no_grad():
+        lora.lora_up.weight.normal_()
+    lora.apply_to()
+    x = torch.randn(2, 32, dtype=torch.bfloat16, requires_grad=True)
+    before = layer(x)
+    layer.weight = nn.Parameter(second, requires_grad=False)
+    after = layer(x)
+    assert not torch.equal(before, after)
+    before.float().sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+    assert lora.lora_down.weight.grad is not None and torch.isfinite(lora.lora_down.weight.grad).all()
+    assert lora.lora_up.weight.grad is not None and torch.isfinite(lora.lora_up.weight.grad).all()
+    assert layer.weight.grad is None
+
+
+def test_fresh_lora_adapter_and_optimizer_resume_on_packed_base(tmp_path, monkeypatch):
+    try:
+        from musubi_tuner.networks.lora import LoRAModule
+    except ImportError:
+        import sys
+        import types
+
+        stub = types.ModuleType("transformers")
+        stub.CLIPTextModel = type("CLIPTextModel", (), {})
+        monkeypatch.setitem(sys.modules, "transformers", stub)
+        from musubi_tuner.networks.lora import LoRAModule
+
+    torch.manual_seed(2026)
+    payload = pack_weight(torch.randn(7, 32))
+
+    def make_adapter():
+        base = prepare_linear(nn.Linear(32, 7, bias=False), payload.clone())
+        adapter = LoRAModule("test", base, lora_dim=4)
+        adapter.apply_to()
+        return base, adapter, torch.optim.AdamW(adapter.parameters(), lr=1e-2)
+
+    def step(base, adapter, optimizer, inputs):
+        optimizer.zero_grad()
+        x = inputs.clone().requires_grad_()
+        loss = base(x).square().mean()
+        loss.backward()
+        grads = [parameter.grad.detach().clone() for parameter in adapter.parameters()]
+        input_grad = x.grad.detach().clone()
+        optimizer.step()
+        return loss.detach(), input_grad, grads
+
+    original_base, original, original_optimizer = make_adapter()
+    inputs = torch.randn(3, 32)
+    step(original_base, original, original_optimizer, inputs)
+    save_file(original.state_dict(), str(tmp_path / "adapter.safetensors"))
+    torch.save(original_optimizer.state_dict(), tmp_path / "optimizer.pt")
+
+    restored_base, restored, restored_optimizer = make_adapter()
+    restored.load_state_dict(load_file(str(tmp_path / "adapter.safetensors")), strict=True)
+    restored_optimizer.load_state_dict(torch.load(tmp_path / "optimizer.pt", map_location="cpu", weights_only=True))
+    assert torch.equal(original_base(inputs), restored_base(inputs))
+    original_step = step(original_base, original, original_optimizer, inputs)
+    restored_step = step(restored_base, restored, restored_optimizer, inputs)
+    torch.testing.assert_close(original_step[0], restored_step[0], rtol=0, atol=0)
+    torch.testing.assert_close(original_step[1], restored_step[1], rtol=0, atol=0)
+    for actual, expected in zip(original_step[2], restored_step[2]):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for actual, expected in zip(original.parameters(), restored.parameters()):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert original_base.weight.grad is None and restored_base.weight.grad is None
+
+
+class MiniBlock(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attn = nn.Module()
+        self.attn.qkv_proj = nn.Linear(32, 48, bias=False)
+        self.attn.out_proj = nn.Linear(32, 32, bias=False)
+        self.mlp = nn.Module()
+        self.mlp.fc1 = nn.Linear(32, 48, bias=False)
+        self.mlp.fc2 = nn.Linear(48, 32, bias=False)
+        self.adaln_proj = nn.Linear(32, 48, bias=False)
+
+
+class MiniModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.blocks = nn.ModuleList([MiniBlock()])
+
+
+def test_base_lora_is_merged_before_packing(tmp_path):
+    torch.manual_seed(8)
+    source = MiniModel()
+    model_path = tmp_path / "model.safetensors"
+    save_file(source.state_dict(), str(model_path))
+    down, up = torch.randn(4, 32), torch.randn(48, 4)
+    prefix = "lora_unet_blocks_0_attn_qkv_proj"
+    lora = {f"{prefix}.lora_down.weight": down, f"{prefix}.lora_up.weight": up, f"{prefix}.alpha": torch.tensor(4.0)}
+    state = load_safetensors_with_lora_and_fp8(
+        str(model_path),
+        [lora],
+        [0.5],
+        fp8_optimization=False,
+        calc_device=torch.device("cpu"),
+        quantizer=FrozenNvfp4Quantizer(MiniModel()),
+    )
+    expected = source.blocks[0].attn.qkv_proj.weight.detach() + 0.5 * (up @ down)
+    assert torch.equal(state["blocks.0.attn.qkv_proj.weight"], pack_weight(expected))
+
+
+def test_strict_streamed_load_and_scope(tmp_path):
+    source = MiniModel().to(torch.bfloat16)
+    path = tmp_path / "model.safetensors"
+    save_file(source.state_dict(), str(path))
+    model = MiniModel().to(torch.bfloat16)
+    quantizer = FrozenNvfp4Quantizer(model)
+    state = quantizer.load_and_quantize([str(path)], torch.device("cpu"))
+    assert len(quantizer.packed_keys) == 4
+    assert state["blocks.0.adaln_proj.weight"].dtype == torch.bfloat16
+    quantizer.prepare(state)
+    model.requires_grad_(False)
+    model.load_state_dict(state, strict=True, assign=True)
+    assert model.blocks[0].attn.qkv_proj.weight.dtype == torch.uint8
+    assert model.blocks[0].adaln_proj.weight.dtype == torch.bfloat16
+    assert model.blocks[0].attn.qkv_proj(torch.randn(3, 32, dtype=torch.bfloat16)).shape == (3, 48)
+
+
+def test_streamed_load_rejects_missing_and_invalid_shape(tmp_path):
+    model = MiniModel().to(torch.bfloat16)
+    state = model.state_dict()
+    state.pop("blocks.0.attn.qkv_proj.weight")
+    path = tmp_path / "missing.safetensors"
+    save_file(state, str(path))
+    with pytest.raises(ValueError, match="missing selected"):
+        FrozenNvfp4Quantizer(model).load_and_quantize([str(path)], torch.device("cpu"))
+    state["blocks.0.attn.qkv_proj.weight"] = torch.randn(48, 16, dtype=torch.bfloat16)
+    path = tmp_path / "bad.safetensors"
+    save_file(state, str(path))
+    with pytest.raises(ValueError, match="invalid dense source"):
+        FrozenNvfp4Quantizer(model).load_and_quantize([str(path)], torch.device("cpu"))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"blocks_to_swap": 0},
+        {"h2d_only": False},
+        {"granularity": "layer"},
+        {"fp8_base": True},
+        {"int8_base": True},
+        {"convrot_int8": True},
+    ],
+)
+def test_unsupported_streaming_and_precision_options(change):
+    options = dict(blocks_to_swap=2, h2d_only=True, granularity="block", fp8_base=False, int8_base=False, convrot_int8=False)
+    validate_options(**options)
+    options.update(change)
+    with pytest.raises(ValueError):
+        validate_options(**options)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_frozen_nvfp4_cuda_decoder_bits():
+    pytest.importorskip("triton")
+    from musubi_tuner.minimax_h3.frozen_nvfp4 import _decode_weight_reference
+    from musubi_tuner.minimax_h3.frozen_nvfp4_triton import can_decode
+
+    finite_scales = torch.tensor([*range(127), *range(128, 255)], device="cuda", dtype=torch.uint8)
+    codes = torch.tensor([1, 35, 69, 103, 137, 171, 205, 239], device="cuda", dtype=torch.uint8)
+    global_scale = torch.tensor([0.137], device="cuda").view(torch.uint8)
+    payload = torch.cat((global_scale, codes.repeat(finite_scales.numel()), finite_scales))
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        assert can_decode(payload, finite_scales.numel(), 16, dtype)
+        actual = decode_weight(payload, finite_scales.numel(), 16, dtype)
+        wanted = _decode_weight_reference(payload, finite_scales.numel(), 16, dtype)
+        assert torch.equal(actual.view(torch.uint8), wanted.view(torch.uint8))
+
+
+def test_frozen_nvfp4_decoder_handles_offset_and_strided_payload():
+    weight = torch.randn(7, 32, dtype=torch.bfloat16)
+    payload = pack_weight(weight)
+    expected = decode_weight(payload, 7, 32, torch.bfloat16)
+    offset = torch.empty(payload.numel() + 1, dtype=torch.uint8)[1:]
+    strided = torch.empty(payload.numel() * 2, dtype=torch.uint8)[::2]
+    for view in (offset, strided):
+        view.copy_(payload)
+        assert torch.equal(decode_weight(view, 7, 32, torch.bfloat16), expected)

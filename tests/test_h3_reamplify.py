@@ -339,6 +339,28 @@ def test_state_round_trip_restores_snapshot_and_probability_stream(tmp_path: Pat
     assert torch.equal(torch.rand((), generator=restored._reamplify_probability_generator), expected_next)
 
 
+@pytest.mark.parametrize("saved_packed", [False, True])
+def test_state_rejects_changed_frozen_nvfp4_base(tmp_path: Path, saved_packed: bool):
+    args = _args(h3_frozen_nvfp4=saved_packed)
+    hooks = _Hooks()
+    network = _Network()
+    trainer = _trainer(args)
+    trainer._take_reamplify_snapshot(args, hooks, object(), network, 2)
+    trainer._reamplify_probability_generator = torch.Generator().manual_seed(7)
+    trainer._reamplify_last_global_step = 2
+    trainer._register_reamplify_state_hooks(args, hooks, object(), network)
+    hooks.save([], [], tmp_path)
+    identity = json.loads((tmp_path / "h3_reamplify_state-rank0.json").read_text(encoding="utf-8"))["identity"]
+    assert identity.get("h3_frozen_nvfp4") is (True if saved_packed else None)
+
+    changed = _args(h3_frozen_nvfp4=not saved_packed)
+    restored = _trainer(changed)
+    load_hooks = _Hooks()
+    restored._register_reamplify_state_hooks(changed, load_hooks, object(), network)
+    with pytest.raises(ValueError, match="identity"):
+        load_hooks.load([], tmp_path)
+
+
 @pytest.mark.parametrize("mutation", ["nested_bool", "missing_rng", "step_relation", "snapshot_bytes"])
 def test_state_rejects_corruption_before_restoring_runtime(tmp_path: Path, mutation: str):
     args = _args()

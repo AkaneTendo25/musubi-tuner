@@ -961,6 +961,7 @@ mutually exclusive.
 
 | Option | Purpose |
 | --- | --- |
+| `--h3_frozen_nvfp4` | Experimental: quantize each block attention QKV/output and MLP FC1/FC2 frozen weight to NVFP4 while loading a dense checkpoint; AdaLN remains BF16. Requires H2D-only whole-block LoRA streaming (`--blocks_to_swap`, `--block_swap_h2d_only`, `--block_swap_granularity block`); layer streaming and FP8/ConvRot INT8 are unsupported. Forward and input gradients decode weights to the compute dtype. |
 | `--h3_convrot_int8` | Quantize the released BF16 checkpoint to ConvRot INT8 at load. Rejects `--fp8_base` and `--int8_convrot_base`. |
 | `--h3_convrot_int8_fwd bf16` | Default `int8`. `bf16` evaluates the matmul in BF16 without changing stored weights; usually faster on GPUs with fast BF16, measure both. |
 | `--h3_convrot_int8_bwd int8` | Default `bf16`. INT8 input-gradient path; incompatible with `--h3_convrot_int8_fwd bf16`, which leaves no rotated activations. With `--h3_convrot_int8` it requires Triton; on a pre-quantized `--int8_convrot_base` it falls back to `torch._int_mm` and then to a dense matmul. |
@@ -990,6 +991,8 @@ accelerate launch minimax_h3_train_network.py \
 pre-quantized base, whose compact AdaLN projections are already baked in.
 
 Generic LoRAs passed through `--base_weights` are merged into the frozen base at load, including a pre-quantized ConvRot base.
+With `--h3_frozen_nvfp4`, this load-time merge happens before packing. Merging directly into already packed NVFP4
+weights is unsupported; use a load-time merge or attach the adapter as a separate runtime module.
 
 `--h3_overlay_weights` applies a LoRA as a separate frozen module instead of merging it: base weights are not modified, so
 it also works on an INT8 ConvRot base. The overlay is excluded from the optimizer and from saved checkpoints, and is active

@@ -377,6 +377,7 @@ def load_transformer(
     attention_mode: str = "torch",
     fp8_quantization_mode: str = "block",
     convrot_int8: bool = False,
+    frozen_nvfp4: bool = False,
     convrot_int8_bwd: str = "bf16",
     convrot_int8_fwd: str = "int8",
     target_device: str | torch.device | None = None,
@@ -394,6 +395,10 @@ def load_transformer(
     if detected_int8 != int8_convrot:
         expected = "an INT8 ConvRot" if int8_convrot else "a non-INT8"
         raise CheckpointInspectionError(f"MiniMax H3 loader expected {expected} checkpoint: {checkpoint_path.name}")
+    if frozen_nvfp4 and (blocks_to_swap <= 0 or not block_swap_h2d_only):
+        raise ValueError("frozen NVFP4 requires H2D-only whole-block streaming")
+    if frozen_nvfp4 and (int8_convrot or fp8_scaled or convrot_int8):
+        raise ValueError("frozen NVFP4 cannot be combined with FP8 or ConvRot INT8")
     if int8_convrot and fp8_scaled:
         raise ValueError("MiniMax H3 INT8 ConvRot cannot be combined with scaled FP8")
     tensor_count, parameter_count = validate_transformer_checkpoint(checkpoint_path, config)
@@ -485,6 +490,10 @@ def load_transformer(
             if convrot_int8
             else None
         )
+        if frozen_nvfp4:
+            from musubi_tuner.minimax_h3.frozen_nvfp4 import FrozenNvfp4Quantizer
+
+            quantizer = FrozenNvfp4Quantizer(model)
         state_dict = load_safetensors_with_lora_and_fp8(
             model_files=str(checkpoint_path),
             lora_weights_list=base_lora_weights,
@@ -502,7 +511,10 @@ def load_transformer(
             quantization_mode=fp8_quantization_mode,
             placement_fn=placement_fn,
         )
-        if fp8_scaled:
+        if frozen_nvfp4:
+            quantizer.prepare(state_dict)
+            model.requires_grad_(False)
+        elif fp8_scaled:
             apply_fp8_monkey_patch(model, state_dict, use_scaled_mm=fp8_scaled_mm, fp8_input_max=448.0 if fp8_scaled_mm else None)
         elif convrot_int8:
             apply_convrot_int8_monkey_patch(model, state_dict, bwd_mode=convrot_int8_bwd, fwd_mode=convrot_int8_fwd)

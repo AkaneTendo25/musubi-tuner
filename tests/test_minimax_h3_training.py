@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 import shutil
 from contextlib import nullcontext
@@ -7829,6 +7830,22 @@ def test_h3_runtime_base_resume_binds_ordered_source_bytes_and_opt_out(tmp_path)
     trainer._register_runtime_base_state_hooks(args, accelerator)
     accelerator.save_hooks[0]([], [], tmp_path)
     accelerator.load_hooks[0]([], tmp_path)
+
+    state_path = tmp_path / "h3_runtime_base_adapters-rank0.json"
+    assert "h3_frozen_nvfp4" not in json.loads(state_path.read_text(encoding="utf-8"))["configuration"]
+    args.h3_frozen_nvfp4 = True
+    packed_accelerator = Accelerator()
+    trainer._register_runtime_base_state_hooks(args, packed_accelerator)
+    with pytest.raises(ValueError, match="identity does not match"):
+        packed_accelerator.load_hooks[0]([], tmp_path)
+    packed_dir = tmp_path / "packed"
+    packed_dir.mkdir()
+    packed_accelerator.save_hooks[0]([], [], packed_dir)
+    assert json.loads((packed_dir / state_path.name).read_text(encoding="utf-8"))["configuration"]["h3_frozen_nvfp4"] is True
+    packed_accelerator.load_hooks[0]([], packed_dir)
+    with pytest.raises(ValueError, match="identity does not match"):
+        accelerator.load_hooks[0]([], packed_dir)
+    args.h3_frozen_nvfp4 = False
 
     _write_overlay_lora(adapter, alpha=4.0)
     with pytest.raises(ValueError, match="does not match"):

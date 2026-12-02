@@ -873,6 +873,24 @@ def test_h3_field_probe_fingerprint_reads_the_validation_config_content(tmp_path
     assert first["validation_dataset_config"] != second["validation_dataset_config"]
 
 
+def test_h3_field_probe_fingerprint_distinguishes_frozen_nvfp4(tmp_path):
+    args = SimpleNamespace(dit="base", validation_seed=3, seed=3, h3_training_mode="fl2va")
+    plain = MiniMaxH3NetworkTrainer._field_probe_fingerprint(args)
+    assert "h3_frozen_nvfp4" not in plain
+    args.h3_frozen_nvfp4 = True
+    packed = MiniMaxH3NetworkTrainer._field_probe_fingerprint(args)
+    assert packed == {**plain, "h3_frozen_nvfp4": "True"}
+    source, _ = _dense_probe_trainer(step=0)
+    _run_dense_probe(source)
+    path = str(tmp_path / "base.pt")
+    for saved, current in ((plain, packed), (packed, plain)):
+        MiniMaxH3NetworkTrainer._save_field_probe_snapshot(source, path, saved)
+        resumed, _ = _dense_probe_trainer(step=250)
+        resumed._field_probe_snapshot_loaded = False
+        with pytest.raises(ValueError, match="different"):
+            MiniMaxH3NetworkTrainer._load_field_probe_snapshot(resumed, path, current)
+
+
 class _ConditionalBackend(_ValidationBackend):
     """An adapter whose effect exists only on triggered items: with the adapter on and
     the batch not marked bare, the prompted prediction is doubled; otherwise it is the

@@ -1953,6 +1953,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "network_alpha": None if getattr(args, "network_alpha", None) is None else float(args.network_alpha),
             "dit": str(Path(args.dit).resolve()),
         }
+        if getattr(args, "h3_frozen_nvfp4", False):
+            identity["h3_frozen_nvfp4"] = True
         if getattr(args, "h3_overlay_weights", None):
             identity["composition"] = self._reamplify_overlay_identity_bound or self._reamplify_overlay_identity(args)
             identity["composition_mode"] = "external" if int(args.h3_reamplify_after) == 0 else "overlay+snapshot"
@@ -3567,13 +3569,16 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             stat = os.stat(path)
             return f"{os.path.abspath(path)}:{stat.st_size}:{stat.st_mtime_ns}"
 
-        return {
+        fingerprint = {
             "dit": file_identity(getattr(args, "dit", None)),
             "validation_dataset_config": file_digest(getattr(args, "validation_dataset_config", None)),
             "validation_seed": str(args.validation_seed if getattr(args, "validation_seed", None) is not None else args.seed),
             "max_validation_items": str(getattr(args, "max_validation_items", None)),
             "h3_training_mode": str(getattr(args, "h3_training_mode", None)),
         }
+        if getattr(args, "h3_frozen_nvfp4", False):
+            fingerprint["h3_frozen_nvfp4"] = "True"
+        return fingerprint
 
     def _reamplify_field_fingerprint(self, args) -> dict[str, object]:
         """Bind the validation task grid and image sigma route used by automatic scaling."""
@@ -5100,6 +5105,17 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 raise ValueError("--h3_dop_loss_weight requires --h3_dop_trigger and --h3_dop_class_prompt")
             if args.h3_training_mode in {"ref2va", "ref2va_omni"}:
                 raise ValueError("H3 DOP is not supported for Ref2VA")
+        if getattr(args, "h3_frozen_nvfp4", False):
+            from musubi_tuner.minimax_h3.frozen_nvfp4 import validate_options
+
+            validate_options(
+                blocks_to_swap=args.blocks_to_swap,
+                h2d_only=args.block_swap_h2d_only,
+                granularity=args.block_swap_granularity,
+                fp8_base=args.fp8_base,
+                int8_base=args.int8_convrot_base,
+                convrot_int8=args.h3_convrot_int8,
+            )
         if args.h3_convrot_int8 and (args.fp8_base or args.int8_convrot_base):
             raise ValueError("--h3_convrot_int8 quantizes the BF16 checkpoint itself; drop --fp8_base/--int8_convrot_base")
         convrot_int8_active = args.h3_convrot_int8 or args.int8_convrot_base
@@ -5628,6 +5644,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "topology": self._adapter_snapshot_schema(weights),
             "trainable_tensors": list(self._privileged_teacher_ema_trainable_keys),
         }
+        if getattr(args, "h3_frozen_nvfp4", False):
+            identity["precision"]["h3_frozen_nvfp4"] = True
         if getattr(args, "h3_overlay_weights", None):
             identity["overlay"] = self._reamplify_overlay_identity(args)
         if self._runtime_base_specs:
@@ -6480,6 +6498,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "fp8_scaled": bool(getattr(args, "fp8_scaled", False)),
             "convrot_int8": bool(getattr(args, "h3_convrot_int8", False)),
         }
+        if getattr(args, "h3_frozen_nvfp4", False):
+            configuration["h3_frozen_nvfp4"] = True
 
         def identity():
             current = []
@@ -7040,6 +7060,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             blocks_to_swap=int(getattr(args, "blocks_to_swap", 0) or 0),
             block_swap_h2d_only=bool(getattr(args, "block_swap_h2d_only", False)),
         )
+        if getattr(args, "h3_frozen_nvfp4", False):
+            backend_kwargs["frozen_nvfp4"] = True
         reference_image_short_edge = int(getattr(args, "reference_image_short_edge", REFERENCE_IMAGE_SHORT_EDGE))
         if reference_image_short_edge != REFERENCE_IMAGE_SHORT_EDGE:
             backend_kwargs["reference_image_short_edge"] = reference_image_short_edge
@@ -12020,6 +12042,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         return {
             "ss_minimax_h3_one_frame": str(bool(getattr(args, "one_frame", False))),
             **self._target_slot_metadata(args),
+            **({"ss_h3_frozen_nvfp4": "True"} if getattr(args, "h3_frozen_nvfp4", False) else {}),
             "ss_h3_training_mode": args.h3_training_mode,
             "ss_h3_lora_token_refiner": str(args.h3_lora_token_refiner),
             "ss_h3_lora_targets": str(args.h3_lora_targets or "default"),
@@ -13544,6 +13567,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="evaluate DOP only on steps whose shifted video sigma is at least this value (0 = every step); not rescaled",
+    )
+    parser.add_argument(
+        "--h3_frozen_nvfp4",
+        action="store_true",
+        help="experimental frozen NVFP4 block weights for H2D-only whole-block LoRA streaming",
     )
     parser.add_argument(
         "--crepa",

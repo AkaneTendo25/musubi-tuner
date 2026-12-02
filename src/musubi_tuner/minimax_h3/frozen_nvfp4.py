@@ -1,0 +1,171 @@
+"""Experimental frozen NVFP4 weights for H3 LoRA block streaming."""
+
+import os
+import types
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from tqdm import tqdm
+
+from musubi_tuner.minimax_h3.comfy_quant import quantize_nvfp4_weight, unswizzle_nvfp4_scales
+from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, TensorWeightAdapter
+
+_BLOCK = 16
+_CHUNK_ELEMENTS = 16 * 1024 * 1024
+
+
+def validate_options(*, blocks_to_swap, h2d_only, granularity, fp8_base, int8_base, convrot_int8):
+    if fp8_base or int8_base or convrot_int8:
+        raise ValueError("frozen NVFP4 cannot be combined with FP8 or ConvRot INT8")
+    if not (blocks_to_swap and h2d_only and granularity == "block"):
+        raise ValueError("frozen NVFP4 requires H2D-only whole-block streaming; layer streaming is unsupported")
+
+
+@torch.no_grad()
+def pack_weight(weight):
+    if weight.ndim != 2 or weight.shape[1] % _BLOCK:
+        raise ValueError("frozen NVFP4 requires a 2D weight with width divisible by 16")
+    rows, width = weight.shape
+    packed, scales, global_scale = quantize_nvfp4_weight(weight)
+    scales = unswizzle_nvfp4_scales(scales, rows, width // _BLOCK)
+    return torch.cat((global_scale.reshape(1).view(torch.uint8), packed.flatten(), scales.view(torch.uint8).flatten()))
+
+
+def _decode_weight_reference(payload, rows, width, dtype):
+    if payload.dtype != torch.uint8 or payload.ndim != 1 or width % _BLOCK:
+        raise ValueError("invalid frozen NVFP4 payload")
+    packed_bytes = rows * width // 2
+    scale_bytes = rows * width // _BLOCK
+    if payload.numel() != 4 + packed_bytes + scale_bytes:
+        raise ValueError("invalid frozen NVFP4 payload length")
+    if not payload.is_contiguous():
+        payload = payload.contiguous()
+    header = payload[:4]
+    if header.storage_offset() % 4:
+        header = header.clone()
+    global_scale = header.view(torch.float32).reshape(())
+    packed = payload[4 : 4 + packed_bytes].view(rows, width // 2)
+    scales = payload[4 + packed_bytes :].view(torch.float8_e4m3fn).view(rows, width // _BLOCK)
+    values = torch.tensor((0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0), device=payload.device)
+    result = torch.empty((rows, width), device=payload.device, dtype=dtype)
+    chunk_rows = max(1, _CHUNK_ELEMENTS // width)
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        codes = torch.stack((packed[start:end] >> 4, packed[start:end] & 15), dim=-1).reshape(end - start, width)
+        magnitude = values[(codes & 7).long()]
+        decoded = magnitude * torch.where((codes & 8) != 0, -1.0, 1.0)
+        decoded = decoded.view(end - start, width // _BLOCK, _BLOCK)
+        decoded = decoded * (scales[start:end].float() * global_scale).unsqueeze(-1)
+        result[start:end].copy_(decoded.reshape(end - start, width))
+    return result
+
+
+def decode_weight(payload, rows, width, dtype):
+    from .frozen_nvfp4_triton import decode_or_reference
+
+    return decode_or_reference(payload, rows, width, dtype, _decode_weight_reference)
+
+
+class _FrozenLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inputs, payload, bias, rows, width):
+        if torch.is_autocast_enabled(inputs.device.type):
+            dtype = torch.get_autocast_dtype(inputs.device.type)
+            inputs = inputs.to(dtype)
+            if bias is not None:
+                bias = bias.to(dtype)
+        ctx.shape = inputs.shape
+        ctx.rows, ctx.width = rows, width
+        if ctx.needs_input_grad[0]:
+            ctx.save_for_backward(payload.clone())
+        output = F.linear(inputs, decode_weight(payload, rows, width, inputs.dtype), bias)
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_input = None
+        if ctx.needs_input_grad[0]:
+            (payload,) = ctx.saved_tensors
+            weight = decode_weight(payload, ctx.rows, ctx.width, grad_output.dtype)
+            grad_input = (grad_output.reshape(-1, ctx.rows) @ weight).reshape(ctx.shape)
+        grad_bias = grad_output.reshape(-1, ctx.rows).sum(0) if ctx.needs_input_grad[2] else None
+        return grad_input, None, grad_bias, None, None
+
+
+def _forward(module, inputs):
+    return _FrozenLinear.apply(inputs, module.weight, module.bias, module.out_features, module.in_features)
+
+
+def prepare_linear(module, payload):
+    if type(module) is not nn.Linear:
+        raise TypeError("frozen NVFP4 requires an exact nn.Linear")
+    expected = 4 + module.out_features * module.in_features // 2 + module.out_features * module.in_features // _BLOCK
+    if module.in_features % _BLOCK or payload.dtype != torch.uint8 or payload.ndim != 1 or payload.numel() != expected:
+        raise ValueError("frozen NVFP4 payload does not match Linear dimensions")
+    module.weight = nn.Parameter(payload, requires_grad=False)
+    module.forward = types.MethodType(_forward, module)
+    return module
+
+
+class FrozenNvfp4Quantizer:
+    """Quantize selected model Linear weights as safetensors are streamed."""
+
+    def __init__(self, model):
+        suffixes = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
+        self.modules = {}
+        for name, module in model.named_modules():
+            parts = name.split(".", 2)
+            if len(parts) != 3 or parts[0] != "blocks" or not parts[1].isdigit() or parts[2] not in suffixes:
+                continue
+            if type(module) is not nn.Linear or module.in_features % _BLOCK:
+                raise ValueError(f"unsupported frozen NVFP4 target: {name}")
+            self.modules[name + ".weight"] = module
+        expected = {f"blocks.{i}.{suffix}.weight" for i in range(len(model.blocks)) for suffix in suffixes}
+        if not expected or self.modules.keys() != expected:
+            raise ValueError("frozen NVFP4 requires all four target Linear projections in every block")
+        self.packed_keys = set()
+
+    def load_and_quantize(
+        self,
+        model_files,
+        calc_device,
+        move_to_device=False,
+        weight_hook=None,
+        disable_numpy_memmap=False,
+        weight_transform_hooks=None,
+        placement_fn=None,
+    ):
+        state = {}
+        for model_file in model_files:
+            with MemoryEfficientSafeOpen(model_file, disable_numpy_memmap=disable_numpy_memmap) as original:
+                source = TensorWeightAdapter(weight_transform_hooks, original) if weight_transform_hooks else original
+                for key in tqdm(source.keys(), desc=f"Loading {os.path.basename(model_file)}", unit="key"):
+                    if key in state:
+                        raise ValueError(f"duplicate checkpoint key: {key}")
+                    value = source.get_tensor(key)
+                    original_device = value.device
+                    if weight_hook is not None:
+                        value = weight_hook(key, value, keep_on_calc_device=calc_device is not None)
+                    module = self.modules.get(key)
+                    if module is not None:
+                        if tuple(value.shape) != (module.out_features, module.in_features) or value.dtype not in (
+                            torch.bfloat16,
+                            torch.float16,
+                            torch.float32,
+                        ):
+                            raise ValueError(f"invalid dense source for frozen NVFP4: {key}")
+                        value = pack_weight(value.to(calc_device) if calc_device is not None else value)
+                        self.packed_keys.add(key)
+                    target = calc_device if move_to_device and calc_device is not None else original_device
+                    if placement_fn is not None:
+                        target = placement_fn(key, target)
+                    state[key] = value.to(target)
+        missing = self.modules.keys() - self.packed_keys
+        if missing:
+            raise ValueError(f"frozen NVFP4 missing selected checkpoint weights: {sorted(missing)[:5]}")
+        return state
+
+    def prepare(self, state):
+        for key in self.packed_keys:
+            prepare_linear(self.modules[key], torch.empty_like(state[key], device="meta"))

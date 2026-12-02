@@ -345,6 +345,7 @@ def create_training_backend(
     adaln_rank: int | None = None,
     fp8_quantization_mode: str = "block",
     convrot_int8: bool = False,
+    frozen_nvfp4: bool = False,
     convrot_int8_bwd: str = "bf16",
     convrot_int8_fwd: str = "int8",
     target_device: str | None = None,
@@ -400,6 +401,7 @@ def create_training_backend(
             }
         ),
         **({} if target_device is None else {"target_device": target_device}),
+        **({"frozen_nvfp4": True} if frozen_nvfp4 else {}),
         **({} if blocks_to_swap == 0 else {"blocks_to_swap": blocks_to_swap}),
         **({} if not block_swap_h2d_only else {"block_swap_h2d_only": True}),
         **({} if low_ram_load else {"low_ram_load": False}),
