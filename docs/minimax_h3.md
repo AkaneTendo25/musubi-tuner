@@ -1041,6 +1041,24 @@ from the optimizer. Keep the same ratio and network construction arguments when 
 its own group learning rates. Older states created with `--network_weights --dim_from_weights` ignored this argument;
 omit it when resuming those states, even if it appeared in the original command, to preserve their optimizer groups.
 
+Experimental fixed-rank [EVA](https://arxiv.org/abs/2410.07170) initializes LoRA A from centered activation SVD and
+leaves B zero. Use matching H3 checkpoint, targets, caches and an ordinary single-forward config (batch size 1, no
+adapter weights, resume, sampling or validation). For Ref2VA include representative refs, 15–20% zero-ref and varied
+sigma. Capture into a new directory, then build standard LoRA weights:
+
+```shell
+python minimax_h3_capture_eva.py --config_file calibration.toml \
+  --eva_capture_dir output/eva_rows --eva_forwards 40 --eva_rows_per_forward 16 --seed 42 \
+  --output_dir output/eva_scratch --output_name eva_capture
+python minimax_h3_build_eva.py output/eva_rows output/eva_init.safetensors \
+  --rank 64 --alpha 64 --max-rows 640
+```
+
+Capture skips updates, excludes padding, and records sigma/reference provenance; inspect the manifest to confirm the mix.
+Rows contain training data. Each projection needs more than `rank` independent centered rows; `--max-rows` bounds SVD
+memory per projection. Only standard block attention/MLP adapters are supported; fused or bypassed adapters fail capture.
+Start training with the same targets and `--network_weights output/eva_init.safetensors --dim_from_weights`.
+
 Add `--async_checkpoint_save` to keep periodic saves off the training thread; see [Key options](#key-options).
 
 For an external save trigger, provide one or both request paths:
