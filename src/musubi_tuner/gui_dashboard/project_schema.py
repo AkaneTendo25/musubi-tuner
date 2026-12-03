@@ -1322,6 +1322,9 @@ class InferenceConfig(BaseModel):
     h3_audio_vae: str = ""
     h3_text_encoder_quantization: Literal["none", "int8", "nf4", "nvfp4", "nvfp4_awq"] = "none"
     h3_text_encoder_blocks_to_stream: int = 0
+    # None preserves the legacy interpretation of none/0 as inherited values.
+    h3_text_encoder_quantization_inherit: Optional[bool] = None
+    h3_text_encoder_blocks_to_stream_inherit: Optional[bool] = None
     h3_nvfp4_scaled_mm: bool = False
     h3_text_visual_max_pixels: int = 0
     h3_image_mode: Literal["none", "first", "first_last"] = "none"
@@ -1497,6 +1500,21 @@ class InferenceConfig(BaseModel):
     use_precached_sample_latents: bool = False
     sample_latents_cache: str = ""
     extra_args: str = ""
+
+    def effective_h3_text_encoder_settings(self, caching: CachingConfig) -> tuple[str, int, bool]:
+        quant_inherit = self.h3_text_encoder_quantization_inherit
+        if quant_inherit is None:
+            quant_inherit = self.h3_text_encoder_quantization == "none"
+        stream_inherit = self.h3_text_encoder_blocks_to_stream_inherit
+        if stream_inherit is None:
+            stream_inherit = self.h3_text_encoder_blocks_to_stream == 0
+        quant = caching.h3_text_encoder_quantization if quant_inherit else self.h3_text_encoder_quantization
+        blocks = caching.h3_text_encoder_blocks_to_stream if stream_inherit else self.h3_text_encoder_blocks_to_stream
+        scaled_mm = self.h3_nvfp4_scaled_mm or (
+            caching.h3_nvfp4_scaled_mm
+            and (self.h3_text_encoder_quantization_inherit is None or quant_inherit or quant == "nvfp4_awq")
+        )
+        return quant, blocks, scaled_mm
 
 
 class RemoteStageServerConfig(BaseModel):

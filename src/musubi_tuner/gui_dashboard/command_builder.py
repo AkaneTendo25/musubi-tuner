@@ -401,13 +401,13 @@ def _build_h3_cache_text_cmd(config: ProjectConfig) -> list[str]:
         str(toml_path),
         "--text_encoder",
         c.h3_text_encoder,
-        "--tokenizer",
-        c.h3_tokenizer,
         "--task",
         c.h3_task,
         "--text_encoder_dtype",
         c.h3_text_encoder_dtype,
     ]
+    if c.h3_tokenizer.strip():
+        cmd += ["--tokenizer", c.h3_tokenizer]
     if c.h3_text_encoder_quantization != "none":
         cmd += ["--text_encoder_quantization", c.h3_text_encoder_quantization]
     if c.h3_text_encoder_blocks_to_stream:
@@ -476,21 +476,18 @@ def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--duration", str(s.h3_duration)]
     for flag, value in (
         ("--text_encoder", s.h3_text_encoder or c.h3_text_encoder),
-        ("--tokenizer", s.h3_tokenizer or c.h3_tokenizer),
+        ("--tokenizer", s.h3_tokenizer if s.h3_tokenizer.strip() else c.h3_tokenizer),
         ("--vae", s.h3_video_vae or c.h3_video_vae),
         ("--audio_vae", s.h3_audio_vae or c.h3_audio_vae),
     ):
-        if value:
+        if value and (flag != "--tokenizer" or value.strip()):
             cmd += [flag, value]
-    text_encoder_quantization = (
-        s.h3_text_encoder_quantization if s.h3_text_encoder_quantization != "none" else c.h3_text_encoder_quantization
-    )
-    if text_encoder_quantization != "none":
+    text_encoder_quantization, text_encoder_blocks_to_stream, nvfp4_scaled_mm = s.effective_h3_text_encoder_settings(c)
+    if text_encoder_quantization != "none" or s.h3_text_encoder_quantization_inherit is False:
         cmd += ["--text_encoder_quantization", text_encoder_quantization]
-    text_encoder_blocks_to_stream = s.h3_text_encoder_blocks_to_stream or c.h3_text_encoder_blocks_to_stream
-    if text_encoder_blocks_to_stream:
+    if text_encoder_blocks_to_stream or s.h3_text_encoder_blocks_to_stream_inherit is False:
         cmd += ["--h3_text_encoder_blocks_to_stream", str(text_encoder_blocks_to_stream)]
-    if s.h3_nvfp4_scaled_mm or c.h3_nvfp4_scaled_mm:
+    if nvfp4_scaled_mm:
         cmd.append("--h3_nvfp4_scaled_mm")
     if s.h3_image_mode != "none":
         cmd += ["--h3_image_mode", s.h3_image_mode]
@@ -619,7 +616,9 @@ def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
     if learned_context:
         if t.h3_learned_context_init_prompt:
             cmd += ["--h3_learned_context_init_prompt", t.h3_learned_context_init_prompt]
-            cmd += ["--text_encoder", c.h3_text_encoder, "--tokenizer", c.h3_tokenizer]
+            cmd += ["--text_encoder", c.h3_text_encoder]
+            if c.h3_tokenizer.strip():
+                cmd += ["--tokenizer", c.h3_tokenizer]
             if c.h3_text_encoder_quantization != "none":
                 cmd += ["--text_encoder_quantization", c.h3_text_encoder_quantization]
             if c.h3_text_encoder_blocks_to_stream:
@@ -1037,7 +1036,9 @@ def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
             c.h3_audio_vae,
         ]
         if "--text_encoder" not in cmd:
-            cmd += ["--text_encoder", c.h3_text_encoder, "--tokenizer", c.h3_tokenizer]
+            cmd += ["--text_encoder", c.h3_text_encoder]
+            if c.h3_tokenizer.strip():
+                cmd += ["--tokenizer", c.h3_tokenizer]
             if c.h3_text_encoder_quantization != "none":
                 cmd += ["--text_encoder_quantization", c.h3_text_encoder_quantization]
             if c.h3_text_encoder_blocks_to_stream:
@@ -4005,7 +4006,9 @@ def _build_h3_slider_training_cmd(config: ProjectConfig, slider_toml: Path) -> l
 
     if s.mode == "text":
         if "--text_encoder" not in cmd:
-            cmd += ["--text_encoder", c.h3_text_encoder, "--tokenizer", c.h3_tokenizer]
+            cmd += ["--text_encoder", c.h3_text_encoder]
+            if c.h3_tokenizer.strip():
+                cmd += ["--tokenizer", c.h3_tokenizer]
             if c.h3_text_encoder_quantization != "none":
                 cmd += ["--text_encoder_quantization", c.h3_text_encoder_quantization]
             if c.h3_text_encoder_blocks_to_stream:

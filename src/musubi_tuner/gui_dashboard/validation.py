@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import math
 import re
 import shlex
@@ -88,6 +89,59 @@ def _normalized_cli_args(raw: str | None) -> list[str]:
     return [
         item[1:-1] if len(item) >= 2 and item[0] == item[-1] and item[0] in ('"', "'") else item for item in _split_cli_args(raw)
     ]
+
+
+class _H3ConditionerArgsParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
+_H3_CONDITIONER_OPTION_PREFIXES = {
+    "cache": {
+        "--text_encoder_quantization": "--text_encoder_q",
+        "--h3_text_encoder_blocks_to_stream": "--h3_text_e",
+        "--h3_nvfp4_scaled_mm": "--h3_n",
+        "--nvfp4_scaled_mm": "--nv",
+        "--device": "--de",
+    },
+    "inference": {
+        "--text_encoder_quantization": "--text_encoder_",
+        "--h3_text_encoder_blocks_to_stream": "--h3_text_e",
+        "--h3_nvfp4_scaled_mm": "--h3_nv",
+        "--nvfp4_scaled_mm": "--n",
+        "--device": "--de",
+    },
+}
+
+
+def _h3_conditioner_extra_args(
+    raw: str | None, quantization: str, streams: int, scaled_mm: bool, device: str | None, *, route: str
+) -> tuple[str, int, bool, str | None, str | None]:
+    """Apply the final conditioner flags using the launcher's tokenization and argparse semantics."""
+    parser = _H3ConditionerArgsParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--text_encoder_quantization", choices=("none", "int8", "nf4", "nvfp4", "nvfp4_awq"))
+    parser.add_argument("--h3_text_encoder_blocks_to_stream", type=int)
+    parser.add_argument("--h3_nvfp4_scaled_mm", "--nvfp4_scaled_mm", action="store_true")
+    parser.add_argument("--device")
+    defaults = argparse.Namespace(
+        text_encoder_quantization=quantization,
+        h3_text_encoder_blocks_to_stream=streams,
+        h3_nvfp4_scaled_mm=scaled_mm,
+        device=device,
+    )
+    try:
+        shlex.split(raw or "", posix=False)
+        tokens = _normalized_cli_args(raw)
+        for index, token in enumerate(tokens):
+            name, separator, value = token.partition("=")
+            for full, minimum in _H3_CONDITIONER_OPTION_PREFIXES[route].items():
+                if len(name) >= len(minimum) and full.startswith(name):
+                    tokens[index] = full + separator + value
+                    break
+        args, _ = parser.parse_known_args(tokens, namespace=defaults)
+    except (ValueError, argparse.ArgumentError) as exc:
+        return quantization, streams, scaled_mm, device, str(exc)
+    return args.text_encoder_quantization, args.h3_text_encoder_blocks_to_stream, args.h3_nvfp4_scaled_mm, args.device, None
 
 
 def _accelerate_num_processes(raw: str | None) -> int | None:
@@ -1357,16 +1411,6 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                             "caching.h3_text_encoder",
                             "Prompt initialization requires a Qwen3-VL text encoder.",
                             label="H3 Text Encoder",
-                            page="caching",
-                        )
-                    )
-                if not _has_text(config.caching.h3_tokenizer):
-                    errors.append(
-                        _make_issue(
-                            "error",
-                            "caching.h3_tokenizer",
-                            "Prompt initialization requires the H3 tokenizer directory.",
-                            label="H3 Tokenizer",
                             page="caching",
                         )
                     )
@@ -2655,7 +2699,6 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
         if has_sample_prompts:
             for field, label in (
                 ("h3_text_encoder", "H3 Text Encoder"),
-                ("h3_tokenizer", "H3 Tokenizer"),
                 ("h3_video_vae", "H3 Video VAE"),
                 ("h3_audio_vae", "H3 Audio VAE"),
             ):
@@ -5041,6 +5084,20 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
     warnings: list[dict[str, Any]] = []
     if c.model_type == "minimax_h3":
         _validate_h3_cache_shards(c, errors)
+        text_quantization, text_streams, scaled_mm, text_device, extra_error = _h3_conditioner_extra_args(
+            c.cache_text_extra_args,
+            c.h3_text_encoder_quantization,
+            c.h3_text_encoder_blocks_to_stream,
+            c.h3_nvfp4_scaled_mm,
+            c.device,
+            route="cache",
+        )
+        if extra_error:
+            errors.append(
+                _make_issue(
+                    "error", "caching.cache_text_extra_args", f"Invalid text-cache extra arguments: {extra_error}", page="caching"
+                )
+            )
         if not _has_text(c.h3_text_encoder):
             errors.append(
                 _make_issue(
@@ -5048,16 +5105,6 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                     "caching.h3_text_encoder",
                     "MiniMax H3 text encoder is required.",
                     label="H3 Text Encoder",
-                    page="caching",
-                )
-            )
-        if not _has_text(c.h3_tokenizer):
-            errors.append(
-                _make_issue(
-                    "error",
-                    "caching.h3_tokenizer",
-                    "MiniMax H3 tokenizer directory is required.",
-                    label="H3 Tokenizer",
                     page="caching",
                 )
             )
@@ -5071,7 +5118,7 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
-        if c.h3_text_encoder_quantization != "none" and c.device and not c.device.lower().startswith("cuda"):
+        if text_quantization != "none" and text_device and not text_device.lower().startswith("cuda"):
             errors.append(
                 _make_issue(
                     "error",
@@ -5081,7 +5128,7 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
-        if not 0 <= c.h3_text_encoder_blocks_to_stream <= 50:
+        if not 0 <= text_streams <= 50:
             errors.append(
                 _make_issue(
                     "error",
@@ -5091,7 +5138,17 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
-        if c.h3_nvfp4_scaled_mm and c.h3_text_encoder_quantization != "nvfp4_awq":
+        if text_streams and text_quantization in {"int8", "nf4"}:
+            errors.append(
+                _make_issue(
+                    "error",
+                    "caching.h3_text_encoder_blocks_to_stream",
+                    "Qwen block streaming supports BF16 and NVFP4, not bitsandbytes INT8/NF4.",
+                    label="H3 Text Encoder Blocks To Stream",
+                    page="caching",
+                )
+            )
+        if scaled_mm and text_quantization != "nvfp4_awq":
             errors.append(
                 _make_issue(
                     "error",
@@ -5297,7 +5354,6 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
             )
         required_components = [
             ("h3_text_encoder", config.caching.h3_text_encoder, "H3 Text Encoder"),
-            ("h3_tokenizer", config.caching.h3_tokenizer, "H3 Tokenizer"),
             ("h3_video_vae", config.caching.h3_video_vae, "H3 Video VAE"),
         ]
         if i.h3_image_mode == "none":
@@ -5408,7 +5464,17 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     page="inference",
                 )
             )
-        if not 0 <= i.h3_text_encoder_blocks_to_stream <= 50:
+        effective_text_quantization, effective_text_streams, effective_scaled_mm = i.effective_h3_text_encoder_settings(
+            config.caching
+        )
+        effective_text_quantization, effective_text_streams, effective_scaled_mm, _, extra_error = _h3_conditioner_extra_args(
+            i.extra_args, effective_text_quantization, effective_text_streams, effective_scaled_mm, i.device, route="inference"
+        )
+        if extra_error:
+            errors.append(
+                _make_issue("error", "inference.extra_args", f"Invalid inference extra arguments: {extra_error}", page="inference")
+            )
+        if not 0 <= effective_text_streams <= 50:
             errors.append(
                 _make_issue(
                     "error",
@@ -5418,12 +5484,17 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     page="inference",
                 )
             )
-        effective_text_quantization = (
-            i.h3_text_encoder_quantization
-            if i.h3_text_encoder_quantization != "none"
-            else config.caching.h3_text_encoder_quantization
-        )
-        if (i.h3_nvfp4_scaled_mm or config.caching.h3_nvfp4_scaled_mm) and effective_text_quantization != "nvfp4_awq":
+        if effective_text_streams and effective_text_quantization in {"int8", "nf4"}:
+            errors.append(
+                _make_issue(
+                    "error",
+                    "inference.h3_text_encoder_blocks_to_stream",
+                    "Qwen block streaming supports BF16 and NVFP4, not bitsandbytes INT8/NF4.",
+                    label="H3 Text Encoder Blocks To Stream",
+                    page="inference",
+                )
+            )
+        if effective_scaled_mm and effective_text_quantization != "nvfp4_awq":
             errors.append(
                 _make_issue(
                     "error",

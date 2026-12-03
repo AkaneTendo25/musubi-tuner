@@ -547,7 +547,6 @@
 		const hasH3Model = !!(c.h3_model || t.h3_model);
 		const hasH3VideoVae = !!c.h3_video_vae;
 		const hasH3TextEncoder = !!c.h3_text_encoder;
-		const hasH3Tokenizer = !!c.h3_tokenizer;
 
 		// Dataset
 		if (datasets.length === 0) {
@@ -565,9 +564,6 @@
 		}
 		if (!hasH3TextEncoder) {
 			errors.push({ stage: 'Caching', msg: 'H3 text encoder path not set', href: '/caching' });
-		}
-		if (!hasH3Tokenizer) {
-			errors.push({ stage: 'Caching', msg: 'H3 tokenizer path not set', href: '/caching' });
 		}
 
 		// Training

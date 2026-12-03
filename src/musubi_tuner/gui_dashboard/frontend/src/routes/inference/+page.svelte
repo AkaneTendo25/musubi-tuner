@@ -53,6 +53,10 @@
 	});
 
 	function update(key, value) { updateSection('inference', key, value); }
+	function updateTextQuantization(value) {
+		if (value !== 'inherit') update('h3_text_encoder_quantization', value);
+		update('h3_text_encoder_quantization_inherit', value === 'inherit');
+	}
 	function updateH3ReferenceShortEdge(value) {
 		updateSection('caching', 'h3_reference_image_short_edge', value);
 		updateSection('training', 'reference_image_short_edge', value);
@@ -65,6 +69,10 @@
 	}
 
 	let s = $derived($projectConfig?.inference || {});
+	let textQuantInherit = $derived(s.h3_text_encoder_quantization_inherit ?? ((s.h3_text_encoder_quantization || 'none') === 'none'));
+	let textStreamInherit = $derived(s.h3_text_encoder_blocks_to_stream_inherit ?? ((s.h3_text_encoder_blocks_to_stream ?? 0) === 0));
+	let effectiveTextQuant = $derived(textQuantInherit ? ($projectConfig?.caching?.h3_text_encoder_quantization || 'none') : s.h3_text_encoder_quantization);
+	let inheritedScaledMm = $derived(Boolean($projectConfig?.caching?.h3_nvfp4_scaled_mm) && (s.h3_text_encoder_quantization_inherit == null || textQuantInherit || effectiveTextQuant === 'nvfp4_awq'));
 	let inferenceStatus = $derived($processStatuses.inference || { state: 'idle', exit_code: null });
 	let inferenceLogs = $derived($processLogs.inference || []);
 	let modelDir = $derived(defaultModelDir(cwd, $projectConfig));
@@ -276,15 +284,16 @@
 						{#if s.model_type === 'minimax_h3'}
 							<PathInput fieldPath="inference.h3_model" value={s.h3_model || ''} oninput={(e) => update('h3_model', e.target.value)} showFiles tooltip="MiniMax H3 model checkpoint" />
 							<PathInput fieldPath="inference.h3_text_encoder" value={s.h3_text_encoder || ''} oninput={(e) => update('h3_text_encoder', e.target.value)} showFiles placeholder="Uses Caching value when blank" tooltip="H3 Qwen3-VL text encoder; blank reuses the Caching page value" />
-							<PathInput fieldPath="inference.h3_tokenizer" value={s.h3_tokenizer || ''} oninput={(e) => update('h3_tokenizer', e.target.value)} showFiles placeholder="Uses Caching value when blank" tooltip="H3 tokenizer/processor directory; blank reuses the Caching page value" />
+							<PathInput fieldPath="inference.h3_tokenizer" value={s.h3_tokenizer || ''} oninput={(e) => update('h3_tokenizer', e.target.value)} showFiles placeholder="Caching or bundled tokenizer" tooltip="Optional H3 tokenizer/processor directory; blank uses the Caching value or bundled metadata." />
 							<div class="grid grid-cols-2 gap-2">
 								<PathInput fieldPath="inference.h3_video_vae" value={s.h3_video_vae || ''} oninput={(e) => update('h3_video_vae', e.target.value)} showFiles placeholder="Uses Caching value when blank" tooltip="H3 video VAE; blank reuses the Caching page value" />
 								<PathInput fieldPath="inference.h3_audio_vae" value={s.h3_audio_vae || ''} oninput={(e) => update('h3_audio_vae', e.target.value)} showFiles placeholder="Uses Caching value when blank" tooltip="H3 audio VAE; blank reuses the Caching page value" />
 							</div>
-							<FormSelect fieldPath="inference.h3_text_encoder_quantization" value={s.h3_text_encoder_quantization || 'none'} options={[{ value: 'none', label: 'Qwen3-VL BF16' }, { value: 'int8', label: 'Qwen3-VL INT8' }, { value: 'nf4', label: 'Qwen3-VL NF4' }, { value: 'nvfp4', label: 'Qwen3-VL NVFP4 W4A16 · on the fly' }, { value: 'nvfp4_awq', label: 'Qwen3-VL NVFP4/AWQ · pre-quantized' }]} onchange={(e) => update('h3_text_encoder_quantization', e.target.value)} tooltip="H3 text encoder quantization" />
-							<div class="grid grid-cols-3 gap-2">
-								<FormField label="Text blocks to stream" type="number" fieldPath="inference.h3_text_encoder_blocks_to_stream" value={s.h3_text_encoder_blocks_to_stream ?? 0} oninput={(e) => update('h3_text_encoder_blocks_to_stream', Number(e.target.value))} min={0} max={50} tooltip="Stream this many Qwen3-VL blocks from CPU during prompt encoding. 0 keeps them resident." />
-								<FormToggle label="NVFP4 scaled GEMM" fieldPath="inference.h3_nvfp4_scaled_mm" checked={s.h3_nvfp4_scaled_mm ?? false} onchange={(e) => update('h3_nvfp4_scaled_mm', e.target.checked)} disabled={(s.h3_text_encoder_quantization || 'none') !== 'nvfp4_awq'} tooltip="Use scaled NVFP4 matrix multiplication for a compatible NVFP4/AWQ text encoder." />
+							<FormSelect label="Text encoder quantization" value={textQuantInherit ? 'inherit' : s.h3_text_encoder_quantization} options={[{ value: 'inherit', label: 'Use Caching setting' }, { value: 'none', label: 'Qwen3-VL BF16' }, { value: 'int8', label: 'Qwen3-VL INT8' }, { value: 'nf4', label: 'Qwen3-VL NF4' }, { value: 'nvfp4', label: 'Qwen3-VL NVFP4 W4A16 · on the fly' }, { value: 'nvfp4_awq', label: 'Qwen3-VL NVFP4/AWQ · pre-quantized' }]} onchange={(e) => updateTextQuantization(e.target.value)} tooltip="Choose whether to reuse the Caching setting or override it for inference." />
+							<div class="grid grid-cols-2 gap-2">
+								<FormSelect label="Text block streaming" value={textStreamInherit ? 'inherit' : 'override'} options={[{ value: 'inherit', label: 'Use Caching setting' }, { value: 'override', label: 'Set for inference' }]} onchange={(e) => update('h3_text_encoder_blocks_to_stream_inherit', e.target.value === 'inherit')} tooltip="Reuse the Caching setting or set a separate stream count for inference." />
+								<FormField label="Text blocks to stream" type="number" fieldPath="inference.h3_text_encoder_blocks_to_stream" value={s.h3_text_encoder_blocks_to_stream ?? 0} oninput={(e) => update('h3_text_encoder_blocks_to_stream', Number(e.target.value))} min={0} max={50} disabled={textStreamInherit} tooltip="Stream this many Qwen3-VL blocks from CPU during prompt encoding. 0 keeps them resident." />
+								<FormToggle label="NVFP4 scaled GEMM" fieldPath="inference.h3_nvfp4_scaled_mm" checked={Boolean(s.h3_nvfp4_scaled_mm || inheritedScaledMm)} onchange={(e) => update('h3_nvfp4_scaled_mm', e.target.checked)} disabled={!s.h3_nvfp4_scaled_mm && (inheritedScaledMm || effectiveTextQuant !== 'nvfp4_awq')} tooltip={inheritedScaledMm ? 'Enabled by the Caching setting; change it there.' : 'Use scaled NVFP4 matrix multiplication for a compatible NVFP4/AWQ text encoder.'} />
 								<FormField label="Visual max pixels" type="number" fieldPath="inference.h3_text_visual_max_pixels" value={s.h3_text_visual_max_pixels ?? 0} oninput={(e) => update('h3_text_visual_max_pixels', Number(e.target.value))} min={0} step={1024} tooltip="Cap pixels passed through Qwen3-VL visual conditioning. 0 uses the encoder default." />
 							</div>
 							<div class="grid grid-cols-2 gap-2">
