@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import math
 import re
 import shlex
@@ -4310,8 +4311,190 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
     return _build_report(errors, warnings)
 
 
+def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
+    t = config.h3_full_finetune
+    c = config.caching
+    errors: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    def error(field: str, message: str) -> None:
+        errors.append(_make_issue("error", f"h3_full_finetune.{field}", message, page="full_finetune"))
+
+    if not _has_text(t.h3_model):
+        error("h3_model", "MiniMax H3 DiT checkpoint is required.")
+    if not _has_text(t.output_dir):
+        error("output_dir", "Output directory is required.")
+    if not _has_text(t.output_name):
+        error("output_name", "Output name is required.")
+    use_shared_training = not _has_text(t.dataset_config)
+    use_shared_validation = bool(t.validate_at_start or t.validate_every_n_steps) and not _has_text(t.validation_dataset_config)
+    if use_shared_training and not config.dataset.datasets:
+        error("dataset_config", "Configure an H3 training dataset or provide a dataset config.")
+    if use_shared_training:
+        for index, entry in enumerate(config.dataset.datasets):
+            _validate_h3_dataset_entry(entry, index, errors=errors, warnings=warnings)
+    if use_shared_validation:
+        for index, entry in enumerate(config.dataset.validation_datasets):
+            _validate_h3_dataset_entry(entry, index, errors=errors, warnings=warnings, collection="validation_datasets")
+            if entry.batch_size != 1:
+                errors.append(
+                    _make_issue(
+                        "error",
+                        f"dataset.validation_datasets[{index}].batch_size",
+                        "H3 validation requires batch size 1.",
+                        page="dataset",
+                    )
+                )
+    compatible_tasks = {"t2va", "i2va", "fl2va", "l2va"} if t.h3_training_mode == "fl2va" else {t.h3_training_mode}
+    if use_shared_training and c.h3_task not in compatible_tasks:
+        errors.append(
+            _make_issue(
+                "error", "caching.h3_task", "H3 text-cache task is incompatible with the FFT training mode.", page="caching"
+            )
+        )
+    if not math.isfinite(t.learning_rate) or t.learning_rate <= 0:
+        error("learning_rate", "Learning rate must be finite and greater than zero.")
+    if t.max_train_steps < 1:
+        error("max_train_steps", "Maximum training steps must be positive.")
+    if t.lr_warmup_steps < 0:
+        error("lr_warmup_steps", "Warmup steps must be non-negative.")
+    if t.gradient_accumulation_steps < 1:
+        error("gradient_accumulation_steps", "Gradient accumulation must be at least one.")
+    if not t.full_bf16:
+        error("full_bf16", "H3 full fine-tuning requires BF16 weights.")
+    try:
+        optimizer_args = (
+            _normalized_cli_args(t.optimizer_args)
+            if _has_text(t.optimizer_args)
+            else ["scale_parameter=False", "relative_step=False", "warmup_init=False"]
+        )
+        if _has_text(t.optimizer_args):
+            shlex.split(t.optimizer_args, posix=False)
+        values = {}
+        for item in optimizer_args:
+            parts = item.split("=")
+            if len(parts) != 2 or not parts[0]:
+                raise ValueError("optimizer arguments must use key=value")
+            values[parts[0]] = ast.literal_eval(parts[1])
+    except (ValueError, SyntaxError) as exc:
+        values = {}
+        error("optimizer_args", f"Invalid optimizer arguments: {exc}")
+    unsupported_args = set(values) - {
+        "eps",
+        "clip_threshold",
+        "decay_rate",
+        "beta1",
+        "weight_decay",
+        "scale_parameter",
+        "relative_step",
+        "warmup_init",
+    }
+    if unsupported_args:
+        error("optimizer_args", f"Unsupported Adafactor arguments: {', '.join(sorted(unsupported_args))}.")
+    if values and (
+        values.get("scale_parameter") is not False
+        or values.get("relative_step") is not False
+        or values.get("warmup_init", False) is not False
+    ):
+        error("optimizer_args", "Manual-LR Adafactor requires scale_parameter=False, relative_step=False and warmup_init=False.")
+    if t.h3_apollo_mini:
+        if not t.adafactor_triton:
+            error("h3_apollo_mini", "APOLLO-Mini requires Triton Adafactor.")
+        try:
+            valid_apollo = values.get("beta1") is None and float(values.get("weight_decay", 0)) == 0
+        except (ValueError, TypeError):
+            valid_apollo = False
+        if not valid_apollo:
+            error("optimizer_args", "APOLLO-Mini requires beta1=None and weight_decay=0.")
+    if not 0 <= t.blocks_to_swap < 50:
+        error("blocks_to_swap", "H3 blocks to swap must be between 0 and 49.")
+    if t.block_swap_ring_size < 1:
+        error("block_swap_ring_size", "Ring size must be at least one.")
+    if t.block_swap_trainable_ring and not (t.blocks_to_swap > 0 and t.use_pinned_memory_for_block_swap):
+        error("block_swap_trainable_ring", "A trainable ring requires swapped blocks and pinned memory.")
+    if t.h3_split_trainable_ring and not (t.block_swap_trainable_ring and t.block_swap_ring_size == 3 and t.blocks_to_swap <= 47):
+        error("h3_split_trainable_ring", "The split ring requires a trainable ring with three effective slots.")
+    if t.block_swap_pin_pool_blocks < 1 or (t.block_swap_pin_pool_blocks > 1 and not t.block_swap_trainable_ring):
+        error("block_swap_pin_pool_blocks", "The pinned pool must be at least one; values above one require the trainable ring.")
+    if t.h3_short_batch_swap or t.h3_short_batch_max_latent_frames:
+        if not (
+            t.block_swap_trainable_ring
+            and 0 < t.h3_short_batch_swap < t.blocks_to_swap
+            and t.h3_short_batch_max_latent_frames > 0
+            and t.gradient_accumulation_steps == 1
+        ):
+            error(
+                "h3_short_batch_swap",
+                "Short-batch swapping needs a smaller positive swap count, a positive frame limit, a ring, and accumulation 1.",
+            )
+    if t.h3_multi_timestep_per_clip and (t.h3_immiscible or t.gradient_accumulation_steps != 1):
+        error("h3_multi_timestep_per_clip", "Two timesteps per clip require accumulation 1 and cannot use immiscible noise.")
+    if use_shared_training and t.h3_multi_timestep_per_clip and any(entry.batch_size != 1 for entry in config.dataset.datasets):
+        error("h3_multi_timestep_per_clip", "Two timesteps per clip require dataset batch size 1.")
+    if use_shared_training and t.h3_immiscible and any(entry.batch_size not in (1, 2) for entry in config.dataset.datasets):
+        error("h3_immiscible", "Immiscible noise requires dataset batch size 1 or 2.")
+    if (
+        use_shared_training
+        and (t.h3_immiscible or t.h3_multi_timestep_per_clip)
+        and any(
+            entry.type == "audio" or (entry.type != "image" and entry.h3_target_modalities == "audio")
+            for entry in config.dataset.datasets
+        )
+    ):
+        error("h3_immiscible" if t.h3_immiscible else "h3_multi_timestep_per_clip", "This option requires video latents.")
+    if t.h3_attention_mxfp8 != "off" and t.h3_checkpoint_keep not in {"none", "attention"}:
+        error("h3_checkpoint_keep", "MXFP8 attention supports checkpoint keep=none or attention.")
+    if not 0 <= t.h3_quartet2_bf16_tail < 50:
+        error("h3_quartet2_bf16_tail", "Quartet BF16 tail must be between 0 and 49 blocks.")
+    if t.h3_quartet2_bf16_tail and not t.h3_quartet2_ffn:
+        error("h3_quartet2_bf16_tail", "The BF16 tail requires Quartet-II FFN.")
+    if t.h3_quartet2_ffn and t.h3_checkpoint_keep == "mlp":
+        error("h3_checkpoint_keep", "Quartet-II FFN cannot use checkpoint keep=mlp.")
+    for field in ("save_every_n_steps", "sample_every_n_steps", "validate_every_n_steps"):
+        value = getattr(t, field)
+        if value is not None and value < 1:
+            error(field, "The interval must be positive.")
+    if t.resume_from_huggingface and not _has_text(t.resume):
+        error("resume", "A Hugging Face resume state requires a resume path.")
+    if t.sample_every_n_steps and not _has_text(t.sample_prompts):
+        error("sample_prompts", "Training-time sampling requires a prompt file.")
+    if _has_text(t.sample_prompts):
+        for field in ("h3_text_encoder", "h3_video_vae", "h3_audio_vae"):
+            if not _has_text(getattr(c, field)):
+                errors.append(
+                    _make_issue(
+                        "error",
+                        f"caching.{field}",
+                        "This cached-model path is required for training-time sampling.",
+                        page="caching",
+                    )
+                )
+        if c.h3_text_encoder_blocks_to_stream and c.h3_text_encoder_quantization in {"int8", "nf4"}:
+            errors.append(
+                _make_issue(
+                    "error",
+                    "caching.h3_text_encoder_blocks_to_stream",
+                    "Qwen block streaming cannot be combined with INT8/NF4.",
+                    page="caching",
+                )
+            )
+        if c.h3_nvfp4_scaled_mm and c.h3_text_encoder_quantization != "nvfp4_awq":
+            errors.append(
+                _make_issue(
+                    "error", "caching.h3_nvfp4_scaled_mm", "NVFP4 scaled GEMM requires NVFP4/AWQ quantization.", page="caching"
+                )
+            )
+    if (t.validate_at_start or t.validate_every_n_steps) and not (
+        _has_text(t.validation_dataset_config) or config.dataset.validation_datasets
+    ):
+        error("validation_dataset_config", "Configure a validation dataset before scheduling validation.")
+    return _build_report(errors, warnings)
+
+
 def validate_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
     """Validate GUI full fine-tune config before launch."""
+    if config.full_finetune.backend == "minimax_h3":
+        return _validate_h3_full_finetune_config(config)
     t = config.full_finetune
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []

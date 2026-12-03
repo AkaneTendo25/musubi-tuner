@@ -2637,6 +2637,8 @@ python -m musubi_tuner.gui_dashboard --host 127.0.0.1 --port 7860
 
 On Windows, run `launch_musubi_dashboard.bat`, which passes `--host 127.0.0.1`. Create or load an H3 project, fill in the DiT, video/audio VAE, Qwen3-VL encoder, and dataset paths, review the generated commands, then cache and train. The tokenizer path is optional; blank uses the bundled metadata. Inference can inherit the Caching page's conditioner quantization and streaming settings or override them, including BF16 and zero streamed blocks. **Stop** requests a graceful shutdown so a state checkpoint can be written; keep `--save_state --autoresume` enabled to resume from the latest complete matching state.
 
+For dense H3 full fine-tuning, select **MiniMax H3 (dense BF16)** on the Full Fine-Tune page. It uses the shared H3 dataset and caching settings and has separate H3 training, output, and resume settings. Existing Full Fine-Tune projects continue to select LTX-2 until changed explicitly. Quartet-II and MXFP8 remain optional; the dashboard does not install their native prerequisites.
+
 > [!WARNING]
 > The dashboard can launch arbitrary training processes with the permissions of its user. Do not bind it to a public interface unless access is protected. For remote use, keep `--host 127.0.0.1` and use an SSH tunnel.
 

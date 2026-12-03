@@ -447,19 +447,19 @@ def export_h3_cache_dataset_toml(config: ProjectConfig) -> Path:
     )
 
 
-def export_h3_training_dataset_toml(config: ProjectConfig) -> Path:
+def export_h3_training_dataset_toml(config: ProjectConfig, *, output_path: Path | None = None) -> Path:
     return _write_h3_dataset_toml(
         config,
-        Path(config.project_dir) / "h3_training_dataset_config.toml",
+        output_path or Path(config.project_dir) / "h3_training_dataset_config.toml",
         include_training=True,
         include_validation=False,
     )
 
 
-def export_h3_validation_dataset_toml(config: ProjectConfig) -> Path:
+def export_h3_validation_dataset_toml(config: ProjectConfig, *, output_path: Path | None = None) -> Path:
     return _write_h3_dataset_toml(
         config,
-        Path(config.project_dir) / "h3_validation_dataset_config.toml",
+        output_path or Path(config.project_dir) / "h3_validation_dataset_config.toml",
         include_training=False,
         include_validation=True,
     )

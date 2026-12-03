@@ -13,7 +13,7 @@ from musubi_tuner.utils import train_utils
 
 def _get_training_section(config: ProjectConfig, process_type: str = "training"):
     if process_type == "full_finetune":
-        return config.full_finetune
+        return config.h3_full_finetune if config.full_finetune.backend == "minimax_h3" else config.full_finetune
     return config.training
 
 

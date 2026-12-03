@@ -30,7 +30,7 @@
 		return 'training';
 	});
 	// Slider training inherits output_dir and most settings from the training config section.
-	let t = $derived(activeProcessType === 'full_finetune' ? ($projectConfig?.full_finetune || {}) : ($projectConfig?.training || {}));
+	let t = $derived(activeProcessType === 'full_finetune' ? ($projectConfig?.full_finetune?.backend === 'minimax_h3' ? ($projectConfig?.h3_full_finetune || {}) : ($projectConfig?.full_finetune || {})) : ($projectConfig?.training || {}));
 	let trainingLive = $derived.by(() => {
 		if (activeProcessType === 'full_finetune') return rawFullFinetuneStatus.state === 'running' || rawFullFinetuneStatus.state === 'stopping';
 		if (activeProcessType === 'slider_training') return rawSliderStatus.state === 'running' || rawSliderStatus.state === 'stopping';
@@ -121,6 +121,7 @@
 			return;
 		}
 
+		const full = cfg.full_finetune?.backend === 'minimax_h3' ? cfg.h3_full_finetune : cfg.full_finetune;
 		const snapshot = JSON.stringify({
 			dataset: cfg.dataset,
 			activeProcessType,
@@ -137,16 +138,16 @@
 				max_train_steps: cfg.training?.max_train_steps
 			},
 			full_finetune: {
-				gradient_accumulation_steps: cfg.full_finetune?.gradient_accumulation_steps,
-				save_every_n_steps: cfg.full_finetune?.save_every_n_steps,
-				sample_every_n_steps: cfg.full_finetune?.sample_every_n_steps,
-				sample_every_n_epochs: cfg.full_finetune?.sample_every_n_epochs,
-				output_dir: cfg.full_finetune?.output_dir,
-				output_name: cfg.full_finetune?.output_name,
-				resume: cfg.full_finetune?.resume,
-				autoresume: cfg.full_finetune?.autoresume,
-				resume_from_huggingface: cfg.full_finetune?.resume_from_huggingface,
-				max_train_steps: cfg.full_finetune?.max_train_steps
+				gradient_accumulation_steps: full?.gradient_accumulation_steps,
+				save_every_n_steps: full?.save_every_n_steps,
+				sample_every_n_steps: full?.sample_every_n_steps,
+				sample_every_n_epochs: full?.sample_every_n_epochs,
+				output_dir: full?.output_dir,
+				output_name: full?.output_name,
+				resume: full?.resume,
+				autoresume: full?.autoresume,
+				resume_from_huggingface: full?.resume_from_huggingface,
+				max_train_steps: full?.max_train_steps
 			}
 		});
 

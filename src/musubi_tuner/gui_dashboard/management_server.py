@@ -216,7 +216,10 @@ def _get_run_dir(app: FastAPI) -> Optional[str]:
     else:
         process_type = pm.get_last_training_process_type() or "training"
     # Slider training inherits output_dir from the training config section.
-    section = config.full_finetune if process_type == "full_finetune" else config.training
+    if process_type == "full_finetune":
+        section = config.h3_full_finetune if config.full_finetune.backend == "minimax_h3" else config.full_finetune
+    else:
+        section = config.training
     if section.output_dir:
         run_dir = Path(section.output_dir)
         if not run_dir.is_absolute() and config.project_dir:

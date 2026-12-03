@@ -9,6 +9,7 @@
 	import ModelPathStatus from '$lib/components/ModelPathStatus.svelte';
 	import ProcessControls from '$lib/components/ProcessControls.svelte';
 	import CommandPanel from '$lib/components/CommandPanel.svelte';
+	import H3FullFinetune from './H3FullFinetune.svelte';
 	import { projectConfig, projectLoaded, updateSection, saveProjectNow } from '$lib/stores/project.js';
 	import { processStatuses, processValidation, startProcess, stopProcess, validateProcess } from '$lib/stores/processes.js';
 	import { defaultModelDir, describeExactModelScan, effectiveGemmaRoot, effectiveGemmaSafetensors, effectiveLtx2Checkpoint } from '$lib/utils/modelPaths.js';
@@ -454,6 +455,7 @@
 	</div>
 {:else}
 <div class="space-y-4">
+	<FormSelect label="Full fine-tune model" value={t.backend || 'ltx2'} options={[{ value: 'ltx2', label: 'LTX-2' }, { value: 'minimax_h3', label: 'MiniMax H3 (dense BF16)' }]} onchange={(e) => update('backend', e.target.value)} tooltip="Select the model explicitly. Existing full fine-tune projects keep the LTX-2 route." />
 	{#if hasValidationIssues}
 		<div class="p-3 space-y-2" style="background: {validation.errors?.length ? 'var(--danger-muted)' : 'var(--bg-elevated)'}; border: 1px solid {validation.errors?.length ? 'var(--danger)' : 'var(--border)'}; border-radius: var(--radius-sm);">
 			<div class="text-[12px] font-medium" style="color: {validation.errors?.length ? 'var(--danger)' : 'var(--text-primary)'};">
@@ -468,6 +470,9 @@
 		</div>
 	{/if}
 
+	{#if t.backend === 'minimax_h3'}
+		<H3FullFinetune />
+	{:else}
 	<div class="fine-tune-panels">
 		<FormGroup title="Model">
 			<div class="space-y-2 pt-2">
@@ -920,6 +925,7 @@
 		</FormGroup>
 	</div>
 
+	{/if}
 	<ProcessControls processType={processType} {status} onStart={startFullFinetune} onStop={() => stopProcess(processType)} />
 	<CommandPanel processType={processType} defaultFilename="fine_tuning.bat" />
 </div>

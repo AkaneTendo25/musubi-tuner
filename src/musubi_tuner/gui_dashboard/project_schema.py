@@ -1201,6 +1201,8 @@ class TrainingConfig(BaseModel):
 
 class FullFinetuneConfig(TrainingConfig):
     model_config = ConfigDict(extra="ignore")
+    # Older projects may contain model_type=minimax_h3 although this route was LTX-only.
+    backend: Literal["ltx2", "minimax_h3"] = "ltx2"
 
     # Defaults target typical training runs.
     learning_rate: float = 1e-6
@@ -1311,6 +1313,58 @@ class FullFinetuneConfig(TrainingConfig):
     log_output_drift_every: int = 0
     output_drift_batches: int = 1
     output_drift_timestep: float = 500.0
+
+
+class H3FullFinetuneConfig(BaseModel):
+    """Independent dense H3 settings; defaults match the H3 FFT parser."""
+
+    model_type: Literal["minimax_h3"] = "minimax_h3"
+    h3_model: str = ""
+    h3_training_mode: Literal["fl2va", "ref2va", "ref2va_omni"] = "fl2va"
+    h3_loss_balance: Literal["token", "modality"] = "token"
+    h3_one_frame: bool = False
+    dataset_config: str = ""
+    learning_rate: float = 1e-6
+    optimizer_args: str = "scale_parameter=False relative_step=False warmup_init=False"
+    lr_scheduler: Literal["constant", "constant_with_warmup", "linear", "cosine", "cosine_with_restarts", "polynomial"] = (
+        "constant_with_warmup"
+    )
+    lr_warmup_steps: int = 0
+    max_train_steps: int = 1600
+    gradient_accumulation_steps: int = 1
+    h3_timestep_sampling: Optional[Literal["uniform", "sigmoid", "shift", "logsnr", "sigma"]] = None
+    full_bf16: bool = True
+    adafactor_triton: bool = False
+    h3_apollo_mini: bool = False
+    h3_attention_mxfp8: Literal["off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"] = "off"
+    h3_quartet2_ffn: bool = False
+    h3_quartet2_backward: Literal["nvfp4"] = "nvfp4"
+    h3_quartet2_bf16_tail: int = 0
+    h3_checkpoint_keep: Literal["none", "attention", "qkv", "adaln", "mlp"] = "none"
+    blocks_to_swap: int = 0
+    use_pinned_memory_for_block_swap: bool = False
+    block_swap_ring_size: int = 2
+    block_swap_trainable_ring: bool = False
+    h3_split_trainable_ring: bool = False
+    block_swap_pin_pool_blocks: int = 1
+    h3_short_batch_swap: int = 0
+    h3_short_batch_max_latent_frames: int = 0
+    h3_multi_timestep_per_clip: bool = False
+    h3_immiscible: bool = False
+    mem_eff_save: bool = True
+    skip_final_save: bool = False
+    output_dir: str = ""
+    output_name: str = "minimax_h3_full_finetune"
+    save_every_n_steps: Optional[int] = None
+    save_state: bool = False
+    resume: str = ""
+    resume_from_huggingface: bool = False
+    autoresume: bool = False
+    sample_prompts: str = ""
+    sample_every_n_steps: Optional[int] = None
+    validation_dataset_config: str = ""
+    validate_at_start: bool = False
+    validate_every_n_steps: Optional[int] = None
 
 
 class InferenceConfig(BaseModel):
@@ -1709,6 +1763,7 @@ class ProjectConfig(BaseModel):
     caching: CachingConfig = Field(default_factory=CachingConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     full_finetune: FullFinetuneConfig = Field(default_factory=FullFinetuneConfig)
+    h3_full_finetune: H3FullFinetuneConfig = Field(default_factory=H3FullFinetuneConfig)
     remote_stage_launcher: RemoteStageLauncherConfig = Field(default_factory=RemoteStageLauncherConfig)
     remote_stage_server: RemoteStageServerConfig = Field(default_factory=RemoteStageServerConfig)
     inference: InferenceConfig = Field(default_factory=InferenceConfig)

@@ -3055,8 +3055,151 @@ def build_training_cmd(config: ProjectConfig) -> list[str]:
     return cmd
 
 
+def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
+    t = config.h3_full_finetune
+    c = config.caching
+
+    def export_path(preferred: str, external: str, alternate: str) -> Path:
+        root = Path(config.project_dir)
+        target = root / preferred
+        if external.strip():
+            protected = Path(external)
+            if not protected.is_absolute():
+                protected = root / protected
+            if target.resolve() == protected.resolve():
+                return root / alternate
+        return target
+
+    cmd = _accelerate_launch_prefix("bf16", "")
+    cmd += [_find_script("minimax_h3_train.py"), "--dit", t.h3_model, "--sdpa", "--full_bf16"]
+    if t.dataset_config.strip():
+        dataset_config = t.dataset_config
+    else:
+        training_path = export_path(
+            "h3_training_dataset_config.toml", t.validation_dataset_config, "h3_fft_training_dataset_config.toml"
+        )
+        dataset_config = str(export_h3_training_dataset_toml(config, output_path=training_path))
+    cmd += ["--dataset_config", dataset_config]
+    cmd += [
+        "--learning_rate",
+        str(t.learning_rate),
+        "--optimizer_type",
+        "Adafactor",
+        "--lr_scheduler",
+        t.lr_scheduler,
+        "--lr_warmup_steps",
+        str(t.lr_warmup_steps),
+        "--max_train_steps",
+        str(t.max_train_steps),
+        "--gradient_accumulation_steps",
+        str(t.gradient_accumulation_steps),
+        "--max_grad_norm",
+        "0",
+        "--h3_loss_balance",
+        t.h3_loss_balance,
+        "--h3_training_mode",
+        t.h3_training_mode,
+        "--output_name",
+        t.output_name,
+    ]
+    if t.h3_timestep_sampling is not None:
+        cmd += ["--timestep_sampling", t.h3_timestep_sampling]
+    if t.optimizer_args.strip():
+        cmd += ["--optimizer_args", *_split_cli_args(t.optimizer_args)]
+    if t.output_dir:
+        cmd += ["--output_dir", t.output_dir]
+    if t.h3_one_frame:
+        cmd.append("--one_frame")
+    for field in (
+        "adafactor_triton",
+        "h3_apollo_mini",
+        "block_swap_trainable_ring",
+        "h3_split_trainable_ring",
+        "h3_multi_timestep_per_clip",
+        "h3_immiscible",
+        "skip_final_save",
+        "save_state",
+    ):
+        if getattr(t, field):
+            cmd.append(f"--{field}")
+    if not t.mem_eff_save:
+        cmd.append("--no_mem_eff_save")
+    if t.h3_attention_mxfp8 != "off":
+        cmd += ["--h3_attention_mxfp8", t.h3_attention_mxfp8]
+    if t.h3_quartet2_ffn:
+        cmd += ["--h3_quartet2_ffn", "--h3_quartet2_backward", t.h3_quartet2_backward]
+        if t.h3_quartet2_bf16_tail:
+            cmd += ["--h3_quartet2_bf16_tail", str(t.h3_quartet2_bf16_tail)]
+    if t.h3_checkpoint_keep != "none":
+        cmd += ["--h3_checkpoint_keep", t.h3_checkpoint_keep]
+    if t.blocks_to_swap:
+        cmd += ["--blocks_to_swap", str(t.blocks_to_swap), "--block_swap_ring_size", str(t.block_swap_ring_size)]
+    if t.use_pinned_memory_for_block_swap:
+        cmd.append("--use_pinned_memory_for_block_swap")
+    if t.block_swap_pin_pool_blocks != 1:
+        cmd += ["--block_swap_pin_pool_blocks", str(t.block_swap_pin_pool_blocks)]
+    if t.h3_short_batch_swap:
+        cmd += ["--h3_short_batch_swap", str(t.h3_short_batch_swap), str(t.h3_short_batch_max_latent_frames)]
+    for flag, value, default in (
+        ("--reference_image_short_edge", c.h3_reference_image_short_edge, 2048),
+        ("--reference_image_size_mode", c.h3_reference_image_size_mode, "short_edge"),
+        ("--reference_image_max_pixels", c.h3_reference_image_max_pixels, 0),
+        ("--reference_video_short_edge", c.h3_reference_video_short_edge, 768),
+        ("--reference_video_max_pixels", c.h3_reference_video_max_pixels, 768 * 1344),
+        ("--reference_video_fps", c.h3_reference_video_fps, 0.0),
+    ):
+        if value != default:
+            cmd += [flag, str(value)]
+    if t.save_every_n_steps is not None:
+        cmd += ["--save_every_n_steps", str(t.save_every_n_steps)]
+    if t.resume.strip():
+        cmd += ["--resume", t.resume]
+    elif t.autoresume:
+        cmd.append("--autoresume")
+    if t.resume_from_huggingface:
+        cmd.append("--resume_from_huggingface")
+    if t.sample_prompts.strip():
+        cmd += [
+            "--sample_prompts",
+            t.sample_prompts,
+            "--text_encoder",
+            c.h3_text_encoder,
+            "--vae",
+            c.h3_video_vae,
+            "--audio_vae",
+            c.h3_audio_vae,
+        ]
+        if c.h3_tokenizer.strip():
+            cmd += ["--tokenizer", c.h3_tokenizer]
+        if c.h3_text_encoder_quantization != "none":
+            cmd += ["--text_encoder_quantization", c.h3_text_encoder_quantization]
+        if c.h3_text_encoder_blocks_to_stream:
+            cmd += ["--h3_text_encoder_blocks_to_stream", str(c.h3_text_encoder_blocks_to_stream)]
+        if c.h3_nvfp4_scaled_mm:
+            cmd.append("--h3_nvfp4_scaled_mm")
+        if c.h3_text_visual_max_pixels:
+            cmd += ["--h3_text_visual_max_pixels", str(c.h3_text_visual_max_pixels)]
+    if t.sample_every_n_steps is not None:
+        cmd += ["--sample_every_n_steps", str(t.sample_every_n_steps)]
+    validation_config = t.validation_dataset_config if t.validation_dataset_config.strip() else ""
+    if not validation_config and (t.validate_at_start or t.validate_every_n_steps) and config.dataset.validation_datasets:
+        validation_path = export_path(
+            "h3_validation_dataset_config.toml", t.dataset_config, "h3_fft_validation_dataset_config.toml"
+        )
+        validation_config = str(export_h3_validation_dataset_toml(config, output_path=validation_path))
+    if validation_config:
+        cmd += ["--validation_dataset_config", validation_config]
+    if t.validate_at_start:
+        cmd.append("--validate_at_start")
+    if t.validate_every_n_steps is not None:
+        cmd += ["--validate_every_n_steps", str(t.validate_every_n_steps)]
+    return cmd
+
+
 def build_full_finetune_cmd(config: ProjectConfig) -> list[str]:
     """Build CLI args for full-parameter LTX-2 fine-tuning via accelerate launch."""
+    if config.full_finetune.backend == "minimax_h3":
+        return _build_h3_full_finetune_cmd(config)
     toml_path = export_dataset_toml(config)
     t = config.full_finetune
     ltx2_checkpoint = _effective_ltx2_checkpoint(config, t.ltx2_checkpoint)

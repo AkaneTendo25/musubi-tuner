@@ -1030,10 +1030,21 @@ async def get_project_stats(request: Request):
         return ProjectStats(dataset=None, training=None, vram=None)
 
     config_dict = config.model_dump()
+    h3_full_finetune = False
     try:
         pm = request.app.state.process_manager
-        if pm.get_status("full_finetune").get("state") in {"running", "stopping", "finished", "error"}:
-            config_dict["training"] = config_dict.get("full_finetune", {})
+        active_states = {"running", "stopping"}
+        if pm.get_status("full_finetune").get("state") in active_states:
+            process_type = "full_finetune"
+        elif pm.get_status("slider_training").get("state") in active_states:
+            process_type = "slider_training"
+        elif pm.get_status("training").get("state") in active_states:
+            process_type = "training"
+        else:
+            process_type = pm.get_last_training_process_type() or "training"
+        if process_type == "full_finetune":
+            h3_full_finetune = config.full_finetune.backend == "minimax_h3"
+            config_dict["training"] = config_dict.get("h3_full_finetune" if h3_full_finetune else "full_finetune", {})
     except Exception:
         pass
 
@@ -1051,10 +1062,11 @@ async def get_project_stats(request: Request):
 
     # Training stats (only if we have dataset info)
     training_stats = None
-    if dataset_stats:
+    if dataset_stats and not h3_full_finetune:
         training_stats = _calculate_training_stats(config_dict, dataset_stats)
 
     # VRAM stats (can calculate without dataset)
-    vram_stats = _calculate_vram_stats(config_dict)
+    # Existing H3 estimates model LoRA, not a dense full-parameter optimizer.
+    vram_stats = None if h3_full_finetune else _calculate_vram_stats(config_dict)
 
     return ProjectStats(dataset=dataset_stats, training=training_stats, vram=vram_stats)
