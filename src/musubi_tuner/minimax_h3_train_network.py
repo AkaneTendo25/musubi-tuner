@@ -6825,8 +6825,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 # The two-latent audio stream is only the model's structural
                 # placeholder in image mode. Decoding it wastes memory and can
                 # shorten the decoded video through AV duration alignment.
-                decoder_bundle.video_decoder.to(device).eval()
                 try:
+                    decoder_bundle.video_decoder.to(device).eval()
                     slots = sample_parameter.get("one_frame_target_indices")
                     if slots is None:
                         video = decoder_bundle.video_decoder.decode(video_latents.to(device)).cpu()
@@ -6840,7 +6840,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         )
                 finally:
                     decoder_bundle.video_decoder.to("cpu")
-                clean_memory_on_device(device)
+                    clean_memory_on_device(device)
                 return SimpleNamespace(video=video, audio=None)
             return decode_latents_sequentially(
                 decoder_bundle.video_decoder,
@@ -6851,13 +6851,16 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             )
 
         try:
+            retry_decode = False
             try:
                 media = decode_media()
             except torch.cuda.OutOfMemoryError:
                 if not keep_resident:
                     raise
-                # Headroom estimate was wrong: evacuate the DiT after all and
-                # retry the decode once instead of losing the sample run.
+                retry_decode = True
+            if retry_decode:
+                # Leave the exception handler before reclaiming memory so its
+                # traceback no longer retains the failed decoder's tensors.
                 if block_swap_suspended:
                     transformer.offload_block_swap_to_cpu()
                 else:

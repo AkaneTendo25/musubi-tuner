@@ -1202,14 +1202,18 @@ def decode_latents_sequentially(
     device: torch.device,
 ) -> H3GeneratedMedia:
     """Decode video and audio one module at a time to minimize peak residency."""
-    video_decoder.to(device).eval()
-    video = video_decoder.decode(video_latents.to(device)).cpu()
-    video_decoder.to("cpu")
-    clean_memory_on_device(device)
-    audio_decoder.to(device).eval()
-    audio = audio_decoder.decode(audio_latents.to(device)).cpu()
-    audio_decoder.to("cpu")
-    clean_memory_on_device(device)
+    try:
+        video_decoder.to(device).eval()
+        video = video_decoder.decode(video_latents.to(device)).cpu()
+    finally:
+        video_decoder.to("cpu")
+        clean_memory_on_device(device)
+    try:
+        audio_decoder.to(device).eval()
+        audio = audio_decoder.decode(audio_latents.to(device)).cpu()
+    finally:
+        audio_decoder.to("cpu")
+        clean_memory_on_device(device)
     planned_audio_samples = round(video.shape[2] * AUDIO_SAMPLE_RATE / VIDEO_FPS)
     common_audio_samples = min(audio.shape[-1], planned_audio_samples)
     common_video_frames = min(video.shape[2], max(1, round(common_audio_samples * VIDEO_FPS / AUDIO_SAMPLE_RATE)))
