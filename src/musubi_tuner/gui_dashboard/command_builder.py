@@ -230,14 +230,15 @@ def _generated_sample_prompts_path(config: ProjectConfig) -> Path:
     return Path(config.project_dir) / "sample_prompts.generated.txt"
 
 
-def _effective_training_sample_prompts(config: ProjectConfig) -> str:
+def _effective_training_sample_prompts(config: ProjectConfig, *, prepare_file: bool = True, output_path: Path | None = None) -> str:
     training = config.training
     if training.sample_prompts:
         return training.sample_prompts
     if training.sample_prompts_text.strip():
-        output_path = _generated_sample_prompts_path(config)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(training.sample_prompts_text, encoding="utf-8")
+        output_path = output_path or _generated_sample_prompts_path(config)
+        if prepare_file:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(training.sample_prompts_text, encoding="utf-8")
         return str(output_path)
     return ""
 
@@ -428,6 +429,10 @@ def _build_h3_cache_text_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--h3_dop_trigger", c.h3_dop_trigger, "--h3_dop_caption_mode", "bare"]
     elif c.h3_dop_trigger and c.h3_dop_class_prompt:
         cmd += ["--h3_dop_trigger", c.h3_dop_trigger, "--h3_dop_class_prompt", c.h3_dop_class_prompt]
+    if c.h3_teacher_conditions:
+        cmd += ["--teacher_conditions", c.h3_teacher_conditions]
+    if c.h3_reference_route != "dual":
+        cmd += ["--h3_reference_route", c.h3_reference_route]
     if c.h3_max_caption_tokens:
         cmd += ["--h3_max_caption_tokens", str(c.h3_max_caption_tokens)]
     if c.h3_keyframe_visuals:
@@ -442,12 +447,19 @@ def _build_h3_cache_text_cmd(config: ProjectConfig) -> list[str]:
 
 
 def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
+    from musubi_tuner.gui_dashboard.h3_inference_args import h3_inference_output_mode
+
     s = config.inference
     c = config.caching
     output_dir = Path(s.output_dir or "output")
     output_name = s.output_name or "h3_sample"
     output_path = output_dir / output_name
-    if s.h3_one_frame or s.h3_image_mode != "none":
+    extra_args = _split_cli_args(s.extra_args)
+    frame_count = 1 if s.h3_one_frame else s.h3_frame_count
+    batch_mode, image_mode = h3_inference_output_mode(s.prompt, s.from_file, frame_count, s.h3_image_mode, extra_args)
+    if batch_mode:
+        output_path = output_dir
+    elif image_mode:
         if output_path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
             output_path = output_path.with_suffix(".png")
     elif output_path.suffix.lower() not in {".mp4", ".mov", ".webm"}:
@@ -458,13 +470,29 @@ def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
         _find_script("minimax_h3_generate_video.py"),
         "--model",
         s.h3_model,
-        "--prompt",
-        s.prompt,
         "--output",
         str(output_path),
         "--ratio",
         s.h3_ratio,
     ]
+    if s.prompt:
+        cmd += ["--prompt", s.prompt]
+    if s.from_file:
+        cmd += ["--from_file", s.from_file]
+    for field, flag in (
+        ("h3_sampler", "--sampler"),
+        ("h3_base_schedule", "--base_schedule"),
+        ("h3_sde_eta", "--sde_eta"),
+        ("h3_video_shift", "--video_shift"),
+        ("h3_audio_shift", "--audio_shift"),
+        ("h3_res_c2", "--res_c2"),
+        ("h3_target_noise_coupling", "--h3_target_noise_coupling"),
+        ("h3_reference_route", "--h3_reference_route"),
+        ("h3_learned_context_composition", "--h3_learned_context_composition"),
+    ):
+        value = getattr(s, field)
+        if value is not None:
+            cmd += [flag, str(value)]
     if s.h3_one_frame:
         cmd += ["--frame_count", "1"]
         cmd.append("--one_frame")
@@ -474,6 +502,8 @@ def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
             cmd += ["--condition_image", path]
     else:
         cmd += ["--duration", str(s.h3_duration)]
+        if s.h3_frame_count is not None:
+            cmd += ["--frame_count", str(s.h3_frame_count)]
     for flag, value in (
         ("--text_encoder", s.h3_text_encoder or c.h3_text_encoder),
         ("--tokenizer", s.h3_tokenizer if s.h3_tokenizer.strip() else c.h3_tokenizer),
@@ -592,31 +622,116 @@ def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
             cmd += ["--inductor_config", *_split_cli_args(s.h3_inductor_config)]
     if s.h3_fused_qk_norm_rope:
         cmd.append("--h3_fused_qk_norm_rope")
+    for context in _split_cli_args(s.h3_learned_contexts):
+        cmd += ["--h3_learned_context", context]
     for multiplier in _split_cli_args(s.h3_learned_context_multipliers):
         cmd += ["--h3_learned_context_multiplier", multiplier]
     if s.h3_null_guidance_scale:
         cmd += ["--h3_null_guidance_scale", str(s.h3_null_guidance_scale)]
     if s.h3_inspect:
         cmd.append("--inspect")
-    cmd += _split_cli_args(s.extra_args)
+    cmd += extra_args
     return cmd
 
 
-def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
-    toml_path = export_h3_training_dataset_toml(config)
+def _h3_generated_input_path(config: ProjectConfig, filename: str, protected: list[str | None]) -> Path:
+    project_dir = Path(config.project_dir or ".")
+    protected_paths = {(Path(raw) if Path(raw).is_absolute() else project_dir / raw).resolve() for raw in protected if raw}
+    candidate = project_dir / filename
+    if candidate.resolve() in protected_paths:
+        candidate = project_dir / ".private" / "tmp" / "h3-dashboard-generated" / filename
+        index = 1
+        while candidate.resolve() in protected_paths:
+            path = Path(filename)
+            candidate = project_dir / ".private" / "tmp" / "h3-dashboard-generated" / f"{path.stem}-{index}{path.suffix}"
+            index += 1
+    return candidate
+
+
+def _h3_training_input_sources(config: ProjectConfig, method: str):
+    t = config.training
+    if t.dataset_manifest.strip():
+        raise ValueError("MiniMax H3 does not support dataset manifests; use a dataset config instead.")
+    extra_args = _split_cli_args(t.extra_args)
+    extra = None
+    parse_error = None
+    if extra_args:
+        from musubi_tuner.gui_dashboard.h3_training_args import parse_h3_training_args
+
+        if any(token.partition("=")[0] == "--dataset_manifest" for token in extra_args):
+            raise ValueError("MiniMax H3 does not support dataset manifests; use a dataset config instead.")
+        parse_argv = ["--slider_config", "slider.toml", *extra_args] if method == "slider" else extra_args
+        extra, parse_error = parse_h3_training_args(parse_argv, method=method)
+    extra_dataset = str(extra.dataset_config) if extra is not None and extra.dataset_config is not None else None
+    extra_validation = (
+        str(extra.validation_dataset_config) if extra is not None and extra.validation_dataset_config is not None else None
+    )
+    extra_sample = str(extra.sample_prompts) if extra is not None and extra.sample_prompts is not None else None
+    extra_config = extra.config_file if extra is not None else None
+    extra_slider = str(extra.slider_config) if extra is not None and method == "slider" and extra.slider_config else None
+    protected = [
+        t.dataset_config,
+        t.validation_dataset_config,
+        t.sample_prompts,
+        t.config_file,
+        extra_dataset,
+        extra_validation,
+        extra_sample,
+        extra_config,
+        extra_slider,
+    ]
+    for raw_config in (t.config_file, extra_config):
+        if raw_config and not raw_config.endswith(".toml"):
+            protected.append(raw_config + ".toml")
+    config_values = None
+    config_error = None
+    config_file = extra_config if extra_config is not None else t.config_file
+    if config_file:
+        from musubi_tuner.gui_dashboard.h3_training_args import read_h3_training_config
+
+        config_values, config_error = read_h3_training_config(config_file, config.project_dir)
+        if config_values:
+            protected.extend(
+                value
+                for key in ("dataset_config", "validation_dataset_config", "sample_prompts", "slider_config")
+                if isinstance((value := config_values.get(key)), str) and value
+            )
+    return extra_args, extra, protected, config_values, parse_error or config_error
+
+
+def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True, method: str | None = None) -> list[str]:
     t = config.training
     c = config.caching
-    learned_context = t.h3_training_type == "learned_context"
-    sample_prompts = _effective_training_sample_prompts(config)
+    method = method or t.h3_training_type
+    learned_context = method == "learned_context"
+    extra_args, extra, protected, config_values, source_error = _h3_training_input_sources(config, method)
+    # Keep an invalid command previewable without writing while selected input paths are unknown.
+    prepare_files = prepare_files and not source_error
+    extra_dataset = str(extra.dataset_config) if extra is not None and extra.dataset_config is not None else None
+    extra_validation = (
+        str(extra.validation_dataset_config) if extra is not None and extra.validation_dataset_config is not None else None
+    )
+    extra_sample = str(extra.sample_prompts) if extra is not None and extra.sample_prompts is not None else None
+    if t.dataset_config or extra_dataset:
+        toml_path = Path(t.dataset_config or extra_dataset)
+    elif config_values and config_values.get("dataset_config") and not config.dataset.datasets:
+        toml_path = None
+    else:
+        toml_path = _h3_generated_input_path(config, "h3_training_dataset_config.toml", protected)
+        if prepare_files:
+            toml_path = export_h3_training_dataset_toml(config, output_path=toml_path)
+    if extra_sample is not None:
+        sample_prompts = t.sample_prompts or extra_sample
+    else:
+        sample_path = _h3_generated_input_path(config, "sample_prompts.generated.txt", protected)
+        sample_prompts = _effective_training_sample_prompts(config, prepare_file=prepare_files, output_path=sample_path)
     cmd = _accelerate_launch_prefix("bf16", t.accelerate_extra_args)
     cmd.append(_find_script("minimax_h3_train_learned_context.py" if learned_context else "minimax_h3_train_network.py"))
     cmd += ["--dit", t.h3_model]
     if t.config_file:
         cmd += ["--config_file", t.config_file]
-    if t.dataset_manifest:
-        cmd += ["--dataset_manifest", t.dataset_manifest]
-    else:
-        cmd += ["--dataset_config", t.dataset_config or str(toml_path)]
+    if toml_path is not None:
+        cmd += ["--dataset_config", str(toml_path)]
     if learned_context:
         if t.h3_learned_context_init_prompt:
             cmd += ["--h3_learned_context_init_prompt", t.h3_learned_context_init_prompt]
@@ -666,6 +781,8 @@ def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
             cmd.append("--h3_convrot_int8_lora_fused")
     if t.h3_lora_fused_bf16:
         cmd.append("--h3_lora_fused_bf16")
+    if t.h3_lora_owned_2d:
+        cmd.append("--h3_lora_owned_2d")
     if t.h3_adaln_rank is not None and not t.int8_convrot_base:
         cmd += ["--h3_adaln_rank", str(t.h3_adaln_rank)]
     for field in ("h3_fused_qk_norm_rope", "h3_fused_indexed_adaln", "h3_fused_swiglu"):
@@ -1055,10 +1172,16 @@ def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
                 cmd += ["--h3_text_visual_max_pixels", str(c.h3_text_visual_max_pixels)]
     if t.sample_at_first:
         cmd.append("--sample_at_first")
-    validation_requested = bool(t.validate_at_start or t.validate_every_n_steps or t.validate_every_n_epochs)
-    validation_config = t.validation_dataset_config
-    if not validation_config and validation_requested and config.dataset.validation_datasets:
-        validation_config = str(export_h3_validation_dataset_toml(config))
+    validation_requested = bool(
+        t.validate_at_start
+        or t.validate_every_n_steps
+        or t.validate_every_n_epochs
+        or (extra is not None and (extra.validate_at_start or extra.validate_every_n_steps or extra.validate_every_n_epochs))
+    )
+    validation_config = t.validation_dataset_config or extra_validation
+    if not validation_config and extra_validation is None and validation_requested and config.dataset.validation_datasets:
+        path = _h3_generated_input_path(config, "h3_validation_dataset_config.toml", protected)
+        validation_config = str(export_h3_validation_dataset_toml(config, output_path=path) if prepare_files else path)
     if validation_config:
         cmd += ["--validation_dataset_config", validation_config]
     if t.validate_every_n_steps is not None:
@@ -1081,6 +1204,38 @@ def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--base_weights", *_split_cli_args(t.base_weights)]
     if t.base_weights_multiplier and not learned_context:
         cmd += ["--base_weights_multiplier", *_split_cli_args(t.base_weights_multiplier)]
+    for name in (
+        "resume_as_new_shard",
+        "h3_batched_microbatch",
+        "h3_teacher_matching",
+        "h3_frozen_nvfp4",
+        "h3_convrot_int8_fused_bf16_dequant",
+        "h3_fp8_scaled_mm",
+    ):
+        if getattr(t, name):
+            cmd.append(f"--{name}")
+    for name, default in (
+        ("h3_reference_route", None),
+        ("h3_target_noise_coupling", None),
+        ("h3_image_timestep_sampling", None),
+        ("h3_teacher_conditions", "first,last"),
+        ("h3_teacher_condition_sigma_min", 0.0),
+        ("h3_teacher_condition_sigma_max", 0.75),
+        ("h3_teacher_loss_mag_weight", 1.0),
+        ("h3_teacher_loss_dc_weight", 1.0),
+        ("h3_teacher_preservation_weight", 1.0),
+        ("h3_audio_preservation_loss_weight", 0.0),
+        ("h3_audio_preservation_probability", 1.0),
+        ("h3_audio_preservation_frames", 56),
+        ("h3_soar_weight", 0.0),
+        ("h3_soar_aux_points", 1),
+        ("h3_soar_rollout_steps", 20),
+        ("h3_activation_offload_growth_mib", 0),
+        ("h3_miowtion_predictor", None),
+    ):
+        value = getattr(t, name)
+        if value is not None and value != default and value != "":
+            cmd += [f"--{name}", str(value)]
     # H3-specific advanced controls. Each field maps one-to-one to its public parser flag.
     h3_values = (
         (
@@ -1156,7 +1311,7 @@ def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
     ):
         if getattr(t, name):
             cmd.append(f"--{name}")
-    cmd += _split_cli_args(t.extra_args)
+    cmd += extra_args
     return cmd
 
 
@@ -3056,8 +3211,11 @@ def build_training_cmd(config: ProjectConfig) -> list[str]:
 
 
 def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
+    from musubi_tuner.gui_dashboard.h3_fft_advanced import parse_h3_fft_advanced
+
     t = config.h3_full_finetune
     c = config.caching
+    advanced_tokens, _ = parse_h3_fft_advanced(t.h3_advanced_options)
 
     def export_path(preferred: str, external: str, alternate: str) -> Path:
         root = Path(config.project_dir)
@@ -3193,6 +3351,7 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         cmd.append("--validate_at_start")
     if t.validate_every_n_steps is not None:
         cmd += ["--validate_every_n_steps", str(t.validate_every_n_steps)]
+    cmd += advanced_tokens
     return cmd
 
 
@@ -3840,9 +3999,13 @@ def build_slider_training_cmd(config: ProjectConfig) -> list[str]:
     """
     s = config.slider
     t = config.training
-    slider_toml = _write_slider_toml(config, build_slider_toml_path(config))
     if t.model_type == "minimax_h3":
-        return _build_h3_slider_training_cmd(config, slider_toml)
+        _, _, protected, _, source_error = _h3_training_input_sources(config, "slider")
+        slider_toml = _h3_generated_input_path(config, "slider_config.toml", protected)
+        if not source_error:
+            slider_toml = _write_slider_toml(config, slider_toml)
+        return _build_h3_slider_training_cmd(config, slider_toml, prepare_files=not bool(source_error))
+    slider_toml = _write_slider_toml(config, build_slider_toml_path(config))
     ltx2_checkpoint = _effective_ltx2_checkpoint(config, t.ltx2_checkpoint)
     gemma_safetensors = _effective_gemma_safetensors(config, t.gemma_safetensors, t.gemma_root)
     gemma_root = _effective_gemma_root(config, t.gemma_root, gemma_safetensors)
@@ -4138,11 +4301,11 @@ def _set_cli_value(cmd: list[str], flag: str, value: str) -> None:
         cmd += [flag, value]
 
 
-def _build_h3_slider_training_cmd(config: ProjectConfig, slider_toml: Path) -> list[str]:
+def _build_h3_slider_training_cmd(config: ProjectConfig, slider_toml: Path, *, prepare_files: bool = True) -> list[str]:
     """Adapt the established H3 training command to the opt-in slider driver."""
     c = config.caching
     s = config.slider
-    cmd = _build_h3_training_cmd(config)
+    cmd = _build_h3_training_cmd(config, prepare_files=prepare_files, method="slider")
     script_index = next(
         index
         for index, value in enumerate(cmd)

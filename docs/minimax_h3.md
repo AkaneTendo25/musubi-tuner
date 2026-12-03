@@ -467,6 +467,11 @@ Context files stored under the `qwen3vl_32b` tensor key remain readable locally.
 **Multimodal context composition requires our inference/sampling implementation.** Stock Concat does not combine the
 H3 token tags and reference metadata needed for multimodal reference-conditioned prompts.
 
+In the dashboard's H3 Inference page, a prompt file runs batch generation into the selected output directory;
+clear the single-prompt field when using it. Generation controls expose the sampler and schedule, while advanced
+output controls accept ordered learned-context files and composition. Reference routing and shared target noise are
+custom H3 conditioning modes and require our inference implementation for matching behavior.
+
 
 ### FL2VA sampling methods and schedules
 
@@ -597,6 +602,8 @@ indistinguishable from silence to the model; keep reference audio at least as lo
 `qwen_control_directory`, `qwen_control_path`, and `qwen_control_path_N` attach control imagery — pose, depth, edges, sketch —
 shown to the Qwen3-VL conditioner as visual context. Matching follows the source-directory rule (`X.<ext>` or `X_<n>.<ext>`);
 relative JSONL paths resolve against the JSONL's directory. Images and videos only; at most 9 images and 3 videos per item.
+The dashboard dataset row exposes **Qwen Control Directory**. A row may use this directory or per-record
+`qwen_control_path[_N]` entries, but not both.
 
 ```toml
 [[datasets]]
@@ -1054,6 +1061,7 @@ rejected instead of silently restarting at step zero. Add `--autoresume` to sele
 `--output_name` in `--output_dir`; an explicit `--resume` path takes priority.
 
 For stock H3 LoRA, `--network_args loraplus_lr_ratio=2` gives the B/up weights twice the A/down learning rate.
+In the H3 Training dashboard's Advanced mode, enter `loraplus_lr_ratio=2` in **Extra network args**.
 Omitting the ratio puts both in one optimizer group; `1` keeps separate groups at the same rate, and `0` excludes B
 from the optimizer. Keep the same ratio and network construction arguments when resuming: the saved optimizer restores
 its own group learning rates. Older states created with `--network_weights --dim_from_weights` ignored this argument;
@@ -2611,7 +2619,9 @@ Generation writes one PNG per slot, named `<output stem>_<slot>_index<index>.png
   changing the route rebuilds text caches.
 - Slots attend to each other and to the controls in one joint pass, so jointly generated slots are not equivalent to
   generating each slot on its own, and a LoRA trained with slots expects the same slot count and placement at inference.
-- Training-time sample prompts and the dashboard support the single-target form only.
+- The dashboard dataset editor accepts a comma-separated signed target-index list and the Ordered Image Targets toggle.
+  Use the list instead of the scalar target index. The cache page exposes teacher conditions and reference route; use
+  Extra CLI arguments to supply the matching route for training and inference.
 
 ## Training dashboard
 
@@ -2638,6 +2648,15 @@ python -m musubi_tuner.gui_dashboard --host 127.0.0.1 --port 7860
 On Windows, run `launch_musubi_dashboard.bat`, which passes `--host 127.0.0.1`. Create or load an H3 project, fill in the DiT, video/audio VAE, Qwen3-VL encoder, and dataset paths, review the generated commands, then cache and train. The tokenizer path is optional; blank uses the bundled metadata. Inference can inherit the Caching page's conditioner quantization and streaming settings or override them, including BF16 and zero streamed blocks. **Stop** requests a graceful shutdown so a state checkpoint can be written; keep `--save_state --autoresume` enabled to resume from the latest complete matching state.
 
 For dense H3 full fine-tuning, select **MiniMax H3 (dense BF16)** on the Full Fine-Tune page. It uses the shared H3 dataset and caching settings and has separate H3 training, output, and resume settings. Existing Full Fine-Tune projects continue to select LTX-2 until changed explicitly. Quartet-II and MXFP8 remain optional; the dashboard does not install their native prerequisites.
+
+**Advanced dense H3 options** accepts only the exact option names listed on that page; it validates their values and runs the
+dense trainer's argument checks before launch. The list includes reference routing and timing, conditioning and losses,
+activation offload, dense kernels, previews, field-probe validation, AdaLN rank and resume-as-new-shard. Dataset, trainer,
+adapter, sparse-attention, and optimizer-hook overrides are not accepted in this field. Caption and visual token limits
+must match the text cache; set non-default limits here. For a new dense field-probe run enable validation at start and
+cache empty guidance conditioning; a resumed run needs the saved step-zero reference described above.
+Qwen-control dropout is not exposed for dense FFT: a cache item without Qwen controls has no control-free twin, while
+the trainer can still request one on a dropout step.
 
 > [!WARNING]
 > The dashboard can launch arbitrary training processes with the permissions of its user. Do not bind it to a public interface unless access is protected. For remote use, keep `--host 127.0.0.1` and use an SSH tunnel.

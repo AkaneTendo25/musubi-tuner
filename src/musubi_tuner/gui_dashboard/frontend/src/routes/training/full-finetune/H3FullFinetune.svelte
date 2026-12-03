@@ -91,4 +91,17 @@
 			<FormField label="Validate every N steps" type="number" fieldPath="h3_full_finetune.validate_every_n_steps" value={t.validate_every_n_steps ?? ''} oninput={(e) => update('validate_every_n_steps', optionalNumber(e.target.value))} min={1} />
 		</div>
 	</FormGroup>
+	<FormGroup title="Advanced dense H3 options">
+		<div class="space-y-2 pt-2">
+			<FormField label="Supported options" fieldPath="h3_full_finetune.h3_advanced_options" value={t.h3_advanced_options || ''} oninput={(e) => update('h3_advanced_options', e.target.value)} placeholder="--h3_reference_route qwen_image_only" tooltip="Only the exact options listed below are accepted. Values and combinations are checked before launch." />
+			<p class="text-xs" style="color: var(--text-muted);">Enter exact flag names and values. Caption and visual limits must match the text cache; set them here when needed. These options cannot change the dataset, trainer, optimizer hooks, or dense training mode.</p>
+			<details class="text-xs" style="color: var(--text-secondary);">
+				<summary>Show supported option names</summary>
+				<p class="mt-2 break-words"><strong>Conditioning:</strong> <code>--h3_reference_route --h3_reference_video_stride_rope --h3_max_caption_tokens --h3_text_visual_max_pixels --h3_target_noise_coupling --h3_loss_mask_normalization --h3_video_loss_weight --h3_audio_loss_weight --h3_mask_mode --h3_mask_audio --h3_mask_probability --h3_mask_min_fraction --h3_mask_max_fraction --h3_observed_modality --h3_image_timestep_sampling --h3_image_flow_shift --h3_shift_video --h3_shift_audio --h3_sigma_sqrt_max_weight --h3_caption_dropout_rate</code></p>
+				<p class="mt-2 break-words"><strong>Memory:</strong> <code>--h3_gradient_checkpointing_blocks --h3_gradient_checkpointing_swapped --gradient_checkpointing_cpu_offload --h3_gradient_checkpointing_cpu_offload_pin_memory --h3_reusable_activation_offload --h3_activation_offload_growth_mib --gradient_checkpointing_cpu_offload_dtype --h3_attention_cache_blocks</code></p>
+				<p class="mt-2 break-words"><strong>Preview and validation:</strong> <code>--h3_sample_keep_dit_resident --h3_profile_steps --h3_validation_field_probe --h3_validation_std --validation_seed --max_validation_items --validation_timestep_bins --validation_min_timestep --validation_max_timestep</code></p>
+				<p class="mt-2 break-words"><strong>Dense kernels and resume:</strong> <code>--h3_fused_swiglu --no_h3_fused_swiglu --h3_swiglu_chunk_rows --h3_compile_attention --compile --compile_mode --compile_dynamic --compile_fullgraph --compile_cache_size_limit --compile_auto_cache_size_limit --compile_fallback_to_eager --h3_attn_auto_dispatch --h3_attn_autotune --h3_varlen_padding --h3_adaln_rank --resume_as_new_shard</code></p>
+			</details>
+		</div>
+	</FormGroup>
 </div>

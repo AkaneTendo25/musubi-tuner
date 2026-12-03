@@ -62,6 +62,11 @@
 		updateSection('training', 'reference_image_short_edge', value);
 		updateSection('inference', 'h3_reference_image_short_edge', value);
 	}
+	function updateH3ReferenceImageSizing(key, value) {
+		updateSection('caching', `h3_reference_image_${key}`, value);
+		updateSection('training', `reference_image_${key}`, value);
+		updateSection('inference', `h3_reference_image_${key}`, value);
+	}
 	function updateH3ReferenceVideoSizing(key, value) {
 		updateSection('caching', `h3_reference_video_${key}`, value);
 		updateSection('training', `reference_video_${key}`, value);
@@ -432,9 +437,15 @@
 					<PathInput fieldPath="caching.h3_tokenizer" value={caching.h3_tokenizer || ''} oninput={(e) => updateCaching('h3_tokenizer', e.target.value)} showFiles placeholder="Bundled tokenizer when blank" tooltip="Optional MiniMax H3 tokenizer and processor directory; blank uses bundled metadata." />
 					<FormSelect fieldPath="caching.h3_task" value={caching.h3_task || 't2va'} options={['t2va', 'i2va', 'fl2va', 'l2va', 'ref2va', 'ref2va_omni']} onchange={(e) => updateCaching('h3_task', e.target.value)} tooltip="FL2VA training accepts T2VA, I2VA, FL2VA, or L2VA caches. Ref2VA and Ref2VA Omni training require their matching cache task." />
 					<FormToggle label="One-frame images" fieldPath="caching.h3_one_frame" checked={caching.h3_one_frame ?? false} onchange={(e) => updateCaching('h3_one_frame', e.target.checked)} tooltip="Cache single-frame image targets. Timed FL2VA controls use the image dataset's control and target indices." />
+					<FormSelect label="Conditioned image mode" fieldPath="caching.h3_image_mode" value={caching.h3_image_mode ?? 'none'} options={['none', 'first', 'first_last']} onchange={(e) => updateCaching('h3_image_mode', e.target.value)} tooltip="Legacy conditioned image mode for FL2VA. Use none for native one-frame caching." />
+					<FormField type="number" label="Conditioned image frame count" fieldPath="caching.h3_image_frame_count" value={caching.h3_image_frame_count ?? ''} oninput={(e) => updateCaching('h3_image_frame_count', e.target.value === '' ? null : Number(e.target.value))} placeholder="Dataset/default" min={5} tooltip="Optional 17n+5 output frame count for conditioned images." />
 					<FormSelect fieldPath="caching.h3_text_encoder_dtype" value={caching.h3_text_encoder_dtype || 'bfloat16'} options={[{ value: 'bfloat16', label: 'BF16' }]} onchange={(e) => updateCaching('h3_text_encoder_dtype', e.target.value)} tooltip="MiniMax H3 Qwen3-VL conditioning and cached layer-50 outputs require BF16." />
 					<FormField type="number" fieldPath="caching.cache_batch_size" value={caching.cache_batch_size ?? ''} oninput={(e) => updateCaching('cache_batch_size', e.target.value ? Number(e.target.value) : null)} min={1} placeholder="Automatic" tooltip="Batch size passed to both H3 cache stages" />
 					<FormField type="number" fieldPath="caching.h3_reference_image_short_edge" value={caching.h3_reference_image_short_edge ?? 2048} oninput={(e) => updateH3ReferenceShortEdge(Number(e.target.value || 2048))} min={32} step={8} tooltip="Shared reference-image size for H3 caching, training, and inference. Changing it here updates all three stages." />
+					<FormSelect label="Reference image size mode" fieldPath="caching.h3_reference_image_size_mode" value={caching.h3_reference_image_size_mode ?? 'short_edge'} options={['short_edge', 'target_area']} onchange={(e) => updateH3ReferenceImageSizing('size_mode', e.target.value)} tooltip="Reference-image resizing shared by caching, training, and inference." />
+					<FormField type="number" label="Reference image max pixels" fieldPath="caching.h3_reference_image_max_pixels" value={caching.h3_reference_image_max_pixels ?? 0} oninput={(e) => updateH3ReferenceImageSizing('max_pixels', Number(e.target.value))} min={0} tooltip="Optional target-area pixel cap; 0 uses the target bucket area. Keep 0 in short-edge mode. Shared across all stages." />
+					<FormSelect label="Text cache teacher conditions" fieldPath="caching.h3_teacher_conditions" value={caching.h3_teacher_conditions ?? ''} options={[{value:'',label:'Off'},{value:'first,last',label:'First and last'},{value:'ref',label:'Reference'},{value:'subject_ref',label:'Subject reference'}]} onchange={(e) => updateCaching('h3_teacher_conditions', e.target.value)} tooltip="Optional privileged teacher presentation for T2VA text caches." />
+					<FormSelect label="Text cache reference route" fieldPath="caching.h3_reference_route" value={caching.h3_reference_route ?? 'dual'} options={['dual', 'qwen_image_only', 'dit_latent_only', 'text_only']} onchange={(e) => updateCaching('h3_reference_route', e.target.value)} tooltip="Route Ref2VA images or timed one-frame controls. Use the same route for training and inference." />
 					<FormField type="number" fieldPath="caching.h3_reference_video_short_edge" value={caching.h3_reference_video_short_edge ?? 768} oninput={(e) => updateH3ReferenceVideoSizing('short_edge', Number(e.target.value || 768))} min={16} step={16} tooltip="Shared reference-video short edge. Lower values reduce Ref2VA compute and VRAM." />
 					<FormField type="number" fieldPath="caching.h3_reference_video_max_pixels" value={caching.h3_reference_video_max_pixels ?? 1032192} oninput={(e) => updateH3ReferenceVideoSizing('max_pixels', Number(e.target.value || 1032192))} min={256} step={256} tooltip="Shared maximum pixels per reference-video frame after aspect-preserving resize." />
 					<FormToggle fieldPath="caching.h3_cache_guidance_empty" checked={caching.h3_cache_guidance_empty ?? false} onchange={(e) => updateCaching('h3_cache_guidance_empty', e.target.checked)} tooltip="Also cache empty-text conditioning required by guidance training and caption dropout." />
@@ -442,6 +453,7 @@
 						<FormField fieldPath="caching.h3_dop_trigger" value={caching.h3_dop_trigger || ''} oninput={(e) => updateCaching('h3_dop_trigger', e.target.value)} placeholder="sks" tooltip="Optional DOP trigger. Set together with the class prompt to cache trigger-free conditioning." />
 						<FormField fieldPath="caching.h3_dop_class_prompt" value={caching.h3_dop_class_prompt || ''} oninput={(e) => updateCaching('h3_dop_class_prompt', e.target.value)} placeholder="woman" tooltip="Class phrase substituted for the DOP trigger." />
 					</div>
+					<FormSelect label="DOP caption mode" fieldPath="caching.h3_dop_caption_mode" value={caching.h3_dop_caption_mode ?? 'class'} options={['class', 'bare']} onchange={(e) => updateCaching('h3_dop_caption_mode', e.target.value)} tooltip="Class replaces the trigger with a class phrase; bare removes it without a class phrase." />
 				</div>
 			{:else}
 			{#if modelStatus}

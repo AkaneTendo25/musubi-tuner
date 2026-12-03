@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from musubi_tuner.gui_dashboard.cli_defaults import (
     get_ltx2_training_network_module_default,
@@ -124,7 +124,9 @@ class DatasetEntry(BaseModel):
     h3_image_frame_count: Optional[int] = None
     fp_1f_clean_indices: Optional[list[int]] = None
     fp_1f_target_index: Optional[int] = None
+    fp_1f_target_indices: Optional[list[StrictInt]] = None
     multiple_target: bool = False
+    qwen_control_directory: str = ""
     source_image_directory: str = ""
     source_video_directory: str = ""
     source_audio_directory: str = ""
@@ -180,6 +182,8 @@ class CachingConfig(BaseModel):
     h3_loss_mask_pooling: Literal["max", "average", "nearest"] = "max"
     h3_max_caption_tokens: int = 0
     h3_keyframe_visuals: str = ""
+    h3_teacher_conditions: Literal["", "first,last", "ref", "subject_ref"] = ""
+    h3_reference_route: Literal["dual", "qwen_image_only", "dit_latent_only", "text_only"] = "dual"
     h3_qwen_control_dropout: bool = False
     h3_num_shards: int = 1
     h3_shard_index: int = 0
@@ -282,6 +286,13 @@ class TrainingConfig(BaseModel):
     h3_training_type: Literal["lora", "learned_context", "slider"] = "lora"
     h3_training_mode: Literal["fl2va", "ref2va", "ref2va_omni"] = "fl2va"
     h3_one_frame: bool = False
+    resume_as_new_shard: bool = False
+    # None leaves the option absent. The H3 trainer distinguishes omitted and explicit defaults.
+    h3_reference_route: Optional[Literal["dual", "qwen_image_only", "dit_latent_only", "text_only"]] = None
+    h3_target_noise_coupling: Optional[Literal["independent", "shared"]] = None
+    h3_image_timestep_sampling: Optional[
+        Literal["auto", "inherit", "sigma", "uniform", "sigmoid", "shift", "logsnr", "krea2_shift"]
+    ] = None
     h3_learned_context_init: str = ""
     h3_learned_context_init_prompt: str = ""
     h3_learned_context_composition: Literal["prepend", "replace"] = "prepend"
@@ -294,6 +305,7 @@ class TrainingConfig(BaseModel):
     h3_shift_audio: float = 3.0
     h3_sigma_sqrt_max_weight: float = 10.0
     h3_frame_sigma_jitter: float = 0.0
+    h3_batched_microbatch: bool = False
     h3_timestep_focus_min: float = 0.4
     h3_timestep_focus_max: float = 0.8
     h3_timestep_focus_probability: float = 0.0
@@ -329,6 +341,19 @@ class TrainingConfig(BaseModel):
     h3_fuse_frozen_teachers: bool = False
     h3_base_preservation_loss_weight: float = 0.0
     h3_base_preservation_probability: float = 1.0
+    h3_audio_preservation_loss_weight: float = 0.0
+    h3_audio_preservation_probability: float = 1.0
+    h3_audio_preservation_frames: int = 56
+    h3_soar_weight: float = 0.0
+    h3_soar_aux_points: int = 1
+    h3_soar_rollout_steps: int = 20
+    h3_teacher_matching: bool = False
+    h3_teacher_conditions: Literal["first,last", "ref", "subject_ref"] = "first,last"
+    h3_teacher_condition_sigma_min: float = 0.0
+    h3_teacher_condition_sigma_max: float = 0.75
+    h3_teacher_loss_mag_weight: float = 1.0
+    h3_teacher_loss_dc_weight: float = 1.0
+    h3_teacher_preservation_weight: float = 1.0
     h3_field_preservation_weight: float = 0.0
     h3_field_preservation_steps: int = 0
     h3_projection_scale: Optional[float] = None
@@ -370,11 +395,17 @@ class TrainingConfig(BaseModel):
     h3_fused_swiglu: Optional[bool] = None
     h3_adaln_rank: Optional[int] = None
     h3_fp8_quantization_mode: Literal["block", "channel", "tensor"] = "block"
+    h3_fp8_scaled_mm: bool = False
+    h3_frozen_nvfp4: bool = False
+    h3_convrot_int8_fused_bf16_dequant: bool = False
+    h3_activation_offload_growth_mib: Literal[0, 4, 8] = 0
+    h3_miowtion_predictor: Optional[str] = None
     h3_convrot_int8: bool = False
     h3_convrot_int8_fwd: Literal["int8", "bf16"] = "int8"
     h3_convrot_int8_bwd: Literal["bf16", "int8"] = "bf16"
     h3_convrot_int8_lora_fused: bool = False
     h3_lora_fused_bf16: bool = False
+    h3_lora_owned_2d: bool = False
     h3_gradient_checkpointing_blocks: Optional[int] = None
     h3_gradient_checkpointing_swapped: bool = False
     h3_gradient_checkpointing_cpu_offload_pin_memory: bool = False
@@ -1322,6 +1353,7 @@ class H3FullFinetuneConfig(BaseModel):
     h3_model: str = ""
     h3_training_mode: Literal["fl2va", "ref2va", "ref2va_omni"] = "fl2va"
     h3_loss_balance: Literal["token", "modality"] = "token"
+    h3_advanced_options: str = ""
     h3_one_frame: bool = False
     dataset_config: str = ""
     learning_rate: float = 1e-6
@@ -1388,6 +1420,7 @@ class InferenceConfig(BaseModel):
     h3_condition_images: str = ""
     h3_one_frame_options: str = ""
     h3_select_frame: int = 0
+    h3_frame_count: Optional[int] = None
     h3_duration: int = 5
     h3_ratio: Literal["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"] = "16:9"
     h3_first_frame: str = ""
@@ -1425,6 +1458,16 @@ class InferenceConfig(BaseModel):
     h3_compile_fallback_to_eager: bool = False
     h3_inductor_config: str = ""
     h3_fused_qk_norm_rope: bool = False
+    h3_sampler: Optional[Literal["euler", "sde", "res_2s", "res_2m"]] = None
+    h3_base_schedule: Optional[Literal["linear", "beta", "beta57"]] = None
+    h3_sde_eta: Optional[float] = None
+    h3_video_shift: Optional[float] = None
+    h3_audio_shift: Optional[float] = None
+    h3_res_c2: Optional[float] = None
+    h3_target_noise_coupling: Optional[Literal["independent", "shared"]] = None
+    h3_reference_route: Optional[Literal["dual", "qwen_image_only", "dit_latent_only", "text_only"]] = None
+    h3_learned_contexts: str = ""
+    h3_learned_context_composition: Optional[Literal["prepend", "replace"]] = None
     h3_learned_context_multipliers: str = ""
     h3_null_guidance_scale: float = 0.0
     h3_inspect: bool = False

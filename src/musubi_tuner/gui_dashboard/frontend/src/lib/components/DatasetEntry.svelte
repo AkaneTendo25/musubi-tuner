@@ -16,6 +16,37 @@
 		emit({ ...entry, [field]: value });
 	}
 
+	let targetIndicesInput = $state(null);
+	let targetIndicesError = $state('');
+	let controlIndicesInput = $state(null);
+	let controlIndicesError = $state('');
+	function updateControlIndices(value) {
+		controlIndicesInput = value;
+		if (!value.trim()) {
+			controlIndicesError = '';
+			updateField('fp_1f_clean_indices', null);
+			return;
+		}
+		const parts = value.trim().split(/[,;\s]+/);
+		const valid = parts.every((part) => /^[+-]?\d+$/.test(part) && Number.isSafeInteger(Number(part)));
+		controlIndicesError = valid ? '' : 'Enter signed integer control positions.';
+		updateField('fp_1f_clean_indices', valid ? parts.map(Number) : [null]);
+	}
+	function updateTargetIndices(value) {
+		targetIndicesInput = value;
+		if (!value.trim()) {
+			targetIndicesError = '';
+			updateField('fp_1f_target_indices', null);
+			return;
+		}
+		const parts = value.split(',').map((part) => part.trim());
+		const valid = parts.every((part) => /^[+-]?\d+$/.test(part) && Number.isSafeInteger(Number(part)));
+		targetIndicesError = valid ? '' : 'Enter comma-separated signed integers without empty entries.';
+		// Invalid input must remain invalid in the project payload; never silently
+		// substitute a previous value or an empty list that could launch a job.
+		updateField('fp_1f_target_indices', valid ? parts.map(Number) : [null]);
+	}
+
 	function parseNumberInput(value, optional = false) {
 		if (value === '' || value === null || value === undefined) {
 			return optional ? null : '';
@@ -199,9 +230,10 @@
 				/>
 				{#if !isVideo && !isAudio}
 					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-						<FormField label="One-frame control indices" value={(entry.fp_1f_clean_indices || []).join(', ')} oninput={(e) => updateField('fp_1f_clean_indices', e.target.value.trim() ? e.target.value.split(/[,;\s]+/).filter(Boolean).map(Number) : null)} placeholder="0, 48, 96" tooltip="For one-frame FL2VA, one 24 fps pixel-frame index per control image, in file order. Leave empty for untimed references." />
+						<FormField label="One-frame control indices" value={controlIndicesInput ?? (entry.fp_1f_clean_indices || []).join(', ')} oninput={(e) => updateControlIndices(e.target.value)} onblur={() => { if (!controlIndicesError) controlIndicesInput = null; }} invalid={Boolean(controlIndicesError)} error={controlIndicesError} placeholder="0, 48, 96" tooltip="For one-frame FL2VA, one 24 fps pixel-frame index per control image, in file order. Signed values require a target-indices list." />
 						<FormField label="One-frame target index" type="number" value={entry.fp_1f_target_index ?? ''} oninput={(e) => updateNumberField('fp_1f_target_index', e.target.value, true)} min={0} placeholder="24" tooltip="Required with timed controls. Enable one-frame images in caching and training." />
 					</div>
+					<FormField label="One-frame target indices" value={targetIndicesInput ?? (entry.fp_1f_target_indices || []).join(', ')} oninput={(e) => updateTargetIndices(e.target.value)} onblur={() => { if (!targetIndicesError) targetIndicesInput = null; }} invalid={Boolean(targetIndicesError)} error={targetIndicesError} placeholder="-24, 24" tooltip="Ordered signed pixel-frame positions for target images. Use instead of the scalar target index; multiple positions require Ordered Image Targets." />
 					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 						<FormField
 							label="Image Target Frames"
@@ -246,6 +278,7 @@
 					placeholder="Optional"
 					tooltip="Stem-matched Ref2VA source images."
 				/>
+				<PathInput label="Qwen Control Directory" value={entry.qwen_control_directory || ''} oninput={(e) => updateField('qwen_control_directory', e.target.value)} placeholder="Optional" tooltip="Stem-matched visual controls for Qwen only. Do not combine with qwen_control_path entries in the JSONL." />
 				<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 					<PathInput
 						label="Source Video Directory"

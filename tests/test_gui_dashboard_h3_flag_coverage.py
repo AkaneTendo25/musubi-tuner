@@ -26,6 +26,16 @@ def _config(tmp_path: Path) -> ProjectConfig:
     return config
 
 
+def test_h3_loraplus_network_args_round_trip(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    for ratio in (0, 1, 2):
+        option = f"loraplus_lr_ratio={ratio}"
+        config.training.network_args = option
+        restored = ProjectConfig.model_validate_json(config.model_dump_json())
+        argv = build_training_cmd(restored)
+        assert argv[argv.index("--network_args") + 1] == option
+
+
 def test_h3_loss_balance_matches_dashboard_selection(tmp_path: Path) -> None:
     config = _config(tmp_path)
     for mode in ("modality", "token"):
@@ -166,6 +176,8 @@ def test_new_h3_controls_are_present_in_training_ui() -> None:
         "h3_lora_fused_bf16",
     ):
         assert f"training.{field}" in source
+    _, h3_advanced_section = source.split('title="MiniMax H3 · Complete Advanced Flags"', 1)
+    assert 'fieldPath="training.network_args"' in h3_advanced_section.split("</FormGroup>", 1)[0]
 
 
 def test_h3_lora_fused_bf16_metadata() -> None:

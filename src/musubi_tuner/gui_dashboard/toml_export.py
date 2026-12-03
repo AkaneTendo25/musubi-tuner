@@ -300,8 +300,12 @@ def _h3_dataset_entry_to_dict(entry) -> dict:
         d["fp_1f_clean_indices"] = [int(value) for value in entry.fp_1f_clean_indices]
     if entry.fp_1f_target_index is not None:
         d["fp_1f_target_index"] = int(entry.fp_1f_target_index)
+    if entry.fp_1f_target_indices is not None:
+        d["fp_1f_target_indices"] = list(entry.fp_1f_target_indices)
     if entry.multiple_target:
         d["multiple_target"] = True
+    if entry.qwen_control_directory:
+        d["qwen_control_directory"] = entry.qwen_control_directory
     source_modalities = []
     for modality in ("image", "video", "audio"):
         path = getattr(entry, f"source_{modality}_directory", "")

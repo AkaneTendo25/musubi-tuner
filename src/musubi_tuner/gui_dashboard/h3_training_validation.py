@@ -1,0 +1,185 @@
+"""Validate the effective public H3 training controls without preparing files."""
+
+import math
+from pathlib import Path
+from typing import Any
+
+from musubi_tuner.gui_dashboard.project_schema import ProjectConfig
+
+
+def validate_h3_training_options(
+    config: ProjectConfig, errors: list[dict[str, Any]], warnings: list[dict[str, Any]], *, method: str | None = None
+) -> None:
+    from musubi_tuner.gui_dashboard.command_builder import _build_h3_slider_training_cmd, _build_h3_training_cmd
+    from musubi_tuner.gui_dashboard.h3_training_args import parse_h3_training_args, resolve_h3_training_config
+    from musubi_tuner.gui_dashboard.validation import _make_issue
+
+    t = config.training
+    method = method or t.h3_training_type
+
+    def error(field: str, message: str) -> None:
+        errors.append(_make_issue("error", f"training.{field}", message, page="training"))
+
+    if t.dataset_manifest.strip():
+        error("dataset_manifest", "MiniMax H3 does not support dataset manifests; use a dataset config instead.")
+        return
+    try:
+        if method == "slider":
+            cmd = _build_h3_slider_training_cmd(config, Path(config.project_dir) / "slider.toml", prepare_files=False)
+        else:
+            cmd = _build_h3_training_cmd(config, prepare_files=False, method=method)
+        index = next(i for i, value in enumerate(cmd) if Path(value).name.startswith("minimax_h3_train_"))
+        argv = cmd[index + 1 :]
+        args, parse_error = parse_h3_training_args(argv, method=method)
+    except (ValueError, StopIteration) as exc:
+        args, parse_error = None, str(exc)
+    if parse_error:
+        error("extra_args", f"Invalid H3 training arguments: {parse_error}")
+        return
+    args, config_error = resolve_h3_training_config(argv, args, method=method, project_dir=config.project_dir)
+    if config_error:
+        warnings.append(
+            _make_issue(
+                "warning",
+                "training.config_file",
+                f"Trainer config could not be read; effective option checks are deferred: {config_error}",
+                page="training",
+            )
+        )
+        return
+    if method in {"learned_context", "slider"} and args.h3_batched_microbatch:
+        error("h3_batched_microbatch", "Batched microbatch is not used by learned-context or slider training.")
+    if method == "slider" and config.slider.mode == "text":
+        for field, active in (
+            ("h3_teacher_matching", args.h3_teacher_matching),
+            ("h3_soar_weight", args.h3_soar_weight > 0),
+            ("h3_audio_preservation_loss_weight", args.h3_audio_preservation_loss_weight > 0),
+            ("h3_reference_route", args.h3_reference_route != "dual"),
+            ("h3_image_timestep_sampling", args.h3_image_timestep_sampling != "auto"),
+        ):
+            if active:
+                error(field, "This control is not used by the H3 text-slider training path.")
+    if args.resume_as_new_shard and not args.resume:
+        error("resume_as_new_shard", "Resuming as a new shard requires a resume state.")
+    if args.resume_as_new_shard and (args.h3_reamplify_scale is not None or args.h3_teacher_ema_decay):
+        error("resume_as_new_shard", "A new shard cannot use re-amplification or teacher EMA.")
+    if args.h3_target_noise_coupling != "independent" and not args.one_frame:
+        error("h3_target_noise_coupling", "Shared target noise requires one-frame target slots.")
+    if args.h3_reference_route != "dual" and not (args.one_frame or args.h3_training_mode in {"ref2va", "ref2va_omni"}):
+        error("h3_reference_route", "A non-default reference route requires one-frame or Ref2VA training.")
+    if t.h3_reference_route is not None or args.h3_reference_route != "dual":
+        warnings.append(
+            _make_issue(
+                "warning",
+                "training.h3_reference_route",
+                "Text caches must use the same reference route; changing this setting does not rebuild them.",
+                page="training",
+            )
+        )
+    if args.h3_teacher_matching:
+        if args.h3_training_mode != "fl2va" or (args.one_frame and args.h3_teacher_conditions != "subject_ref"):
+            error("h3_teacher_matching", "Teacher matching requires FL2VA; one-frame mode requires subject_ref conditions.")
+        teacher_conflict = (
+            args.h3_guidance_distillation_scale is not None
+            or args.h3_guidance_scale_range is not None
+            or args.h3_rollout_supervision
+            or args.h3_two_teacher_loss_weight > 0
+            or args.h3_dop_loss_weight > 0
+            or args.h3_base_preservation_loss_weight > 0
+            or args.h3_guidance_null_anchor_weight > 0
+            or args.h3_caption_dropout_rate > 0
+            or args.h3_keyframe_anchors
+            or args.h3_keyframe_random_count
+            or args.h3_guide_specs
+            or args.h3_mask_mode != "off"
+            or args.h3_mask_audio
+            or args.h3_extension_video_frames
+            or args.h3_extension_audio_latents
+            or args.h3_observed_modality is not None
+            or args.h3_qwen_control_dropout_rate > 0
+        )
+        if teacher_conflict:
+            error(
+                "h3_teacher_matching", "Teacher matching requires the unconditioned student without other replacement objectives."
+            )
+        if not 0 <= args.h3_teacher_condition_sigma_min <= args.h3_teacher_condition_sigma_max <= 1:
+            error("h3_teacher_condition_sigma_min", "Teacher sigma bounds must satisfy 0 <= min <= max <= 1.")
+        if any(
+            not math.isfinite(value) or value < 0
+            for value in (args.h3_teacher_loss_mag_weight, args.h3_teacher_loss_dc_weight, args.h3_teacher_preservation_weight)
+        ):
+            error("h3_teacher_loss_mag_weight", "Teacher loss weights must be finite and non-negative.")
+    if not math.isfinite(args.h3_audio_preservation_loss_weight) or args.h3_audio_preservation_loss_weight < 0:
+        error("h3_audio_preservation_loss_weight", "Audio preservation weight must be finite and non-negative.")
+    if not math.isfinite(args.h3_audio_preservation_probability) or not 0 < args.h3_audio_preservation_probability <= 1:
+        error("h3_audio_preservation_probability", "Audio preservation probability must lie in (0, 1].")
+    if args.h3_audio_preservation_frames < 5 or (args.h3_audio_preservation_frames - 5) % 17:
+        error("h3_audio_preservation_frames", "Audio preservation frames must be 5 plus a multiple of 17.")
+    if args.h3_audio_preservation_loss_weight > 0 and (
+        method == "learned_context"
+        or args.h3_reusable_activation_offload
+        or args.h3_sparse_teacher_eval_only
+        or (args.blocks_to_swap and not args.block_swap_h2d_only and (args.h3_fuse_frozen_teachers or args.h3_rollout_supervision))
+    ):
+        error(
+            "h3_audio_preservation_loss_weight",
+            "Audio preservation is incompatible with the selected context, offload, or staged objective.",
+        )
+    if not math.isfinite(args.h3_soar_weight) or args.h3_soar_weight < 0:
+        error("h3_soar_weight", "SOAR weight must be finite and non-negative.")
+    if args.h3_soar_aux_points < 1 or args.h3_soar_rollout_steps < 1:
+        error("h3_soar_aux_points", "SOAR auxiliary points and rollout steps must be positive.")
+    if args.h3_soar_weight > 0 and (
+        args.h3_guidance_distillation_scale is not None
+        or args.h3_guidance_scale_range is not None
+        or args.h3_teacher_matching
+        or args.h3_rollout_supervision
+        or args.h3_base_preservation_loss_weight > 0
+        or args.h3_dop_loss_weight > 0
+        or args.h3_two_teacher_loss_weight > 0
+        or args.h3_guidance_null_anchor_weight > 0
+        or args.h3_observed_modality is not None
+        or args.h3_frame_sigma_jitter > 0
+        or args.h3_caption_dropout_rate > 0
+        or args.h3_qwen_control_dropout_rate > 0
+        or args.crepa is not None
+        or args.h3_mask_mode != "off"
+        or args.h3_mask_audio
+        or args.h3_extension_video_frames
+        or args.h3_extension_audio_latents
+        or args.h3_keyframe_anchors
+        or args.h3_keyframe_random_count
+        or args.h3_guide_specs
+    ):
+        error("h3_soar_weight", "SOAR requires the plain data objective without auxiliary conditioning or replacement losses.")
+    if args.h3_fp8_scaled_mm and (not args.fp8_base or args.h3_fp8_quantization_mode != "tensor"):
+        error("h3_fp8_scaled_mm", "FP8 scaled GEMM requires FP8 base and tensor-scale quantization.")
+    if args.h3_frozen_nvfp4 and (
+        not args.blocks_to_swap
+        or not args.block_swap_h2d_only
+        or args.block_swap_granularity != "block"
+        or args.fp8_base
+        or args.int8_convrot_base
+        or args.h3_convrot_int8
+    ):
+        error("h3_frozen_nvfp4", "Frozen NVFP4 requires H2D-only whole-block swap and no FP8 or ConvRot INT8 base.")
+    if args.h3_convrot_int8_fused_bf16_dequant and not (
+        args.h3_convrot_int8 and args.h3_convrot_int8_fwd == "int8" and args.h3_convrot_int8_bwd == "bf16"
+    ):
+        error(
+            "h3_convrot_int8_fused_bf16_dequant", "Fused BF16 dequant requires online ConvRot INT8, INT8 forward and BF16 backward."
+        )
+    if args.h3_activation_offload_growth_mib and not args.h3_reusable_activation_offload:
+        error("h3_activation_offload_growth_mib", "Activation-offload growth requires reusable activation offload.")
+    if args.h3_miowtion_predictor and (
+        args.h3_block_sparse_kv_fraction <= 0 or args.h3_block_sparse_threshold > 0 or args.h3_block_sparse_block_shape
+    ):
+        error(
+            "h3_miowtion_predictor",
+            "The predictor requires a positive sparse KV fraction, no threshold, and no explicit block shape.",
+        )
+    image_sampler = args.h3_image_timestep_sampling
+    if image_sampler in {"auto", "inherit"}:
+        image_sampler = args.timestep_sampling
+    if args.num_timestep_buckets is not None and image_sampler == "sigma":
+        error("h3_image_timestep_sampling", "Timestep bucketing is not consumed by the image sigma sampler.")

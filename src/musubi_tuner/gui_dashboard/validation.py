@@ -7,14 +7,16 @@ import ast
 import math
 import re
 import shlex
+import struct
 from pathlib import Path
 from typing import Any
 
 from musubi_tuner.gui_dashboard.cli_defaults import get_ltx2_training_network_module_default
 from musubi_tuner.gui_dashboard.project_schema import DatasetEntry, ProjectConfig
 from musubi_tuner.minimax_h3.marginal_repair import parse_scale_schedule
-from musubi_tuner.minimax_h3.one_frame import parse_one_frame_options
+from musubi_tuner.minimax_h3.one_frame import parse_one_frame_options, validate_target_slot_indices
 from musubi_tuner.minimax_h3.reamplify import parse_reamplify_schedule
+from musubi_tuner.minimax_h3.references import validate_reference_image_short_edge, validate_reference_image_sizing
 
 try:
     from musubi_tuner.ltx2_av_cross_grad_surgery import parse_av_cross_grad_surgery_args
@@ -61,6 +63,13 @@ def _parse_reward_spec_for_validation(spec: str, reward_plugins: str = "") -> tu
 
 def _has_text(value: str | None) -> bool:
     return bool(value and value.strip())
+
+
+def _finite_float32(value: float) -> bool:
+    try:
+        return math.isfinite(struct.unpack("f", struct.pack("f", value))[0])
+    except OverflowError:
+        return False
 
 
 def _reference_modalities(raw: str | None) -> tuple[list[str], str | None]:
@@ -157,6 +166,163 @@ _H3_REFERENCE_TIMING_OPTION_PREFIXES = {
 }
 
 
+# Shortest unambiguous forms in the real entrypoint parsers. Regression tests
+# compare every prefix against those parsers, including learned-context training.
+_H3_CACHE_ROUTE_OPTION_PREFIXES = {
+    "cache": {
+        "--task": "--ta",
+        "--one_frame": "--o",
+        "--h3_image_mode": "--h3_image_m",
+        "--h3_keyframe_visuals": "--h3_k",
+        "--teacher_conditions": "--tea",
+        "--h3_reference_route": "--h3_r",
+        "--h3_dop_trigger": "--h3_dop_t",
+        "--h3_dop_class_prompt": "--h3_dop_cl",
+        "--h3_dop_caption_mode": "--h3_dop_ca",
+        "--h3_image_frame_count": "--h3_image_f",
+        "--reference_image_short_edge": "--reference_image_sh",
+        "--reference_image_size_mode": "--reference_image_si",
+        "--reference_image_max_pixels": "--reference_image_m",
+    },
+    "latent": {
+        "--task": "--t",
+        "--one_frame": "--o",
+        "--h3_image_mode": "--h3_image_m",
+        "--h3_image_frame_count": "--h3_image_f",
+        "--reference_image_short_edge": "--reference_image_sh",
+        "--reference_image_size_mode": "--reference_image_si",
+        "--reference_image_max_pixels": "--reference_image_m",
+    },
+    "training": {
+        "--h3_reference_route": "--h3_reference_r",
+        "--h3_training_mode": "--h3_traini",
+        "--one_frame": "--on",
+        "--dataset_config": "--datas",
+        "--config_file": "--con",
+    },
+    "inference": {"--h3_reference_route": "--h3_reference_r", "--frame_count": "--fra"},
+}
+
+
+def _h3_cache_route_extra_args(raw: str | None, defaults: argparse.Namespace, *, route: str):
+    """Apply supported trailing overrides without mistaking ambiguous prefixes for flags."""
+    parser = _H3ConditionerArgsParser(add_help=False, allow_abbrev=False)
+    if route in {"cache", "latent"}:
+        parser.add_argument("--task", choices=("t2va", "i2va", "fl2va", "l2va", "ref2va", "ref2va_omni"))
+        parser.add_argument("--one_frame", action="store_true")
+        parser.add_argument("--h3_image_mode", choices=("none", "first", "first_last"))
+        parser.add_argument("--h3_image_frame_count", type=int)
+        parser.add_argument("--reference_image_short_edge", type=int)
+        parser.add_argument("--reference_image_size_mode", choices=("short_edge", "target_area"))
+        parser.add_argument("--reference_image_max_pixels", type=int)
+    if route == "cache":
+        parser.add_argument("--h3_keyframe_visuals")
+        parser.add_argument("--teacher_conditions", choices=("first,last", "ref", "subject_ref"))
+        parser.add_argument("--h3_dop_trigger")
+        parser.add_argument("--h3_dop_class_prompt")
+        parser.add_argument("--h3_dop_caption_mode", choices=("class", "bare"))
+    if route == "training":
+        parser.add_argument("--h3_training_mode", choices=("fl2va", "ref2va", "ref2va_omni"))
+        parser.add_argument("--one_frame", action="store_true")
+        parser.add_argument("--dataset_config")
+        parser.add_argument("--config_file")
+    if route == "inference":
+        parser.add_argument("--frame_count", type=int)
+    if route != "latent":
+        parser.add_argument("--h3_reference_route", choices=("dual", "qwen_image_only", "dit_latent_only", "text_only"))
+    try:
+        shlex.split(raw or "", posix=False)
+        tokens = _normalized_cli_args(raw)
+        for index, token in enumerate(tokens):
+            name, separator, value = token.partition("=")
+            for full, minimum in _H3_CACHE_ROUTE_OPTION_PREFIXES[route].items():
+                if len(name) >= len(minimum) and full.startswith(name):
+                    tokens[index] = full + separator + value
+                    break
+        parsed, _ = parser.parse_known_args(tokens, namespace=defaults)
+    except (ValueError, argparse.ArgumentError) as exc:
+        return defaults, str(exc)
+    return parsed, None
+
+
+def _h3_cache_route_settings(c, *, route: str = "cache"):
+    defaults = argparse.Namespace(
+        task=c.h3_task,
+        one_frame=c.h3_one_frame,
+        h3_image_mode=c.h3_image_mode,
+        h3_image_frame_count=c.h3_image_frame_count,
+        reference_image_short_edge=c.h3_reference_image_short_edge,
+        reference_image_size_mode=c.h3_reference_image_size_mode,
+        reference_image_max_pixels=c.h3_reference_image_max_pixels,
+    )
+    if route == "cache":
+        defaults.h3_keyframe_visuals = c.h3_keyframe_visuals
+        defaults.teacher_conditions = c.h3_teacher_conditions or None
+        defaults.h3_reference_route = c.h3_reference_route
+        bare = bool(c.h3_dop_trigger and c.h3_dop_caption_mode == "bare")
+        class_pair = bool(c.h3_dop_trigger and c.h3_dop_caption_mode == "class" and c.h3_dop_class_prompt)
+        defaults.h3_dop_trigger = c.h3_dop_trigger if bare or class_pair else ""
+        defaults.h3_dop_class_prompt = c.h3_dop_class_prompt if class_pair else ""
+        defaults.h3_dop_caption_mode = "bare" if bare else "class"
+    raw = c.cache_text_extra_args if route == "cache" else c.cache_latents_extra_args
+    return _h3_cache_route_extra_args(raw, defaults, route=route)
+
+
+def _validate_h3_cache_image_sizing(settings: argparse.Namespace, errors: list[dict[str, Any]]) -> None:
+    try:
+        validate_reference_image_short_edge(settings.reference_image_short_edge)
+    except ValueError as exc:
+        errors.append(_make_issue("error", "caching.h3_reference_image_short_edge", str(exc), page="caching"))
+    try:
+        validate_reference_image_sizing(settings.reference_image_size_mode, settings.reference_image_max_pixels)
+    except ValueError as exc:
+        errors.append(_make_issue("error", "caching.h3_reference_image_max_pixels", str(exc), page="caching"))
+
+
+def _validate_h3_cache_route_identity(
+    config: ProjectConfig, errors: list[dict[str, Any]], warnings: list[dict[str, Any]], *, consumer: str
+) -> None:
+    cache, cache_error = _h3_cache_route_settings(config.caching)
+    if cache_error:
+        return  # The text-cache validation reports malformed cache flags.
+    section = getattr(config, consumer)
+    if consumer == "training":
+        if section.dataset_manifest or not config.dataset.datasets:
+            return  # The GUI cannot establish which cache an external dataset uses.
+        defaults = argparse.Namespace(
+            h3_reference_route=section.h3_reference_route or "dual",
+            h3_training_mode=section.h3_training_mode,
+            one_frame=section.h3_one_frame,
+            dataset_config=section.dataset_config or None,
+            config_file=section.config_file or None,
+        )
+    else:
+        if not section.lora_weight:
+            return  # Inference without a selected LoRA has no connection to this cache.
+        defaults = argparse.Namespace(
+            h3_reference_route=section.h3_reference_route or "dual",
+            frame_count=1 if section.h3_one_frame else section.h3_frame_count,
+        )
+    selected, error = _h3_cache_route_extra_args(section.extra_args, defaults, route=consumer)
+    if error:
+        errors.append(_make_issue("error", f"{consumer}.extra_args", f"Invalid reference-route arguments: {error}", page=consumer))
+    elif consumer == "training" and (selected.dataset_config or selected.config_file):
+        return  # A trailing override can select an external dataset/config as well.
+    elif selected.h3_reference_route != cache.h3_reference_route:
+        # A training job using the GUI dataset reads these caches. An inference
+        # LoRA may instead come from another project, so that comparison is advisory.
+        severity = "error" if consumer == "training" else "warning"
+        (errors if consumer == "training" else warnings).append(
+            _make_issue(
+                severity,
+                f"{consumer}.extra_args",
+                f"The {consumer} reference route {selected.h3_reference_route!r} differs from the configured text-cache route "
+                f"{cache.h3_reference_route!r}. Use the route of the cache/LoRA used for this run.",
+                page=consumer,
+            )
+        )
+
+
 def _h3_reference_timing_extra_args(raw: str | None, fps: float, stride: bool, *, route: str) -> tuple[float, bool, str | None]:
     """Apply trailing timing options using the launcher's tokenization and argparse semantics."""
     parser = _H3ConditionerArgsParser(add_help=False, allow_abbrev=False)
@@ -176,6 +342,22 @@ def _h3_reference_timing_extra_args(raw: str | None, fps: float, stride: bool, *
     except (ValueError, argparse.ArgumentError) as exc:
         return fps, stride, str(exc)
     return args.reference_video_fps, args.h3_reference_video_stride_rope, None
+
+
+def _h3_owned_2d_sds_conflict(raw: str | None, extra: str | None) -> bool:
+    # Mirror argparse's last-occurrence-wins behavior for the trainer's nargs="*" option.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    # These are the trainer's unambiguous prefixes; --network_a also matches --network_alpha.
+    parser.add_argument("--network_args", "--network_arg", "--network_ar", nargs="*")
+    argv = ["--network_args", *_normalized_cli_args(raw), "--_h3_network_args_end", *_normalized_cli_args(extra)]
+    try:
+        parsed, _ = parser.parse_known_args(argv)
+    except (argparse.ArgumentError, SystemExit):
+        return False
+    for item in reversed(parsed.network_args or []):
+        if item.startswith("sds="):
+            return item[4:].lower() in ("true", "1")
+    return False
 
 
 def _accelerate_num_processes(raw: str | None) -> int | None:
@@ -347,6 +529,7 @@ def _validate_h3_dataset_entry(
     errors: list[dict[str, Any]],
     warnings: list[dict[str, Any]],
     collection: str = "datasets",
+    one_frame: bool = False,
 ) -> None:
     _validate_dataset_entry(
         entry,
@@ -700,17 +883,19 @@ def _validate_h3_dataset_entry(
                     page="dataset",
                 )
             )
-        if not entry.fp_1f_clean_indices or any(value < 0 for value in entry.fp_1f_clean_indices):
+        if not entry.fp_1f_clean_indices or (
+            entry.fp_1f_target_indices is None and any(value < 0 for value in entry.fp_1f_clean_indices)
+        ):
             errors.append(
                 _make_issue(
                     "error",
                     f"{field_base}.fp_1f_clean_indices",
-                    f"{label}: one-frame control indices must be a non-empty list of non-negative integers.",
+                    f"{label}: one-frame control indices must be non-empty; negative positions require a target-indices list.",
                     label=label,
                     page="dataset",
                 )
             )
-        if entry.fp_1f_target_index is None:
+        if entry.fp_1f_target_index is None and entry.fp_1f_target_indices is None:
             errors.append(
                 _make_issue(
                     "error",
@@ -730,6 +915,22 @@ def _validate_h3_dataset_entry(
                 page="dataset",
             )
         )
+    if entry.fp_1f_target_indices is not None:
+        field = f"{field_base}.fp_1f_target_indices"
+        message = None
+        if not entry.fp_1f_target_indices:
+            message = "target indices must be a non-empty integer array"
+        elif entry.fp_1f_target_index is not None:
+            message = "choose target index or target indices, not both"
+        elif one_frame and entry.type == "image":
+            try:
+                validate_target_slot_indices(entry.fp_1f_target_indices, entry.fp_1f_clean_indices or ())
+                if (len(entry.fp_1f_target_indices) > 1) != entry.multiple_target:
+                    raise ValueError("multiple target slots require Ordered Image Targets; a single slot must disable it")
+            except ValueError as exc:
+                message = str(exc)
+        if message:
+            errors.append(_make_issue("error", field, f"{label}: {message}.", label=label, page="dataset"))
     if entry.type in {"video", "audio"} and (entry.target_frames < 5 or (entry.target_frames - 5) % 17 != 0):
         errors.append(
             _make_issue(
@@ -1071,6 +1272,24 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                 )
             )
     if t.model_type == "minimax_h3":
+        from musubi_tuner.gui_dashboard.h3_training_validation import validate_h3_training_options
+
+        validate_h3_training_options(config, errors, warnings)
+        training_defaults = argparse.Namespace(
+            h3_reference_route=t.h3_reference_route or "dual",
+            h3_training_mode=t.h3_training_mode,
+            one_frame=t.h3_one_frame,
+            dataset_config=t.dataset_config or None,
+            config_file=t.config_file or None,
+        )
+        effective_training, training_args_error = _h3_cache_route_extra_args(t.extra_args, training_defaults, route="training")
+        effective_cache, _ = _h3_cache_route_settings(config.caching)
+        gui_dataset_active = not (effective_training.dataset_config or effective_training.config_file or t.dataset_manifest)
+        if training_args_error:
+            errors.append(
+                _make_issue("error", "training.extra_args", f"Invalid H3 arguments: {training_args_error}", page="training")
+            )
+        _validate_h3_cache_route_identity(config, errors, warnings, consumer="training")
         reference_fps, reference_stride, timing_error = _h3_reference_timing_extra_args(
             t.extra_args, t.reference_video_fps, t.h3_reference_video_stride_rope, route="training"
         )
@@ -1089,8 +1308,11 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                 )
             )
         if (
-            any(entry.fp_1f_clean_indices is not None for entry in (*config.dataset.datasets, *config.dataset.validation_datasets))
-            and not t.h3_one_frame
+            gui_dataset_active
+            and any(
+                entry.fp_1f_clean_indices is not None for entry in (*config.dataset.datasets, *config.dataset.validation_datasets)
+            )
+            and not effective_training.one_frame
         ):
             errors.append(
                 _make_issue(
@@ -1122,14 +1344,18 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                     page="training",
                 )
             )
-        cache_task = config.caching.h3_task
-        compatible_tasks = {"t2va", "i2va", "fl2va", "l2va"} if t.h3_training_mode == "fl2va" else {t.h3_training_mode}
-        if cache_task not in compatible_tasks:
+        cache_task = effective_cache.task
+        compatible_tasks = (
+            {"t2va", "i2va", "fl2va", "l2va"}
+            if effective_training.h3_training_mode == "fl2va"
+            else {effective_training.h3_training_mode}
+        )
+        if gui_dataset_active and cache_task not in compatible_tasks:
             errors.append(
                 _make_issue(
                     "error",
                     "caching.h3_task",
-                    f"H3 {t.h3_training_mode.upper()} training is incompatible with {cache_task.upper()} text caches.",
+                    f"H3 {effective_training.h3_training_mode.upper()} training is incompatible with {cache_task.upper()} text caches.",
                     label="H3 Conditioning Task",
                     page="caching",
                 )
@@ -1145,6 +1371,12 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
             errors.append(_make_issue("error", f"training.{field}", message, page="training"))
 
         network_args = tuple(_normalized_cli_args(t.network_args))
+
+        if t.h3_lora_owned_2d:
+            if t.h3_training_type == "learned_context":
+                h3_error("h3_lora_owned_2d", "Owned 2-D LoRA requires LoRA or slider training.")
+            elif _h3_owned_2d_sds_conflict(t.network_args, t.extra_args):
+                h3_error("h3_lora_owned_2d", "Owned 2-D LoRA does not support SDS-LoRA.")
 
         new_float_controls = (
             "h3_field_preservation_weight",
@@ -1368,7 +1600,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
             except ValueError:
                 h3_error("base_weights_multiplier", "Runtime base multipliers must be finite numbers.")
         if t.h3_sparse_router:
-            if t.h3_training_mode != "ref2va":
+            if effective_training.h3_training_mode != "ref2va":
                 h3_error("h3_sparse_router", "The learned sparse router requires Ref2VA training.")
             if t.h3_sparse_exact_blocks <= 0 or t.h3_sparse_temporal_radius < 0:
                 h3_error("h3_sparse_exact_blocks", "Sparse exact blocks must be positive and temporal radius non-negative.")
@@ -1784,7 +2016,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                         page="training",
                     )
                 )
-            if t.h3_training_mode in {"ref2va", "ref2va_omni"}:
+            if effective_training.h3_training_mode in {"ref2va", "ref2va_omni"}:
                 errors.append(
                     _make_issue(
                         "error",
@@ -1881,7 +2113,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                         page="training",
                     )
                 )
-            if t.h3_training_mode in {"ref2va", "ref2va_omni"}:
+            if effective_training.h3_training_mode in {"ref2va", "ref2va_omni"}:
                 errors.append(
                     _make_issue(
                         "error",
@@ -2160,7 +2392,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                         page="training",
                     )
                 )
-            if t.h3_training_mode == "fl2va":
+            if effective_training.h3_training_mode == "fl2va":
                 errors.append(
                     _make_issue(
                         "error",
@@ -2275,7 +2507,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                     page="training",
                 )
             )
-        if keyframes and t.h3_training_mode not in ("fl2va", "ref2va", "ref2va_omni"):
+        if keyframes and effective_training.h3_training_mode not in ("fl2va", "ref2va", "ref2va_omni"):
             errors.append(
                 _make_issue(
                     "error",
@@ -2285,7 +2517,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                     page="training",
                 )
             )
-        if (extension or masking) and t.h3_training_mode not in ("fl2va", "ref2va", "ref2va_omni"):
+        if (extension or masking) and effective_training.h3_training_mode not in ("fl2va", "ref2va", "ref2va_omni"):
             errors.append(
                 _make_issue(
                     "error",
@@ -2295,7 +2527,11 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                     page="training",
                 )
             )
-        if extension and t.h3_training_mode in ("ref2va", "ref2va_omni") and t.h3_extension_route != "per_row_sigma":
+        if (
+            extension
+            and effective_training.h3_training_mode in ("ref2va", "ref2va_omni")
+            and t.h3_extension_route != "per_row_sigma"
+        ):
             errors.append(
                 _make_issue(
                     "error",
@@ -2308,12 +2544,12 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
         if extension or masking:
             accepted_tasks = (
                 {"t2va"}
-                if t.h3_training_mode == "fl2va"
+                if effective_training.h3_training_mode == "fl2va"
                 else {"ref2va", "ref2va_omni"}
-                if t.h3_training_mode in ("ref2va", "ref2va_omni")
+                if effective_training.h3_training_mode in ("ref2va", "ref2va_omni")
                 else set()
             )
-            if accepted_tasks and config.caching.h3_task not in accepted_tasks:
+            if accepted_tasks and effective_cache.task not in accepted_tasks:
                 errors.append(
                     _make_issue(
                         "error",
@@ -2353,7 +2589,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                     page="training",
                 )
             )
-        if (t.h3_keyframe_anchors or t.h3_keyframe_random_count or guide_specs) and config.caching.h3_task not in (
+        if (t.h3_keyframe_anchors or t.h3_keyframe_random_count or guide_specs) and effective_cache.task not in (
             "t2va",
             "ref2va",
             "ref2va_omni",
@@ -2367,7 +2603,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
-        if guide_specs and config.caching.h3_task not in ("ref2va", "ref2va_omni"):
+        if guide_specs and effective_cache.task not in ("ref2va", "ref2va_omni"):
             errors.append(
                 _make_issue(
                     "error",
@@ -2727,7 +2963,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                 )
         has_sample_prompts = _has_text(t.sample_prompts) or _has_text(t.sample_prompts_text)
         sampling_scheduled = bool(t.sample_at_first or t.sample_every_n_steps or t.sample_every_n_epochs)
-        if has_sample_prompts and t.h3_training_mode != "fl2va":
+        if has_sample_prompts and effective_training.h3_training_mode != "fl2va":
             errors.append(
                 _make_issue(
                     "error",
@@ -2763,20 +2999,18 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                             page="caching",
                         )
                     )
-        if not config.dataset.datasets and not any(
-            _has_text(value) for value in (t.dataset_config, t.dataset_manifest, t.config_file)
-        ):
+        if gui_dataset_active and not config.dataset.datasets:
             errors.append(
                 _make_issue(
                     "error",
                     "dataset.datasets",
-                    "Add at least one H3 training dataset or provide an external dataset/config manifest.",
+                    "Add at least one H3 training dataset or supply an external dataset or trainer TOML.",
                     label="Training Datasets",
                     page="dataset",
                 )
             )
-        for index, entry in enumerate(config.dataset.datasets):
-            _validate_h3_dataset_entry(entry, index, errors=errors, warnings=warnings)
+        for index, entry in enumerate(config.dataset.datasets if gui_dataset_active else ()):
+            _validate_h3_dataset_entry(entry, index, errors=errors, warnings=warnings, one_frame=effective_training.one_frame)
             target_mode = "video" if entry.type == "image" else "audio" if entry.type == "audio" else entry.h3_target_modalities
             has_active_loss = (target_mode in {"av", "video"} and t.h3_video_loss_weight > 0) or (
                 target_mode in {"av", "audio"} and t.h3_audio_loss_weight > 0
@@ -2798,6 +3032,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                 errors=errors,
                 warnings=warnings,
                 collection="validation_datasets",
+                one_frame=effective_training.one_frame,
             )
         validation_requested = bool(t.validate_at_start or t.validate_every_n_steps or t.validate_every_n_epochs)
         has_validation_config = bool(_has_text(t.validation_dataset_config) or config.dataset.validation_datasets)
@@ -4283,7 +4518,7 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                 )
             )
 
-    if _has_text(t.dataset_manifest):
+    if t.model_type != "minimax_h3" and _has_text(t.dataset_manifest):
         if config.dataset.datasets:
             warnings.append(
                 _make_issue(
@@ -4312,6 +4547,12 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
 
 
 def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
+    from musubi_tuner.gui_dashboard.h3_fft_advanced import (
+        effective_h3_text_cache,
+        h3_fft_parser,
+        parse_h3_fft_advanced,
+    )
+
     t = config.h3_full_finetune
     c = config.caching
     errors: list[dict[str, Any]] = []
@@ -4319,6 +4560,12 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
 
     def error(field: str, message: str) -> None:
         errors.append(_make_issue("error", f"h3_full_finetune.{field}", message, page="full_finetune"))
+
+    try:
+        advanced_tokens, advanced = parse_h3_fft_advanced(t.h3_advanced_options)
+    except (ValueError, RuntimeError) as exc:
+        advanced_tokens, advanced = [], {}
+        error("h3_advanced_options", f"Invalid dense H3 advanced options: {exc}")
 
     if not _has_text(t.h3_model):
         error("h3_model", "MiniMax H3 DiT checkpoint is required.")
@@ -4328,14 +4575,20 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         error("output_name", "Output name is required.")
     use_shared_training = not _has_text(t.dataset_config)
     use_shared_validation = bool(t.validate_at_start or t.validate_every_n_steps) and not _has_text(t.validation_dataset_config)
+    shared_rows = [
+        *(config.dataset.datasets if use_shared_training else []),
+        *(config.dataset.validation_datasets if use_shared_validation else []),
+    ]
     if use_shared_training and not config.dataset.datasets:
         error("dataset_config", "Configure an H3 training dataset or provide a dataset config.")
     if use_shared_training:
         for index, entry in enumerate(config.dataset.datasets):
-            _validate_h3_dataset_entry(entry, index, errors=errors, warnings=warnings)
+            _validate_h3_dataset_entry(entry, index, errors=errors, warnings=warnings, one_frame=t.h3_one_frame)
     if use_shared_validation:
         for index, entry in enumerate(config.dataset.validation_datasets):
-            _validate_h3_dataset_entry(entry, index, errors=errors, warnings=warnings, collection="validation_datasets")
+            _validate_h3_dataset_entry(
+                entry, index, errors=errors, warnings=warnings, collection="validation_datasets", one_frame=t.h3_one_frame
+            )
             if entry.batch_size != 1:
                 errors.append(
                     _make_issue(
@@ -4345,13 +4598,77 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
                         page="dataset",
                     )
                 )
+    effective_cache = None
+    if use_shared_training or use_shared_validation:
+        try:
+            effective_cache = effective_h3_text_cache(c)
+            if effective_cache._h3_gui_external_dataset:
+                # The selected cache command targets a different dataset; its
+                # options say nothing reliable about the GUI dataset's caches.
+                effective_cache = None
+        except (ValueError, argparse.ArgumentError) as exc:
+            errors.append(
+                _make_issue("error", "caching.cache_text_extra_args", f"Invalid text-cache options: {exc}", page="caching")
+            )
     compatible_tasks = {"t2va", "i2va", "fl2va", "l2va"} if t.h3_training_mode == "fl2va" else {t.h3_training_mode}
-    if use_shared_training and c.h3_task not in compatible_tasks:
+    if shared_rows and effective_cache is not None and effective_cache.task not in compatible_tasks:
         errors.append(
             _make_issue(
                 "error", "caching.h3_task", "H3 text-cache task is incompatible with the FFT training mode.", page="caching"
             )
         )
+    if effective_cache is not None:
+        identity = (
+            ("h3_reference_route", advanced.get("h3_reference_route", "dual"), effective_cache.h3_reference_route),
+            ("h3_max_caption_tokens", advanced.get("h3_max_caption_tokens", 0), effective_cache.h3_max_caption_tokens),
+            (
+                "h3_text_visual_max_pixels",
+                advanced.get("h3_text_visual_max_pixels", c.h3_text_visual_max_pixels if _has_text(t.sample_prompts) else 0),
+                effective_cache.h3_text_visual_max_pixels,
+            ),
+            ("reference_video_fps", c.h3_reference_video_fps, effective_cache.reference_video_fps),
+        )
+        for name, requested, cached in identity:
+            if requested != cached:
+                error("h3_advanced_options", f"FFT {name}={requested!r} must match the configured text cache ({cached!r}).")
+    if advanced.get("h3_text_visual_max_pixels", c.h3_text_visual_max_pixels if _has_text(t.sample_prompts) else 0) < 0:
+        error("h3_advanced_options", "H3 text visual max pixels must be non-negative.")
+    if shared_rows and effective_cache is not None and advanced.get("h3_caption_dropout_rate", 0) > 0:
+        if not effective_cache.cache_guidance_empty:
+            error("h3_advanced_options", "Caption dropout requires text caches with empty guidance conditioning.")
+    if advanced.get("h3_adaln_rank") is not None and advanced["h3_adaln_rank"] < 1:
+        error("h3_advanced_options", "H3 AdaLN rank must be at least one.")
+    video_weight = advanced.get("h3_video_loss_weight", 1.0)
+    audio_weight = advanced.get("h3_audio_loss_weight", 1.0)
+    for row in shared_rows:
+        target_mode = "video" if row.type == "image" else "audio" if row.type == "audio" else row.h3_target_modalities
+        if not ((target_mode in {"av", "video"} and video_weight > 0) or (target_mode in {"av", "audio"} and audio_weight > 0)):
+            error("h3_advanced_options", f"The {target_mode} dataset has no enabled modality loss.")
+    mask_mode = advanced.get("h3_mask_mode", "off")
+    if mask_mode == "dataset":
+        if any(
+            row.type != "audio"
+            and row.h3_target_modalities != "audio"
+            and row.directory.strip()
+            and not row.conditioning_mask_directory.strip()
+            and not row.jsonl_file.strip()
+            for row in shared_rows
+        ):
+            error("h3_advanced_options", "Dataset mask mode needs a conditioning mask for every visual dataset.")
+    elif any(_has_text(row.conditioning_mask_directory) for row in shared_rows):
+        error("h3_advanced_options", "Datasets with conditioning masks require --h3_mask_mode dataset.")
+    if advanced.get("h3_target_noise_coupling") == "shared" and use_shared_training:
+        if not any(row.type == "image" and row.fp_1f_target_indices is not None for row in config.dataset.datasets):
+            error("h3_advanced_options", "Shared target noise requires a training image dataset with target slot indices.")
+    if advanced.get("h3_validation_field_probe"):
+        if not (_has_text(t.validation_dataset_config) or (use_shared_validation and config.dataset.validation_datasets)):
+            error("h3_advanced_options", "The field probe requires a validation dataset.")
+        if not t.validate_at_start and not (t.resume.strip() or t.autoresume):
+            error(
+                "h3_advanced_options", "The dense field probe needs validation at step zero or a resume with its saved reference."
+            )
+        if use_shared_validation and effective_cache is not None and not effective_cache.cache_guidance_empty:
+            error("h3_advanced_options", "The field probe needs text caches with empty guidance conditioning.")
     if not math.isfinite(t.learning_rate) or t.learning_rate <= 0:
         error("learning_rate", "Learning rate must be finite and greater than zero.")
     if t.max_train_steps < 1:
@@ -4488,6 +4805,31 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         _has_text(t.validation_dataset_config) or config.dataset.validation_datasets
     ):
         error("validation_dataset_config", "Configure a validation dataset before scheduling validation.")
+    if advanced_tokens:
+        # Run the dense trainer's CPU argument gates on the actual generated
+        # command. Placeholder paths avoid writing dashboard dataset exports.
+        from musubi_tuner.gui_dashboard.command_builder import build_full_finetune_cmd
+        from musubi_tuner.minimax_h3_train import MiniMaxH3Trainer
+
+        shadow = config.model_copy(deep=True)
+        if use_shared_training:
+            shadow.h3_full_finetune.dataset_config = "__h3_gui_training_dataset__.toml"
+        if use_shared_validation and config.dataset.validation_datasets:
+            shadow.h3_full_finetune.validation_dataset_config = "__h3_gui_validation_dataset__.toml"
+        try:
+            command = build_full_finetune_cmd(shadow)
+            script = next(index for index, value in enumerate(command) if value.endswith("minimax_h3_train.py"))
+            args = h3_fft_parser().parse_args(command[script + 1 :])
+            trainer = MiniMaxH3Trainer()
+            trainer._validate_full_finetune_args(args)
+            # The shared trainer opens validation TOML here. GUI validation
+            # checks the selected source above; do not read remote or unwritten
+            # dataset paths during this otherwise side-effect-free preflight.
+            args.validation_dataset_config = None
+            args.h3_validation_field_probe = False
+            trainer.handle_model_specific_args(args)
+        except (ValueError, TypeError, argparse.ArgumentError) as exc:
+            error("h3_advanced_options", f"Dense H3 trainer preflight: {exc}")
     return _build_report(errors, warnings)
 
 
@@ -5192,10 +5534,16 @@ def validate_cache_latents_config(config: ProjectConfig) -> dict[str, Any]:
     warnings: list[dict[str, Any]] = []
     if c.model_type == "minimax_h3":
         _validate_h3_cache_shards(c, errors)
+        effective, route_error = _h3_cache_route_settings(c, route="latent")
+        if route_error:
+            errors.append(
+                _make_issue("error", "caching.cache_latents_extra_args", f"Invalid cache arguments: {route_error}", page="caching")
+            )
+        _validate_h3_cache_image_sizing(effective, errors)
         requires_video, requires_audio = _h3_required_vaes(config)
         if (
             any(entry.fp_1f_clean_indices is not None for entry in (*config.dataset.datasets, *config.dataset.validation_datasets))
-            and not c.h3_one_frame
+            and not effective.one_frame
         ):
             errors.append(
                 _make_issue(
@@ -5247,8 +5595,9 @@ def validate_cache_latents_config(config: ProjectConfig) -> dict[str, Any]:
                     errors=errors,
                     warnings=warnings,
                     collection=collection,
+                    one_frame=effective.one_frame,
                 )
-        if c.h3_image_mode != "none" and c.h3_task != "fl2va":
+        if effective.h3_image_mode != "none" and effective.task != "fl2va":
             errors.append(
                 _make_issue(
                     "error",
@@ -5258,7 +5607,7 @@ def validate_cache_latents_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
-        if c.h3_one_frame and c.h3_image_mode != "none":
+        if effective.one_frame and effective.h3_image_mode != "none":
             errors.append(
                 _make_issue(
                     "error",
@@ -5268,7 +5617,9 @@ def validate_cache_latents_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
-        if c.h3_image_frame_count is not None and (c.h3_image_frame_count < 5 or (c.h3_image_frame_count - 5) % 17 != 0):
+        if effective.h3_image_frame_count is not None and (
+            effective.h3_image_frame_count < 5 or (effective.h3_image_frame_count - 5) % 17 != 0
+        ):
             errors.append(
                 _make_issue(
                     "error",
@@ -5317,6 +5668,12 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
     warnings: list[dict[str, Any]] = []
     if c.model_type == "minimax_h3":
         _validate_h3_cache_shards(c, errors)
+        effective, route_error = _h3_cache_route_settings(c)
+        if route_error:
+            errors.append(
+                _make_issue("error", "caching.cache_text_extra_args", f"Invalid cache arguments: {route_error}", page="caching")
+            )
+        _validate_h3_cache_image_sizing(effective, errors)
         text_quantization, text_streams, scaled_mm, text_device, extra_error = _h3_conditioner_extra_args(
             c.cache_text_extra_args,
             c.h3_text_encoder_quantization,
@@ -5401,7 +5758,7 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
-        if c.h3_image_mode != "none" and c.h3_task != "fl2va":
+        if effective.h3_image_mode != "none" and effective.task != "fl2va":
             errors.append(
                 _make_issue(
                     "error",
@@ -5411,7 +5768,7 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
-        if c.h3_one_frame and c.h3_image_mode != "none":
+        if effective.one_frame and effective.h3_image_mode != "none":
             errors.append(
                 _make_issue(
                     "error",
@@ -5421,6 +5778,64 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
+        teacher = effective.teacher_conditions
+        if teacher and effective.task != "t2va":
+            errors.append(
+                _make_issue("error", "caching.h3_teacher_conditions", "Teacher conditions require the T2VA task.", page="caching")
+            )
+        if teacher in {"first,last", "ref"} and effective.one_frame:
+            errors.append(
+                _make_issue(
+                    "error",
+                    "caching.h3_teacher_conditions",
+                    "First/last and reference teachers require video targets.",
+                    page="caching",
+                )
+            )
+        if teacher and effective.h3_keyframe_visuals:
+            errors.append(
+                _make_issue(
+                    "error",
+                    "caching.h3_teacher_conditions",
+                    "Teacher conditions cannot be combined with keyframe visuals.",
+                    page="caching",
+                )
+            )
+        if effective.h3_reference_route != "dual":
+            allowed = effective.task in {"ref2va", "ref2va_omni"} or (effective.task == "fl2va" and effective.one_frame)
+            if not allowed or effective.h3_image_mode != "none" or teacher:
+                errors.append(
+                    _make_issue(
+                        "error",
+                        "caching.h3_reference_route",
+                        "A non-dual reference route requires Ref2VA or one-frame FL2VA and cannot be combined with image mode or teacher conditions.",
+                        page="caching",
+                    )
+                )
+        trigger = effective.h3_dop_trigger.strip()
+        class_prompt = effective.h3_dop_class_prompt.strip()
+        invalid_dop = (
+            (effective.h3_dop_caption_mode == "bare" and (not trigger or bool(class_prompt)))
+            or (effective.h3_dop_caption_mode == "class" and bool(trigger) != bool(class_prompt))
+            or (bool(trigger) and effective.task in {"ref2va", "ref2va_omni"})
+        )
+        if invalid_dop:
+            errors.append(
+                _make_issue(
+                    "error",
+                    "caching.h3_dop_caption_mode",
+                    "DOP class mode requires both trigger and class prompt; bare mode requires only a trigger. DOP is unavailable for Ref2VA.",
+                    page="caching",
+                )
+            )
+        for collection, rows in (
+            ("datasets", config.dataset.datasets),
+            ("validation_datasets", config.dataset.validation_datasets),
+        ):
+            for index, entry in enumerate(rows):
+                _validate_h3_dataset_entry(
+                    entry, index, errors=errors, warnings=warnings, collection=collection, one_frame=effective.one_frame
+                )
         return _build_report(errors, warnings)
     effective_gemma_safetensors = _effective_gemma_safetensors(c.gemma_safetensors, config.default_gemma_safetensors, c.gemma_root)
 
@@ -5573,47 +5988,156 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     if i.model_type == "minimax_h3":
-        reference_fps, reference_stride, timing_error = _h3_reference_timing_extra_args(
-            i.extra_args, i.h3_reference_video_fps, i.h3_reference_video_stride_rope, route="inference"
-        )
-        if timing_error:
-            errors.append(
-                _make_issue(
-                    "error", "inference.extra_args", f"Invalid reference timing arguments: {timing_error}", page="inference"
+        from musubi_tuner.gui_dashboard.command_builder import _build_h3_inference_cmd
+        from musubi_tuner.gui_dashboard.h3_inference_args import parse_h3_inference_args
+        from musubi_tuner.minimax_h3.architecture import AUDIO_FLOW_SHIFT, VIDEO_FLOW_SHIFT
+
+        _validate_h3_cache_route_identity(config, errors, warnings, consumer="inference")
+        try:
+            effective, parse_error = parse_h3_inference_args(_build_h3_inference_cmd(config)[3:])
+        except ValueError as exc:
+            effective, parse_error = None, str(exc)
+        if parse_error:
+            errors.append(_make_issue("error", "inference.extra_args", parse_error, page="inference"))
+        if effective is not None:
+            reference_fps = effective.reference_video_fps
+            if (
+                not math.isfinite(reference_fps)
+                or reference_fps < 0
+                or (effective.h3_reference_video_stride_rope and reference_fps == 0)
+            ):
+                errors.append(
+                    _make_issue(
+                        "error",
+                        "inference.h3_reference_video_fps",
+                        "Reference FPS must be finite and non-negative, and positive with source-time RoPE.",
+                        label="Reference Video FPS",
+                        page="inference",
+                    )
                 )
-            )
-        if not math.isfinite(reference_fps) or reference_fps < 0 or (reference_stride and reference_fps == 0):
-            errors.append(
-                _make_issue(
-                    "error",
-                    "inference.h3_reference_video_fps",
-                    "Reference FPS must be finite and non-negative, and positive with source-time RoPE.",
-                    label="Reference Video FPS",
-                    page="inference",
-                )
-            )
-        if not _has_text(i.h3_model):
+        if not _has_text(i.h3_model) and (effective is None or effective.model == Path(".")):
             errors.append(
                 _make_issue(
                     "error", "inference.h3_model", "MiniMax H3 model checkpoint is required.", label="H3 Model", page="inference"
                 )
             )
-        if not _has_text(i.prompt):
+        if effective is not None and not effective.from_file and not _has_text(effective.prompt):
             errors.append(
                 _make_issue(
-                    "error", "inference.prompt", "Prompt is required for MiniMax H3 inference.", label="Prompt", page="inference"
+                    "error", "inference.prompt", "Enter a prompt or choose a prompt file.", label="Prompt", page="inference"
                 )
             )
-        required_components = [
-            ("h3_text_encoder", config.caching.h3_text_encoder, "H3 Text Encoder"),
-            ("h3_video_vae", config.caching.h3_video_vae, "H3 Video VAE"),
-        ]
-        if i.h3_image_mode == "none":
-            required_components.append(("h3_audio_vae", config.caching.h3_audio_vae, "H3 Audio VAE"))
-        for field, fallback, label in required_components:
-            if not _has_text(getattr(i, field)) and not _has_text(fallback):
-                errors.append(_make_issue("error", f"inference.{field}", f"{label} is required.", label=label, page="inference"))
-        if not i.h3_one_frame and not 5 <= i.h3_duration <= 15:
+        elif effective is not None and effective.prompt and effective.from_file:
+            errors.append(
+                _make_issue("error", "inference.from_file", "A prompt file cannot be combined with a prompt.", page="inference")
+            )
+        if effective is not None:
+            if effective.from_file and effective.inspect:
+                errors.append(
+                    _make_issue(
+                        "error",
+                        "inference.h3_inspect",
+                        "Inspect does not support prompt files; remove inspect or use a single prompt. Batch mode would generate files.",
+                        page="inference",
+                    )
+                )
+            sampler_error = None
+            if not math.isfinite(effective.sde_eta) or not 0 <= effective.sde_eta <= 1:
+                sampler_error = "SDE eta must be finite and between 0 and 1."
+            elif not math.isfinite(effective.res_c2) or not 0 < effective.res_c2 <= 1:
+                sampler_error = "RES node c2 must be finite and in (0, 1]."
+            elif effective.sampler != "sde" and effective.sde_eta != 0:
+                sampler_error = "SDE eta requires the SDE sampler."
+            elif effective.sampler != "res_2s" and effective.res_c2 != 0.5:
+                sampler_error = "RES node c2 requires the res_2s sampler."
+            elif not all(math.isfinite(shift) and shift > 0 for shift in (effective.video_shift, effective.audio_shift)):
+                sampler_error = "Video and audio flow shifts must be finite and positive."
+            if sampler_error and not effective.inspect:
+                errors.append(_make_issue("error", "inference.h3_sampler", sampler_error, page="inference"))
+            references = (
+                effective.reference_image
+                or effective.reference_video
+                or effective.reference_audio
+                or effective.guide_image
+                or effective.guide_video
+                or effective.guide_audio
+            )
+            if (
+                references
+                and not effective.inspect
+                and (
+                    effective.sampler != "euler"
+                    or effective.base_schedule != "linear"
+                    or effective.sde_eta != 0.0
+                    or effective.res_c2 != 0.5
+                    or effective.video_shift != VIDEO_FLOW_SHIFT
+                    or effective.audio_shift != AUDIO_FLOW_SHIFT
+                )
+            ):
+                errors.append(
+                    _make_issue(
+                        "error",
+                        "inference.h3_sampler",
+                        "Ref2VA requires Euler, a linear schedule, default flow shifts, eta 0, and c2 0.5.",
+                        page="inference",
+                    )
+                )
+            if not effective.inspect and len(effective.h3_learned_context_multiplier) > len(effective.h3_learned_context):
+                errors.append(
+                    _make_issue(
+                        "error",
+                        "inference.h3_learned_context_multipliers",
+                        "There cannot be more learned-context multipliers than context files.",
+                        page="inference",
+                    )
+                )
+            if not effective.inspect and not all(_finite_float32(value) for value in effective.h3_learned_context_multiplier):
+                errors.append(
+                    _make_issue(
+                        "error",
+                        "inference.h3_learned_context_multipliers",
+                        "Learned-context multipliers must be finite in float32.",
+                        page="inference",
+                    )
+                )
+            if effective.h3_target_noise_coupling == "shared" and not effective.from_file:
+                try:
+                    targets, _ = parse_one_frame_options(effective.one_frame)
+                    if effective.frame_count != 1 or not isinstance(targets, tuple):
+                        raise ValueError("Shared noise requires one-frame target_indices.")
+                except ValueError as exc:
+                    errors.append(_make_issue("error", "inference.h3_target_noise_coupling", str(exc), page="inference"))
+        if effective is not None and not effective.inspect:
+            required_components = [
+                ("h3_text_encoder", effective.text_encoder, "H3 Text Encoder"),
+                ("h3_video_vae", effective.vae, "H3 Video VAE"),
+            ]
+            image_output = (effective.h3_image_mode != "none" or effective.frame_count == 1) and (
+                effective.output.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
+            )
+            if not effective.from_file and not image_output:
+                required_components.append(("h3_audio_vae", effective.audio_vae, "H3 Audio VAE"))
+            for field, value, label in required_components:
+                if value is None:
+                    errors.append(
+                        _make_issue("error", f"inference.{field}", f"{label} is required.", label=label, page="inference")
+                    )
+        elif effective is None and not i.h3_inspect:
+            for field, fallback, label in (
+                ("h3_text_encoder", config.caching.h3_text_encoder, "H3 Text Encoder"),
+                ("h3_video_vae", config.caching.h3_video_vae, "H3 Video VAE"),
+            ):
+                if not _has_text(getattr(i, field)) and not _has_text(fallback):
+                    errors.append(
+                        _make_issue("error", f"inference.{field}", f"{label} is required.", label=label, page="inference")
+                    )
+        if (
+            effective is not None
+            and not effective.from_file
+            and effective.frame_count is None
+            and effective.h3_image_mode == "none"
+            and not 5 <= effective.duration <= 15
+        ):
             errors.append(
                 _make_issue(
                     "error",
@@ -5623,7 +6147,18 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     page="inference",
                 )
             )
-        if i.h3_one_frame and i.h3_image_mode != "none":
+        if (
+            effective is not None
+            and not effective.from_file
+            and effective.frame_count is not None
+            and (effective.frame_count != 1 and (effective.frame_count < 5 or (effective.frame_count - 5) % 17))
+        ):
+            errors.append(
+                _make_issue(
+                    "error", "inference.h3_frame_count", "Frame count must be 1 or 5 plus a multiple of 17.", page="inference"
+                )
+            )
+        if effective is not None and not effective.from_file and effective.frame_count == 1 and effective.h3_image_mode != "none":
             errors.append(
                 _make_issue(
                     "error",
@@ -5633,39 +6168,44 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     page="inference",
                 )
             )
-        condition_images = [line.strip() for line in i.h3_condition_images.splitlines() if line.strip()]
-        aliases = [path for path in (i.h3_first_frame.strip(), i.h3_last_frame.strip()) if path] if i.h3_one_frame else []
-        if condition_images and aliases:
+        if effective is not None and not effective.from_file and effective.one_frame is not None and effective.frame_count != 1:
             errors.append(
-                _make_issue(
-                    "error",
-                    "inference.h3_condition_images",
-                    "Use ordered condition images or the first/last aliases, not both.",
-                    label="Condition Images",
-                    page="inference",
-                )
+                _make_issue("error", "inference.h3_one_frame", "One-frame placement requires frame count 1.", page="inference")
             )
-        condition_count = len(condition_images or aliases)
-        if condition_count and not i.h3_one_frame:
-            errors.append(
-                _make_issue(
-                    "error",
-                    "inference.h3_condition_images",
-                    "One-frame condition images require H3 one-frame inference.",
-                    label="Condition Images",
-                    page="inference",
-                )
-            )
-        if i.h3_one_frame:
-            try:
-                _, control_indices = parse_one_frame_options(i.h3_one_frame_options)
-                if condition_count and (control_indices is None or len(control_indices) != condition_count):
-                    raise ValueError(
-                        f"one-frame inference has {condition_count} condition images but "
-                        f"{0 if control_indices is None else len(control_indices)} control indices"
+        if effective is not None and not effective.from_file:
+            condition_images = effective.condition_image
+            aliases = [path for path in (effective.first_frame, effective.last_frame) if path] if effective.frame_count == 1 else []
+            if condition_images and aliases:
+                errors.append(
+                    _make_issue(
+                        "error",
+                        "inference.h3_condition_images",
+                        "Use ordered condition images or the first/last aliases, not both.",
+                        label="Condition Images",
+                        page="inference",
                     )
-                if not condition_count and control_indices is not None:
-                    raise ValueError("one-frame control indices require condition images")
+                )
+            condition_count = len(condition_images or aliases)
+            if condition_images and effective.frame_count != 1:
+                errors.append(
+                    _make_issue(
+                        "error",
+                        "inference.h3_condition_images",
+                        "One-frame condition images require H3 one-frame inference.",
+                        label="Condition Images",
+                        page="inference",
+                    )
+                )
+            try:
+                if effective.frame_count == 1:
+                    _, control_indices = parse_one_frame_options(effective.one_frame)
+                    if condition_count and (control_indices is None or len(control_indices) != condition_count):
+                        raise ValueError(
+                            f"one-frame inference has {condition_count} condition images but "
+                            f"{0 if control_indices is None else len(control_indices)} control indices"
+                        )
+                    if not condition_count and control_indices is not None:
+                        raise ValueError("one-frame control indices require condition images")
             except ValueError as exc:
                 errors.append(
                     _make_issue(
@@ -5766,8 +6306,8 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     page="inference",
                 )
             )
-        if i.h3_image_mode == "first":
-            if not _has_text(i.h3_first_frame):
+        if effective is not None and not effective.from_file and effective.h3_image_mode == "first":
+            if not _has_text(effective.first_frame):
                 errors.append(
                     _make_issue(
                         "error",
@@ -5777,7 +6317,7 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                         page="inference",
                     )
                 )
-            if _has_text(i.h3_last_frame) and i.h3_last_frame != i.h3_first_frame:
+            if _has_text(effective.last_frame) and effective.last_frame != effective.first_frame:
                 errors.append(
                     _make_issue(
                         "error",
@@ -5787,7 +6327,12 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                         page="inference",
                     )
                 )
-        if i.h3_image_mode == "first_last" and not (_has_text(i.h3_first_frame) and _has_text(i.h3_last_frame)):
+        if (
+            effective is not None
+            and not effective.from_file
+            and effective.h3_image_mode == "first_last"
+            and not (_has_text(effective.first_frame) and _has_text(effective.last_frame))
+        ):
             errors.append(
                 _make_issue(
                     "error",
@@ -5797,7 +6342,13 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     page="inference",
                 )
             )
-        if i.h3_image_mode != "none" and (i.h3_image_frame_count < 5 or (i.h3_image_frame_count - 5) % 17 != 0):
+        if (
+            effective is not None
+            and not effective.from_file
+            and effective.h3_image_mode != "none"
+            and effective.frame_count is None
+            and (effective.h3_image_frame_count < 5 or (effective.h3_image_frame_count - 5) % 17 != 0)
+        ):
             errors.append(
                 _make_issue(
                     "error",
@@ -5807,7 +6358,12 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     page="inference",
                 )
             )
-        if i.h3_image_mode != "none" and not 0 <= i.h3_select_frame < i.h3_image_frame_count:
+        if (
+            effective is not None
+            and not effective.from_file
+            and effective.h3_image_mode != "none"
+            and not (0 <= effective.h3_select_frame < (effective.frame_count or effective.h3_image_frame_count))
+        ):
             errors.append(
                 _make_issue(
                     "error",
@@ -5817,6 +6373,38 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     page="inference",
                 )
             )
+        if effective is not None and not effective.from_file and _has_text(effective.prompt):
+            from musubi_tuner.minimax_h3_generate_video import request_from_args
+
+            try:
+                request_from_args(effective).validate(check_files=False)
+            except (TypeError, ValueError) as exc:
+                message = str(exc)
+                lower = message.lower()
+                if "reference-video" in lower or "reference_video_fps" in lower:
+                    field = "inference.h3_reference_video_fps"
+                elif "reference route" in lower:
+                    field = "inference.h3_reference_route"
+                elif "keyframe" in lower or "first frame may" in lower:
+                    field = "inference.h3_keyframes"
+                elif "guide" in lower:
+                    field = "inference.h3_guide_images"
+                elif "noise coupling" in lower:
+                    field = "inference.h3_target_noise_coupling"
+                elif "one-frame" in lower or "--one_frame" in lower or "condition_image" in lower:
+                    field = "inference.h3_one_frame_options"
+                elif "frame_count" in lower or "frame count" in lower:
+                    field = "inference.h3_frame_count"
+                elif "duration" in lower:
+                    field = "inference.h3_duration"
+                elif "--first_frame" in lower:
+                    field = "inference.h3_first_frame"
+                elif "--last_frame" in lower:
+                    field = "inference.h3_last_frame"
+                else:
+                    field = "inference"
+                if not any(issue.get("field") == field for issue in errors):
+                    errors.append(_make_issue("error", field, message, page="inference"))
         return _build_report(errors, warnings)
     effective_gemma_safetensors = _effective_gemma_safetensors(i.gemma_safetensors, config.default_gemma_safetensors, i.gemma_root)
 
@@ -6225,12 +6813,17 @@ def validate_slider_config(config: ProjectConfig) -> dict[str, Any]:
     s = config.slider
     if t.model_type != "minimax_h3":
         return _build_report(errors, warnings)
+    from musubi_tuner.gui_dashboard.h3_training_validation import validate_h3_training_options
+
+    validate_h3_training_options(config, errors, warnings, method="slider")
 
     def error(field: str, message: str) -> None:
         errors.append(_make_issue("error", field, message, page="training"))
 
     if t.h3_training_type not in {"lora", "slider"}:
         error("training.h3_training_type", "H3 sliders train a LoRA; select Slider LoRA or LoRA adapter.")
+    elif t.h3_lora_owned_2d and _h3_owned_2d_sds_conflict(t.network_args, t.extra_args):
+        error("training.h3_lora_owned_2d", "Owned 2-D LoRA does not support SDS-LoRA.")
     if not _has_text(t.h3_model):
         error("training.h3_model", "Select an H3 DiT checkpoint for slider training.")
     if s.mode == "text":

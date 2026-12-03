@@ -302,7 +302,11 @@
 							</div>
 							<div class="grid grid-cols-2 gap-2">
 								<FormToggle label="One-frame image" fieldPath="inference.h3_one_frame" checked={s.h3_one_frame ?? false} onchange={(e) => update('h3_one_frame', e.target.checked)} tooltip="Generate one image as a PNG. Three or more timed controls are experimental." />
-								<FormField type="number" fieldPath="inference.h3_duration" value={s.h3_duration ?? 5} oninput={(e) => update('h3_duration', Number(e.target.value || 5))} min={5} max={15} disabled={s.h3_one_frame} tooltip="Video duration in seconds (5-15)" />
+								<FormField type="number" fieldPath="inference.h3_duration" value={s.h3_duration ?? 5} oninput={(e) => update('h3_duration', Number(e.target.value || 5))} min={5} max={15} disabled={s.h3_one_frame || s.h3_frame_count != null} tooltip="Video duration in seconds (5-15), used when frame count is blank." />
+								<FormField label="Frame count" type="number" fieldPath="inference.h3_frame_count" value={s.h3_frame_count ?? ''} oninput={(e) => update('h3_frame_count', e.target.value === '' ? null : Number(e.target.value))} min={1} placeholder="From duration" disabled={s.h3_one_frame} tooltip="Optional explicit frame count: 1 or 5 plus a multiple of 17. Overrides duration." />
+										<FormSelect label="Conditioned image mode" fieldPath="inference.h3_image_mode" value={s.h3_image_mode || 'none'} options={['none', 'first', 'first_last']} onchange={(e) => update('h3_image_mode', e.target.value)} tooltip="Legacy image mode; use first or first and last frame controls. Cannot be combined with native one-frame mode." />
+									<FormField label="Image frame count" type="number" fieldPath="inference.h3_image_frame_count" value={s.h3_image_frame_count ?? 5} oninput={(e) => update('h3_image_frame_count', Number(e.target.value))} min={5} disabled={s.h3_image_mode === 'none'} tooltip="Must be 5 plus a multiple of 17." />
+									<FormField label="Select image frame" type="number" fieldPath="inference.h3_select_frame" value={s.h3_select_frame ?? 0} oninput={(e) => update('h3_select_frame', Number(e.target.value))} min={0} disabled={s.h3_image_mode === 'none'} tooltip="Zero-based generated frame to save." />
 								{#if s.h3_one_frame}
 									<FormField label="Frame positions" fieldPath="inference.h3_one_frame_options" value={s.h3_one_frame_options || ''} oninput={(e) => update('h3_one_frame_options', e.target.value)} placeholder="target_index=24,control_index=0;48;96" tooltip="Positions in 24 fps pixel frames. Supply one control index per image, in list order." />
 									<label class="block text-xs">Condition images, one path per line
@@ -327,7 +331,15 @@
 								<PathInput fieldPath="inference.h3_reference_audio" value={s.h3_reference_audio || ''} oninput={(e) => update('h3_reference_audio', e.target.value)} showFiles tooltip="Optional reference audio" />
 							</div>
 							<FormField label="Interior keyframes" fieldPath="inference.h3_keyframes" value={s.h3_keyframes || ''} oninput={(e) => update('h3_keyframes', e.target.value)} placeholder="4:/path/a.png 8:/path/b.png" tooltip="Repeatable INDEX:PATH entries; quote paths containing spaces" />
+							<div class="grid grid-cols-2 gap-2">
+								<FormSelect label="Reference route" fieldPath="inference.h3_reference_route" value={s.h3_reference_route || ''} options={[{value:'',label:'Default (dual)'}, 'dual', 'qwen_image_only', 'dit_latent_only', 'text_only']} onchange={(e) => update('h3_reference_route', e.target.value || null)} tooltip="Match the reference route used during training. Custom routes may not be reproduced by stock ComfyUI." />
+								<FormSelect label="Target noise coupling" fieldPath="inference.h3_target_noise_coupling" value={s.h3_target_noise_coupling || ''} options={[{value:'',label:'Default (independent)'}, 'independent', 'shared']} onchange={(e) => update('h3_target_noise_coupling', e.target.value || null)} tooltip="Shared noise requires one-frame target_indices and is a custom H3 mode." />
+							</div>
 							<FormField type="number" fieldPath="inference.h3_reference_image_short_edge" value={s.h3_reference_image_short_edge ?? 2048} oninput={(e) => updateH3ReferenceShortEdge(Number(e.target.value || 2048))} min={32} step={8} tooltip="Shared reference-image size for caching, training, and inference. Changing it here updates all three stages." />
+							<div class="grid grid-cols-2 gap-2">
+								<FormSelect label="Reference image sizing" fieldPath="inference.h3_reference_image_size_mode" value={s.h3_reference_image_size_mode || 'short_edge'} options={['short_edge', 'target_area']} onchange={(e) => update('h3_reference_image_size_mode', e.target.value)} tooltip="Match the image sizing used for training." />
+								<FormField label="Reference image max pixels" type="number" fieldPath="inference.h3_reference_image_max_pixels" value={s.h3_reference_image_max_pixels ?? 0} oninput={(e) => update('h3_reference_image_max_pixels', Number(e.target.value))} min={0} tooltip="Target-area pixel cap; 0 uses the output canvas area." />
+							</div>
 							<div class="grid grid-cols-2 gap-2">
 								<FormField type="number" fieldPath="inference.h3_reference_video_short_edge" value={s.h3_reference_video_short_edge ?? 768} oninput={(e) => updateH3ReferenceVideoSizing('short_edge', Number(e.target.value || 768))} min={16} step={16} tooltip="Shared reference-video short edge. Match the LoRA training cache." />
 								<FormField type="number" fieldPath="inference.h3_reference_video_max_pixels" value={s.h3_reference_video_max_pixels ?? 1032192} oninput={(e) => updateH3ReferenceVideoSizing('max_pixels', Number(e.target.value || 1032192))} min={256} step={256} tooltip="Shared maximum pixels per reference-video frame." />
@@ -462,6 +474,7 @@
 								<span class="block text-[11px] font-medium mb-1" style="color: var(--text-muted);">Prompt</span>
 								<textarea class="w-full text-[12px] px-3 py-2 resize-y" rows="4" value={s.prompt || ''} oninput={(e) => update('prompt', e.target.value)} placeholder="Describe the MiniMax H3 video..." style="background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-primary); outline: none;"></textarea>
 							</label>
+							<PathInput fieldPath="inference.from_file" label="Prompt file" value={s.from_file || ''} oninput={(e) => update('from_file', e.target.value)} showFiles tooltip="Generate each non-empty prompt line into the output directory. Clear the prompt field when using a file." />
 						{:else}
 						<!-- svelte-ignore a11y_label_has_associated_control -->
 						<label class="block">
@@ -509,6 +522,24 @@
 					<FormGroup title="Generation">
 						<div class="space-y-2 pt-2">
 							<FormField type="number" fieldPath="inference.seed" value={s.seed ?? ''} oninput={(e) => update('seed', e.target.value ? Number(e.target.value) : null)} placeholder="42" tooltip="Random seed" />
+							<div class="grid grid-cols-2 gap-2">
+								<FormSelect label="Sampler" fieldPath="inference.h3_sampler" value={s.h3_sampler || ''} options={[{value:'',label:'Default (euler)'}, 'euler', 'sde', 'res_2s', 'res_2m']} onchange={(e) => update('h3_sampler', e.target.value || null)} tooltip="Ref2VA reference generation currently requires Euler with the released schedule and shifts." />
+								<FormSelect label="Base schedule" fieldPath="inference.h3_base_schedule" value={s.h3_base_schedule || ''} options={[{value:'',label:'Default (linear)'}, 'linear', 'beta', 'beta57']} onchange={(e) => update('h3_base_schedule', e.target.value || null)} />
+								<FormField label="SDE eta" type="number" fieldPath="inference.h3_sde_eta" value={s.h3_sde_eta ?? ''} oninput={(e) => update('h3_sde_eta', e.target.value === '' ? null : Number(e.target.value))} min={0} max={1} step="0.01" placeholder="0" tooltip="Fresh-noise share for the SDE sampler." />
+								<FormField label="RES node c2" type="number" fieldPath="inference.h3_res_c2" value={s.h3_res_c2 ?? ''} oninput={(e) => update('h3_res_c2', e.target.value === '' ? null : Number(e.target.value))} min={0} max={1} step="0.01" placeholder="0.5" tooltip="Interior node for res_2s; must be greater than 0 and at most 1." />
+								<FormField label="Video flow shift" type="number" fieldPath="inference.h3_video_shift" value={s.h3_video_shift ?? ''} oninput={(e) => update('h3_video_shift', e.target.value === '' ? null : Number(e.target.value))} min={0} step="0.1" placeholder="12" />
+								<FormField label="Audio flow shift" type="number" fieldPath="inference.h3_audio_shift" value={s.h3_audio_shift ?? ''} oninput={(e) => update('h3_audio_shift', e.target.value === '' ? null : Number(e.target.value))} min={0} step="0.1" placeholder="3" />
+							</div>
+							{#if $advancedMode}
+								<div class="grid grid-cols-2 gap-2">
+									<FormField label="First-pass scale" type="number" fieldPath="inference.h3_first_pass_scale" value={s.h3_first_pass_scale ?? 0} oninput={(e) => update('h3_first_pass_scale', Number(e.target.value))} min={0} step="0.05" tooltip="0 disables the smaller first pass." />
+									<FormField label="First-pass steps" type="number" fieldPath="inference.h3_first_pass_steps" value={s.h3_first_pass_steps ?? 0} oninput={(e) => update('h3_first_pass_steps', Number(e.target.value))} min={0} tooltip="0 uses the main step count." />
+									<FormField label="Second-pass strength" type="number" fieldPath="inference.h3_second_pass_strength" value={s.h3_second_pass_strength ?? 0.5} oninput={(e) => update('h3_second_pass_strength', Number(e.target.value))} min={0} max={1} step="0.05" />
+									<FormToggle label="Use LoRA in first pass" fieldPath="inference.h3_first_pass_lora" checked={s.h3_first_pass_lora ?? false} onchange={(e) => update('h3_first_pass_lora', e.target.checked)} />
+									<PathInput label="Latent upscaler" fieldPath="inference.h3_latent_upscaler" value={s.h3_latent_upscaler || ''} oninput={(e) => update('h3_latent_upscaler', e.target.value)} showFiles />
+									<FormField label="Latent upscale factor" type="number" fieldPath="inference.h3_latent_upscale_scale" value={s.h3_latent_upscale_scale ?? 1} oninput={(e) => update('h3_latent_upscale_scale', Number(e.target.value))} min={1} step="0.1" />
+								</div>
+							{/if}
 						</div>
 					</FormGroup>
 				{:else}
@@ -702,10 +733,12 @@
 				<FormGroup title="Output">
 					<div class="space-y-2 pt-2">
 						<PathInput fieldPath="inference.output_dir" value={s.output_dir || 'output'} oninput={(e) => update('output_dir', e.target.value)} tooltip="Output directory" />
-						<FormField fieldPath="inference.output_name" value={s.output_name || 'ltx2_sample'} oninput={(e) => update('output_name', e.target.value)} tooltip="Output filename prefix" />
+						<FormField fieldPath="inference.output_name" value={s.output_name || 'ltx2_sample'} oninput={(e) => update('output_name', e.target.value)} tooltip="Output filename prefix; H3 prompt-file generation uses the output directory and names each item." />
 						{#if $advancedMode}
 							{#if s.model_type === 'minimax_h3'}
 								<div class="grid grid-cols-2 gap-2">
+									<FormField label="Learned context files" fieldPath="inference.h3_learned_contexts" value={s.h3_learned_contexts || ''} oninput={(e) => update('h3_learned_contexts', e.target.value)} placeholder="path1.safetensors path2.safetensors" tooltip="Quote paths containing spaces. Contexts are applied in order; stock ComfyUI may not reproduce combined custom conditioning." />
+									<FormSelect label="Learned context composition" fieldPath="inference.h3_learned_context_composition" value={s.h3_learned_context_composition || ''} options={[{value:'',label:'Default (prepend)'}, 'prepend', 'replace']} onchange={(e) => update('h3_learned_context_composition', e.target.value || null)} />
 									<FormField fieldPath="inference.h3_guide_images" value={s.h3_guide_images || ''} oninput={(e) => update('h3_guide_images', e.target.value)} placeholder="FRAME:PATH (repeat with spaces)" tooltip="Repeatable --guide_image values." />
 									<FormField fieldPath="inference.h3_guide_videos" value={s.h3_guide_videos || ''} oninput={(e) => update('h3_guide_videos', e.target.value)} placeholder="FRAME:PATH (repeat with spaces)" tooltip="Repeatable --guide_video values." />
 									<FormField fieldPath="inference.h3_guide_audios" value={s.h3_guide_audios || ''} oninput={(e) => update('h3_guide_audios', e.target.value)} placeholder="FRAME:PATH (repeat with spaces)" tooltip="Repeatable --guide_audio values." />
