@@ -202,7 +202,11 @@ def post_process_cache_files(
                 if keep_cache:
                     logger.info(f"Keep cache file not in the dataset: {cache_file}")
                 else:
-                    os.remove(cache_file)
+                    try:
+                        os.remove(cache_file)
+                    except FileNotFoundError:
+                        # Another cache shard may have removed the same stale file.
+                        continue
                     logger.info(f"Removed old cache file: {cache_file}")
 
 

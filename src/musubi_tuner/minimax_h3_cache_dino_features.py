@@ -4,6 +4,7 @@ import argparse
 import logging
 import os
 import tempfile
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -136,6 +137,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = create_parser().parse_args(argv)
     if args.dino_batch_size <= 0:
         raise ValueError("--dino_batch_size must be positive")
+    if args.num_shards < 1 or not 0 <= args.shard_index < args.num_shards:
+        raise ValueError(f"--shard_index must be in [0, {args.num_shards}), got {args.shard_index} (num_shards={args.num_shards})")
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     user_config = config_utils.load_user_config(args.dataset_config)
     dataset_group, _ = create_h3_dataset_group(user_config, args)
@@ -157,6 +160,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         for _, batch in dataset.retrieve_latent_cache_batches(workers):
             for item in batch:
                 output = dino_cache_path(item.latent_cache_path)
+                if args.num_shards > 1 and zlib.crc32(os.path.normpath(output).encode()) % args.num_shards != args.shard_index:
+                    continue
                 if (
                     args.skip_existing
                     and output.is_file()
