@@ -7,6 +7,7 @@ from pathlib import Path
 
 from musubi_tuner.minimax_h3.architecture import VIDEO_FPS, H3TemporalShape, temporal_shape
 from musubi_tuner.minimax_h3.one_frame import validate_reference_route, validate_target_noise_coupling, validate_target_slot_indices
+from musubi_tuner.minimax_h3.references import validate_reference_video_fps
 
 
 class ReferenceKind(str, Enum):
@@ -89,12 +90,15 @@ class H3GenerationRequest:
     one_frame_target_indices: tuple[int, ...] | None = None
     target_noise_coupling: str = "independent"
     reference_route: str = "dual"
+    reference_video_fps: float = 0.0
+    reference_video_stride_rope: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "output", Path(self.output))
         object.__setattr__(self, "references", tuple(self.references))
         object.__setattr__(self, "guides", tuple(self.guides))
         object.__setattr__(self, "condition_images", tuple(Path(path) for path in self.condition_images))
+        object.__setattr__(self, "reference_video_fps", validate_reference_video_fps(self.reference_video_fps))
         if self.one_frame_control_indices is not None:
             object.__setattr__(self, "one_frame_control_indices", tuple(self.one_frame_control_indices))
         if self.one_frame_target_indices is not None:
@@ -125,6 +129,9 @@ class H3GenerationRequest:
         return None
 
     def validate(self, *, check_files: bool = False) -> None:
+        reference_fps = validate_reference_video_fps(self.reference_video_fps)
+        if self.reference_video_stride_rope and not reference_fps:
+            raise ValueError("H3 reference-video stride RoPE requires a positive --reference_video_fps")
         if not self.prompt.strip():
             raise ValueError("prompt must not be empty")
         if self.frame_count_override is None and (

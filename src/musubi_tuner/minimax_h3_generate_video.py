@@ -185,6 +185,14 @@ def create_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--reference_video_short_edge", type=int, default=REFERENCE_VIDEO_SHORT_EDGE)
     parser.add_argument("--reference_video_max_pixels", type=int, default=REFERENCE_VIDEO_MAX_PIXELS)
+    parser.add_argument(
+        "--reference_video_fps", type=float, default=0.0, help="reference-video source sampling fps; 0 uses legacy truncation"
+    )
+    parser.add_argument(
+        "--h3_reference_video_stride_rope",
+        action="store_true",
+        help="use source-time RoPE for sampled reference videos; match the setting used in training",
+    )
     parser.add_argument("--device")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--fp8_base", action="store_true", help="use weight-only scaled FP8 transformer blocks")
@@ -391,6 +399,8 @@ def request_from_args(args: argparse.Namespace) -> H3GenerationRequest:
         target_indices if one_frame else None,
         getattr(args, "h3_target_noise_coupling", "independent"),
         getattr(args, "h3_reference_route", "dual"),
+        reference_video_fps=args.reference_video_fps,
+        reference_video_stride_rope=args.h3_reference_video_stride_rope,
     )
 
 

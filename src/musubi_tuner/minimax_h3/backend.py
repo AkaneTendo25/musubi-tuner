@@ -362,6 +362,7 @@ def create_training_backend(
     reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
     reference_video_fps: float = REFERENCE_VIDEO_FPS,
     text_visual_max_pixels: int = 0,
+    reference_video_stride_rope: bool = False,
 ) -> H3TrainingBackend:
     """Load only the transformer required for cache-backed LoRA training.
 
@@ -415,5 +416,6 @@ def create_training_backend(
         **_reference_sizing_kwargs(reference_image_size_mode, reference_image_max_pixels),
         **_reference_video_sizing_kwargs(reference_video_short_edge, reference_video_max_pixels),
         **_reference_video_fps_kwargs(reference_video_fps),
+        **({"reference_video_stride_rope": True} if reference_video_stride_rope else {}),
         **({} if text_visual_max_pixels == 0 else {"text_visual_max_pixels": text_visual_max_pixels}),
     )

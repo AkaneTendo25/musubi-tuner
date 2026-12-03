@@ -552,6 +552,10 @@ def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--reference_video_short_edge", str(s.h3_reference_video_short_edge)]
     if s.h3_reference_video_max_pixels != 768 * 1344:
         cmd += ["--reference_video_max_pixels", str(s.h3_reference_video_max_pixels)]
+    if s.h3_reference_video_fps:
+        cmd += ["--reference_video_fps", str(s.h3_reference_video_fps)]
+    if s.h3_reference_video_stride_rope:
+        cmd.append("--h3_reference_video_stride_rope")
     if s.h3_dtype != "bfloat16":
         cmd += ["--dtype", s.h3_dtype]
     if s.fp8_base:
@@ -735,6 +739,8 @@ def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--reference_video_max_pixels", str(t.reference_video_max_pixels)]
     if t.reference_video_fps:
         cmd += ["--reference_video_fps", str(t.reference_video_fps)]
+    if t.h3_reference_video_stride_rope:
+        cmd.append("--h3_reference_video_stride_rope")
     if t.h3_mask_mode != "off" or t.h3_mask_audio:
         if t.h3_mask_mode != "off":
             cmd += ["--h3_mask_mode", t.h3_mask_mode]

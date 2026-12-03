@@ -387,6 +387,7 @@ class TrainingConfig(BaseModel):
     h3_loss_mask_normalization: Literal["weighted", "full"] = "weighted"
     h3_guidance_audio_scale: Optional[float] = None
     reference_video_fps: float = 0.0
+    h3_reference_video_stride_rope: bool = False
     h3_max_caption_tokens: int = 0
     h3_qwen_control_dropout_rate: float = 0.0
     h3_validation_field_probe: bool = False
@@ -1346,6 +1347,8 @@ class InferenceConfig(BaseModel):
     h3_reference_image_max_pixels: int = 0
     h3_reference_video_short_edge: int = 768
     h3_reference_video_max_pixels: int = 1032192
+    h3_reference_video_fps: float = 0.0
+    h3_reference_video_stride_rope: bool = False
     h3_guide_images: str = ""
     h3_guide_videos: str = ""
     h3_guide_audios: str = ""

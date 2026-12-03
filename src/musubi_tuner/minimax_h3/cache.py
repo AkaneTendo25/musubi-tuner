@@ -63,6 +63,7 @@ H3_CONDITIONING_TASK_IDS = {"t2va": 0, "i2va": 1, "fl2va": 2, "ref2va": 3, "ref2
 H3_KEYFRAME_VIDEO_ROWS_KEY = "mmh3_keyframe_video_rows"
 H3_REFERENCE_KINDS_KEY = "mmh3_reference_kinds"
 H3_REFERENCE_VIDEO_SHAPES_KEY = "mmh3_reference_video_shapes"
+H3_REFERENCE_VIDEO_SOURCE_FPS_KEY = "mmh3_reference_video_source_fps"
 H3_REFERENCE_AUDIO_LENGTHS_KEY = "mmh3_reference_audio_lengths"
 H3_REFERENCE_VIDEO_ROWS_KEY = "mmh3_reference_video_rows"
 H3_REFERENCE_AUDIO_ROWS_KEY = "mmh3_reference_audio_rows"

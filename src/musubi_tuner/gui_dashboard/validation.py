@@ -144,6 +144,39 @@ def _h3_conditioner_extra_args(
     return args.text_encoder_quantization, args.h3_text_encoder_blocks_to_stream, args.h3_nvfp4_scaled_mm, args.device, None
 
 
+_H3_REFERENCE_TIMING_OPTION_PREFIXES = {
+    "training": {
+        "--reference_video_fps": "--reference_video_f",
+        "--h3_reference_video_stride_rope": "--h3_reference_v",
+    },
+    "inference": {
+        "--reference_video_fps": "--reference_video_f",
+        "--h3_reference_video_stride_rope": "--h3_reference_v",
+    },
+}
+
+
+def _h3_reference_timing_extra_args(raw: str | None, fps: float, stride: bool, *, route: str) -> tuple[float, bool, str | None]:
+    """Apply trailing timing options using the launcher's tokenization and argparse semantics."""
+    parser = _H3ConditionerArgsParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--reference_video_fps", type=float)
+    parser.add_argument("--h3_reference_video_stride_rope", action="store_true")
+    defaults = argparse.Namespace(reference_video_fps=fps, h3_reference_video_stride_rope=stride)
+    try:
+        shlex.split(raw or "", posix=False)
+        tokens = _normalized_cli_args(raw)
+        for index, token in enumerate(tokens):
+            name, separator, value = token.partition("=")
+            for full, minimum in _H3_REFERENCE_TIMING_OPTION_PREFIXES[route].items():
+                if len(name) >= len(minimum) and full.startswith(name):
+                    tokens[index] = full + separator + value
+                    break
+        args, _ = parser.parse_known_args(tokens, namespace=defaults)
+    except (ValueError, argparse.ArgumentError) as exc:
+        return fps, stride, str(exc)
+    return args.reference_video_fps, args.h3_reference_video_stride_rope, None
+
+
 def _accelerate_num_processes(raw: str | None) -> int | None:
     args = _split_cli_args(raw)
     for index, arg in enumerate(args):
@@ -1037,6 +1070,23 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
                 )
             )
     if t.model_type == "minimax_h3":
+        reference_fps, reference_stride, timing_error = _h3_reference_timing_extra_args(
+            t.extra_args, t.reference_video_fps, t.h3_reference_video_stride_rope, route="training"
+        )
+        if timing_error:
+            errors.append(
+                _make_issue("error", "training.extra_args", f"Invalid reference timing arguments: {timing_error}", page="training")
+            )
+        if not math.isfinite(reference_fps) or reference_fps < 0 or (reference_stride and reference_fps == 0):
+            errors.append(
+                _make_issue(
+                    "error",
+                    "training.reference_video_fps",
+                    "Reference FPS must be finite and non-negative, and positive with source-time RoPE.",
+                    label="Reference Video FPS",
+                    page="training",
+                )
+            )
         if (
             any(entry.fp_1f_clean_indices is not None for entry in (*config.dataset.datasets, *config.dataset.validation_datasets))
             and not t.h3_one_frame
@@ -5340,6 +5390,25 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     if i.model_type == "minimax_h3":
+        reference_fps, reference_stride, timing_error = _h3_reference_timing_extra_args(
+            i.extra_args, i.h3_reference_video_fps, i.h3_reference_video_stride_rope, route="inference"
+        )
+        if timing_error:
+            errors.append(
+                _make_issue(
+                    "error", "inference.extra_args", f"Invalid reference timing arguments: {timing_error}", page="inference"
+                )
+            )
+        if not math.isfinite(reference_fps) or reference_fps < 0 or (reference_stride and reference_fps == 0):
+            errors.append(
+                _make_issue(
+                    "error",
+                    "inference.h3_reference_video_fps",
+                    "Reference FPS must be finite and non-negative, and positive with source-time RoPE.",
+                    label="Reference Video FPS",
+                    page="inference",
+                )
+            )
         if not _has_text(i.h3_model):
             errors.append(
                 _make_issue(

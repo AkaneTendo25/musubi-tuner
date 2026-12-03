@@ -67,6 +67,10 @@
 		updateSection('training', `reference_video_${key}`, value);
 		updateSection('inference', `h3_reference_video_${key}`, value);
 	}
+	function updateH3ReferenceVideoStride(value) {
+		updateSection('training', 'h3_reference_video_stride_rope', value);
+		updateSection('inference', 'h3_reference_video_stride_rope', value);
+	}
 
 	let s = $derived($projectConfig?.inference || {});
 	let textQuantInherit = $derived(s.h3_text_encoder_quantization_inherit ?? ((s.h3_text_encoder_quantization || 'none') === 'none'));
@@ -327,6 +331,10 @@
 							<div class="grid grid-cols-2 gap-2">
 								<FormField type="number" fieldPath="inference.h3_reference_video_short_edge" value={s.h3_reference_video_short_edge ?? 768} oninput={(e) => updateH3ReferenceVideoSizing('short_edge', Number(e.target.value || 768))} min={16} step={16} tooltip="Shared reference-video short edge. Match the LoRA training cache." />
 								<FormField type="number" fieldPath="inference.h3_reference_video_max_pixels" value={s.h3_reference_video_max_pixels ?? 1032192} oninput={(e) => updateH3ReferenceVideoSizing('max_pixels', Number(e.target.value || 1032192))} min={256} step={256} tooltip="Shared maximum pixels per reference-video frame." />
+							</div>
+							<div class="grid grid-cols-2 gap-2">
+								<FormField type="number" fieldPath="inference.h3_reference_video_fps" value={s.h3_reference_video_fps ?? 0} oninput={(e) => updateH3ReferenceVideoSizing('fps', Number(e.target.value))} min={0} step="0.1" tooltip="Reference video samples per source second; 0 uses legacy truncation. Shared with caching and training." />
+								<FormToggle label="Reference source-time RoPE" fieldPath="inference.h3_reference_video_stride_rope" checked={s.h3_reference_video_stride_rope ?? false} onchange={(e) => updateH3ReferenceVideoStride(e.target.checked)} tooltip="Space sampled video reference positions on the source timeline. Match the training setting." />
 							</div>
 							<div class="grid grid-cols-2 gap-x-4 gap-y-1">
 								<FormToggle label="Scaled FP8 base" fieldPath="inference.fp8_base" checked={s.fp8_base ?? false} onchange={(e) => { update('fp8_base', e.target.checked); if (e.target.checked) update('h3_int8_convrot_base', false); }} tooltip="Quantize H3 transformer blocks to scaled FP8" />

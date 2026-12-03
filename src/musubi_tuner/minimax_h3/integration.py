@@ -66,6 +66,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_REFERENCE_VIDEO_MAX_PIXELS_KEY,
     H3_REFERENCE_VIDEO_ROWS_KEY,
     H3_REFERENCE_VIDEO_SHAPES_KEY,
+    H3_REFERENCE_VIDEO_SOURCE_FPS_KEY,
     H3_REFERENCE_VIDEO_SHORT_EDGE_KEY,
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
@@ -132,6 +133,7 @@ from musubi_tuner.minimax_h3.references import (
     H3PreparedReference,
     H3ReferenceKind,
     prepare_references,
+    reference_video_rope_stride,
     trim_reference_frames,
 )
 from musubi_tuner.minimax_h3.request import H3GenerationRequest, ReferenceKind, ReferenceRole
@@ -232,6 +234,20 @@ def warn_target_slot_metadata(path: Path, request: H3GenerationRequest) -> list[
     trained_route = metadata.get("ss_h3_reference_route", "dual")
     if trained_route != request.reference_route:
         warnings.append(f"reference route {trained_route}, inference uses {request.reference_route}")
+    if any(ref.kind is ReferenceKind.VIDEO and ref.role is ReferenceRole.REFERENCE for ref in request.references):
+        trained_stride = metadata.get("ss_h3_reference_video_stride_rope", "False").lower() in {"true", "1", "yes"}
+        if trained_stride != request.reference_video_stride_rope:
+            warnings.append(
+                f"reference-video source-time RoPE {trained_stride}, inference uses {request.reference_video_stride_rope}"
+            )
+        trained_fps = metadata.get("ss_h3_reference_video_fps")
+        if trained_fps is not None:
+            try:
+                fps_differs = float(trained_fps) != request.reference_video_fps
+            except ValueError:
+                fps_differs = True
+            if fps_differs:
+                warnings.append(f"reference-video FPS {trained_fps}, inference uses {request.reference_video_fps}")
     no_slots = "no target slots"
     trained_layouts = [layout for layout in metadata.get("ss_h3_target_indices", "").split(",") if layout]
     trained_counts = {count for count in metadata.get("ss_h3_target_slots", "").split(",") if count}
@@ -734,7 +750,7 @@ class _NativeGenerator:
             for reference in request.references
             if reference.role is ReferenceRole.REFERENCE
         )
-        return prepare_references(
+        prepared = prepare_references(
             SimpleNamespace(
                 h3_media_assets=assets,
                 frame_count=request.temporal_shape.frame_count,
@@ -745,7 +761,13 @@ class _NativeGenerator:
             self.reference_image_max_pixels,
             self.reference_video_short_edge,
             self.reference_video_max_pixels,
+            **({"video_sample_fps": request.reference_video_fps} if request.reference_video_fps else {}),
         )
+        if request.reference_video_stride_rope:
+            for reference in prepared:
+                if reference.kind is H3ReferenceKind.VIDEO and not reference.aligned_to_target:
+                    reference_video_rope_stride(reference.sample_fps, reference.source_fps)
+        return prepared
 
     def _prepare_guides(self, request: H3GenerationRequest, height: int, width: int):
         """Decode request guides and place visual spans on the target canvas."""
@@ -1050,6 +1072,7 @@ class _NativeGenerator:
                         self.audio_vae,
                         prepared_references,
                         self.device,
+                        **({"video_stride_rope": True} if request.reference_video_stride_rope else {}),
                     ),
                     metrics,
                 )
@@ -1085,7 +1108,13 @@ class _NativeGenerator:
                 first_pass_kwargs["references"] = (
                     self._measure(
                         "first_pass_reference_encoding",
-                        lambda: encode_reference_media(self.video_vae, self.audio_vae, small, self.device),
+                        lambda: encode_reference_media(
+                            self.video_vae,
+                            self.audio_vae,
+                            small,
+                            self.device,
+                            **({"video_stride_rope": True} if request.reference_video_stride_rope else {}),
+                        ),
                         metrics,
                     )
                     if small and dit_rows_kept
@@ -1380,6 +1409,7 @@ def create_training_backend(
     reference_video_fps: float = REFERENCE_VIDEO_FPS,
     text_visual_max_pixels: int = 0,
     max_caption_tokens: int = 0,
+    reference_video_stride_rope: bool = False,
 ):
     """Load the selected released transformer and adapt its training forward to Musubi."""
     if dtype != "bfloat16":
@@ -1423,6 +1453,7 @@ def create_training_backend(
         reference_video_fps,
         text_visual_max_pixels,
         max_caption_tokens,
+        reference_video_stride_rope,
     )
 
 
@@ -1541,6 +1572,7 @@ class _NativeTrainingBackend:
         reference_video_fps: float = REFERENCE_VIDEO_FPS,
         text_visual_max_pixels: int = 0,
         max_caption_tokens: int = 0,
+        reference_video_stride_rope: bool = False,
     ):
         self.transformer = transformer
         self.mode = mode
@@ -1551,6 +1583,9 @@ class _NativeTrainingBackend:
         self.reference_video_short_edge = reference_video_short_edge
         self.reference_video_max_pixels = reference_video_max_pixels
         self.reference_video_fps = reference_video_fps
+        self.reference_video_stride_rope = reference_video_stride_rope
+        if reference_video_stride_rope and not reference_video_fps:
+            raise ValueError("H3 reference-video stride RoPE requires a positive --reference_video_fps")
         self.text_visual_max_pixels = text_visual_max_pixels
         # One warning per run: keyframe anchors and cached keyframe visuals are
         # independent, so a divergence is reported once and never repeated.
@@ -2682,6 +2717,7 @@ class _NativeTrainingBackend:
         video_shapes_key = f"{H3_REFERENCE_VIDEO_SHAPES_KEY}{suffix}"
         audio_lengths_key = f"{H3_REFERENCE_AUDIO_LENGTHS_KEY}{suffix}"
         aligned_key = f"{H3_REFERENCE_ALIGNED_KEY}{suffix}"
+        source_fps_key = f"{H3_REFERENCE_VIDEO_SOURCE_FPS_KEY}{suffix}"
         video_rows_key = f"{H3_REFERENCE_VIDEO_ROWS_KEY}{suffix}"
         audio_rows_key = f"{H3_REFERENCE_AUDIO_ROWS_KEY}{suffix}"
         reference_keys = {kinds_key, video_shapes_key, audio_lengths_key, video_rows_key, audio_rows_key}
@@ -2715,6 +2751,20 @@ class _NativeTrainingBackend:
         shape_values = video_shapes.detach().cpu().tolist()
         audio_length_values = audio_lengths.detach().cpu().tolist()
         aligned_values = aligned.detach().cpu().tolist()
+        strides = [1.0] * len(kind_values)
+        use_stride = getattr(self, "reference_video_stride_rope", False) and reference_modality != "audio"
+        strided_indices = [
+            i for i, (kind, is_aligned) in enumerate(zip(kind_values, aligned_values)) if kind == 1 and not is_aligned
+        ]
+        if use_stride and strided_indices:
+            if source_fps_key not in batch:
+                raise ValueError("H3 reference-video stride RoPE requires source fps metadata; re-cache reference latents")
+            source_rates = self._one_conditioning_item(batch, source_fps_key, expected_ndim=1)
+            if source_rates.shape != kinds.shape:
+                raise ValueError("H3 Ref2VA cache has inconsistent reference source fps metadata")
+            rates = source_rates.detach().cpu().tolist()
+            for index in strided_indices:
+                strides[index] = reference_video_rope_stride(self.reference_video_fps, float(rates[index]))
         references = tuple(
             MiniMaxH3ReferenceGeometry(
                 kind=int(kind),
@@ -2723,8 +2773,11 @@ class _NativeTrainingBackend:
                 latent_width=int(shape[2]),
                 num_audio_latents=int(audio_length),
                 aligned_to_target=bool(is_aligned),
+                video_time_stride=stride,
             )
-            for kind, shape, audio_length, is_aligned in zip(kind_values, shape_values, audio_length_values, aligned_values)
+            for kind, shape, audio_length, is_aligned, stride in zip(
+                kind_values, shape_values, audio_length_values, aligned_values, strides
+            )
         )
         expected_video_rows = sum(reference.num_video_rows(patch_size) for reference in references)
         expected_audio_rows = sum(reference.num_audio_rows for reference in references)
@@ -2758,6 +2811,7 @@ class _NativeTrainingBackend:
                                 latent_width=reference.latent_width,
                                 num_audio_latents=0,
                                 aligned_to_target=reference.aligned_to_target,
+                                video_time_stride=reference.video_time_stride,
                             )
                         )
                         selected_video_rows.append(video_chunk)
@@ -3002,9 +3056,11 @@ class _NativeLatentEncoder:
         audio_lengths: list[int] = []
         kinds: list[int] = []
         aligned: list[bool] = []
+        source_rates: list[float] = []
         for ref_index, reference in enumerate(references):
             kinds.append(int(reference.kind))
             aligned.append(bool(reference.aligned_to_target))
+            source_rates.append(float(reference.source_fps or 0.0))
             latent = None
             if pooled_video is not None and ref_index in pooled_video:
                 latent = pooled_video[ref_index]
@@ -3054,6 +3110,8 @@ class _NativeLatentEncoder:
         }
         if any(aligned):
             tensors[f"varlen_{H3_REFERENCE_ALIGNED_KEY}{suffix}_bool"] = torch.tensor(aligned, dtype=torch.bool)
+        if self.reference_video_fps and any(kind == int(H3ReferenceKind.VIDEO) for kind in kinds):
+            tensors[f"varlen_{H3_REFERENCE_VIDEO_SOURCE_FPS_KEY}{suffix}_float64"] = torch.tensor(source_rates, dtype=torch.float64)
         if any(reference.kind is H3ReferenceKind.VIDEO for reference in references):
             tensors[H3_REFERENCE_TEMPORAL_CONTRACT_KEY] = torch.tensor(H3_REFERENCE_TEMPORAL_CONTRACT_VERSION, dtype=torch.long)
         return tensors

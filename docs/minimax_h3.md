@@ -334,7 +334,7 @@ python minimax_h3_cache_latents.py \
   --skip_existing
 ```
 
-The VAE encodes both targets and DiT-side references. Keep `--audio_vae` if a target or reference has audio. Keep `--vae` even for an audio-only target when it has an image or video reference. Reference-video sizing options change cache identity. Pass the same `--reference_video_short_edge` and `--reference_video_max_pixels` values to both cache commands, training, and inference. Pass the same `--reference_video_fps` value to both cache commands and training; inference has no `--reference_video_fps` option.
+The VAE encodes both targets and DiT-side references. Keep `--audio_vae` if a target or reference has audio. Keep `--vae` even for an audio-only target when it has an image or video reference. Reference-video sizing options change cache identity. Pass the same `--reference_video_short_edge`, `--reference_video_max_pixels`, and `--reference_video_fps` values to both cache commands, training, and inference.
 
 ### Cache Ref2VA text embeddings
 
@@ -403,7 +403,8 @@ python minimax_h3_generate_video.py \
 | `--reference_image_max_pixels` | Optional pixel-area cap in `target_area` mode; `0` uses the target output area. |
 | `--reference_video_short_edge` | Reference-video short edge (default 768, minimum 32). Lower values reduce Ref2VA reference rows, speed cost, and VRAM. |
 | `--reference_video_max_pixels` | Maximum pixels per reference-video frame after aspect-preserving resize (default 768×1344, minimum 1024). The cap is enforced on the final 32-aligned dimensions, so extreme aspect ratios are downscaled rather than rounded back over it. |
-| `--reference_video_fps` | Caching and training only; no inference flag. Subsample every reference video to this many frames per **source** second so the whole clip conditions the model instead of only its opening span. `0` (default) truncates the reference to the target's frame count. Frame `k` is source frame `round(k × source_fps / F)`, and the result is snapped to the nearest legal reference length (`1` or `17n+5`) that still fits the target's frame budget, truncating or padding with the final frame to reach it. The subsampled reference video spans the whole clip while its paired soundtrack still covers only the clip's opening span. |
+| `--reference_video_fps` | Subsample every reference video to this many frames per **source** second so the clip conditions the model beyond only its opening span. `0` (default) truncates the reference to the target's frame count. Frame `k` is source frame `floor(k × source_fps / F + 0.5)`, and the result is snapped to the nearest legal reference length (`1` or `17n+5`) within the target's frame budget, truncating or padding with the final frame to reach it. The paired soundtrack still covers only the clip's opening span. Match this value at both cache stages, training, and inference. |
+| `--h3_reference_video_stride_rope` | Optional in training and inference; match the setting used by the adapter. Space reference-video positions by `24 / min(reference_video_fps, source_fps)`, preserving audio and target cadence. Requires positive FPS. Older nonzero-FPS latent caches lack source-rate metadata and must be rebuilt before enabling it; leaving it off preserves their original contiguous RoPE geometry. |
 | `--lora_weight` / `--lora_multiplier` | Attach saved adapters. ComfyUI key names are converted; incompatible module keys are rejected. |
 | `--compile_backend` / `--compile_mode` | Inference compiler backend and mode when `--compile` is enabled. Defaults are `inductor` and `max-autotune-no-cudagraphs`. |
 | `--compile_dynamic` / `--compile_cache_size_limit` | Set dynamic-shape handling (`true`, `false`, or `auto`) and the Dynamo graph cache limit. |
@@ -418,8 +419,14 @@ python minimax_h3_generate_video.py \
 
 The `--reference_video_*` values enter the cache identity: pass the same value to `minimax_h3_cache_latents`,
 `minimax_h3_cache_text_encoder_outputs` and training, and re-cache both stages when one changes. The sizing values
-(`--reference_image_short_edge` and the max-pixel caps) must match at inference too; `--reference_video_fps` has no
-inference flag, because a reference supplied at generation time is sampled by the caller.
+(`--reference_image_short_edge` and the max-pixel caps) and `--reference_video_fps` must match at inference too. With
+source-time RoPE, rebuild older latent caches without `--skip_existing` so their reference source rates are recorded;
+the option changes positions, not cached latent values. When the requested FPS exceeds a source's FPS, the Qwen reference
+presentation retains its existing requested-rate timestamps while the optional DiT RoPE uses the source's effective rate.
+Training previews accept image, video, and audio `--ref` media.
+
+Reference-video FPS sampling and source-time RoPE are native H3 options. Stock ComfyUI does not automatically reproduce
+this preprocessing and timing; use native inference for an adapter trained with these settings.
 
 For a conditioned still image, select `--h3_image_mode first` with `--first_frame`, or `first_last` with both endpoint
 images, and use an image extension for `--output`. The default 5-frame grid is decoded through the video VAE and

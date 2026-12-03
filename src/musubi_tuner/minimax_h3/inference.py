@@ -55,7 +55,12 @@ from musubi_tuner.minimax_h3.packing import (
     unpack_audio_tokens,
     unpatchify_video_tokens,
 )
-from musubi_tuner.minimax_h3.references import H3PreparedReference, H3ReferenceKind, trim_reference_frames
+from musubi_tuner.minimax_h3.references import (
+    H3PreparedReference,
+    H3ReferenceKind,
+    reference_video_rope_stride,
+    trim_reference_frames,
+)
 from musubi_tuner.utils.device_utils import clean_memory_on_device
 
 _SHORT_EDGE = 768
@@ -542,10 +547,18 @@ def encode_reference_media(
     audio_vae: Path,
     references: tuple[H3PreparedReference, ...],
     device: torch.device,
+    *,
+    video_stride_rope: bool = False,
 ) -> H3EncodedReferences:
     """Sequentially encode Ref2VA visual and audio payloads without co-resident VAEs."""
     if not references:
         raise ValueError("MiniMax H3 Ref2VA encoding requires at least one reference")
+    strides = [
+        reference_video_rope_stride(ref.sample_fps, ref.source_fps)
+        if video_stride_rope and ref.kind is H3ReferenceKind.VIDEO and not ref.aligned_to_target
+        else 1.0
+        for ref in references
+    ]
     video_shapes: list[tuple[int, int, int] | None] = [None] * len(references)
     video_rows_by_reference: list[torch.Tensor | None] = [None] * len(references)
     audio_lengths = [0] * len(references)
@@ -595,12 +608,13 @@ def encode_reference_media(
     geometries = []
     video_rows = []
     audio_rows = []
-    for reference, video_shape, video_rows_item, audio_length, audio_rows_item in zip(
+    for reference, video_shape, video_rows_item, audio_length, audio_rows_item, stride in zip(
         references,
         video_shapes,
         video_rows_by_reference,
         audio_lengths,
         audio_rows_by_reference,
+        strides,
     ):
         if video_shape is None:
             latent_frames = latent_height = latent_width = 0
@@ -618,6 +632,8 @@ def encode_reference_media(
                 latent_height=latent_height,
                 latent_width=latent_width,
                 num_audio_latents=audio_length,
+                aligned_to_target=reference.aligned_to_target,
+                video_time_stride=stride,
             )
         )
     return H3EncodedReferences(

@@ -61,6 +61,7 @@ class H3PreparedReference:
     # the Qwen presentation needs it to label the frames with real source times.
     sample_fps: float = float(VIDEO_FPS)
     aligned_to_target: bool = False
+    source_fps: float | None = None
 
     @property
     def has_audio(self) -> bool:
@@ -204,6 +205,18 @@ def validate_reference_video_fps(sample_fps: float) -> float:
     if not math.isfinite(value) or value < 0:
         raise ValueError(f"H3 reference video fps must be a finite non-negative rate (0 disables), got {sample_fps}")
     return value
+
+
+def reference_video_rope_stride(sample_fps: float, source_fps: float | None) -> float:
+    """Convert a sampled frame cadence to released 24-fps RoPE frame units."""
+    sample_fps = validate_reference_video_fps(sample_fps)
+    if not sample_fps:
+        raise ValueError("H3 reference-video stride RoPE requires a positive --reference_video_fps")
+    if source_fps is None or not math.isfinite(source_fps) or source_fps <= 0:
+        raise ValueError("H3 reference-video stride RoPE requires source fps metadata; re-cache reference latents")
+    # The decoder skips duplicate source indices, so a requested rate above the
+    # source rate produces each source frame exactly once.
+    return VIDEO_FPS / min(sample_fps, source_fps)
 
 
 def resolve_reference_video_size(
@@ -350,7 +363,9 @@ def _prepare_video(
     max_pixels: int,
     sample_fps: float = REFERENCE_VIDEO_FPS,
     aligned_size: tuple[int, int] | None = None,
-) -> np.ndarray:
+    *,
+    with_source_fps: bool = False,
+) -> np.ndarray | tuple[np.ndarray, float]:
     if aligned_size is not None:
         frames, source_fps = _decode_video(asset.path)
         frames = resample_reference_frames(frames, source_fps)
@@ -362,11 +377,11 @@ def _prepare_video(
             frames = np.stack(
                 [np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS)) for frame in frames]
             )
-        return frames
+        return (frames, source_fps) if with_source_fps else frames
     if validate_reference_video_fps(sample_fps):
         # Subsampling conditions on the whole clip, so the decode cannot stop at
         # the target's worth of source frames the way the truncation path does.
-        frames, _ = _decode_video(asset.path, sample_fps=sample_fps)
+        frames, source_fps = _decode_video(asset.path, sample_fps=sample_fps)
         count = land_reference_frame_count(frames.shape[0], target_frames)
         if frames.shape[0] > count:
             frames = frames[:count]
@@ -381,7 +396,7 @@ def _prepare_video(
         frames = np.stack(
             [np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS)) for frame in frames]
         )
-    return frames
+    return (frames, source_fps) if with_source_fps else frames
 
 
 def _prepare_audio(asset: MediaAsset, target_frames: int) -> torch.Tensor | None:
@@ -516,8 +531,14 @@ def prepare_references(
                 if target_size is None or len(target_size) < 2:
                     raise ValueError("aligned H3 video references require the target bucket size")
                 aligned_size = (int(target_size[1]), int(target_size[0]))
+            source_fps = None
             if aligned_size is None:
-                frames = _prepare_video(asset, target_frames, video_short_edge, video_max_pixels, video_sample_fps)
+                if video_sample_fps:
+                    frames, source_fps = _prepare_video(
+                        asset, target_frames, video_short_edge, video_max_pixels, video_sample_fps, with_source_fps=True
+                    )
+                else:
+                    frames = _prepare_video(asset, target_frames, video_short_edge, video_max_pixels, video_sample_fps)
             else:
                 frames = _prepare_video(
                     asset,
@@ -544,6 +565,7 @@ def prepare_references(
                     waveform=_prepare_audio(_reference_audio_asset(asset), frames.shape[0]) if include_audio else None,
                     sample_fps=video_sample_fps or float(VIDEO_FPS),
                     aligned_to_target=aligned,
+                    source_fps=source_fps,
                 )
             )
         else:
@@ -582,6 +604,7 @@ def reference_modality_variant(references: tuple[H3PreparedReference, ...], moda
                         block_timestamps=reference.block_timestamps,
                         sample_fps=reference.sample_fps,
                         aligned_to_target=reference.aligned_to_target,
+                        source_fps=reference.source_fps,
                     )
                 )
         elif reference.kind is H3ReferenceKind.AUDIO:

@@ -31,6 +31,10 @@
 		updateSection('training', `reference_video_${key}`, value);
 		updateSection('inference', `h3_reference_video_${key}`, value);
 	}
+	function updateH3ReferenceVideoStride(value) {
+		updateSection('training', 'h3_reference_video_stride_rope', value);
+		updateSection('inference', 'h3_reference_video_stride_rope', value);
+	}
 	const quantizedBaseModeKeys = [
 		'int8_base',
 		'int8_base_dynamic',
@@ -1504,7 +1508,8 @@
 						<FormField fieldPath="training.h3_lora_targets" value={t.h3_lora_targets || ''} oninput={(e) => update('h3_lora_targets', e.target.value || null)} placeholder="Target patterns" />
 						<FormSelect fieldPath="training.h3_loss_mask_normalization" value={t.h3_loss_mask_normalization || 'weighted'} options={['weighted', 'full']} onchange={(e) => update('h3_loss_mask_normalization', e.target.value)} />
 						<FormField type="number" fieldPath="training.h3_guidance_audio_scale" value={t.h3_guidance_audio_scale ?? ''} oninput={(e) => update('h3_guidance_audio_scale', e.target.value ? Number(e.target.value) : null)} placeholder="Auto" step="0.1" />
-						<FormField type="number" fieldPath="training.reference_video_fps" value={t.reference_video_fps ?? 0} oninput={(e) => update('reference_video_fps', Number(e.target.value))} min={0} step="0.1" />
+						<FormField type="number" fieldPath="training.reference_video_fps" value={t.reference_video_fps ?? 0} oninput={(e) => updateH3ReferenceVideoSizing('fps', Number(e.target.value))} min={0} step="0.1" />
+						<FormToggle label="Reference source-time RoPE" fieldPath="training.h3_reference_video_stride_rope" checked={t.h3_reference_video_stride_rope ?? false} onchange={(e) => updateH3ReferenceVideoStride(e.target.checked)} tooltip="Use source-time positions for subsampled video references; match inference." />
 						<FormField type="number" fieldPath="training.h3_max_caption_tokens" value={t.h3_max_caption_tokens ?? 0} oninput={(e) => update('h3_max_caption_tokens', Number(e.target.value))} min={0} />
 						<FormField type="number" fieldPath="training.h3_qwen_control_dropout_rate" value={t.h3_qwen_control_dropout_rate ?? 0} oninput={(e) => update('h3_qwen_control_dropout_rate', Number(e.target.value))} min={0} max={1} step="0.05" />
 						<FormField type="number" fieldPath="training.h3_profile_steps" value={t.h3_profile_steps ?? 0} oninput={(e) => update('h3_profile_steps', Number(e.target.value))} min={0} />

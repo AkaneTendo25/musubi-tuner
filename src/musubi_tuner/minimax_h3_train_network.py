@@ -74,7 +74,7 @@ from musubi_tuner.minimax_h3.cache import (
 )
 from musubi_tuner.minimax_h3.component_loader import load_audio_vae_decoder, load_video_vae_decoder
 from musubi_tuner.minimax_h3.crepa import H3CREPA, H3CREPAConfig, parse_crepa_config
-from musubi_tuner.minimax_h3.dataset import create_h3_dataset_group
+from musubi_tuner.minimax_h3.dataset import _modality_for_path, create_h3_dataset_group
 from musubi_tuner.minimax_h3.image_training import H3_ONE_FRAME_TARGET_INDICES_KEY
 from musubi_tuner.minimax_h3.one_frame import (
     H3_REFERENCE_ROUTES,
@@ -5267,6 +5267,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # later inside reference_key_suffix() with a different lower bound.
         validate_reference_video_sizing(args.reference_video_short_edge, args.reference_video_max_pixels)
         validate_reference_video_fps(args.reference_video_fps)
+        if getattr(args, "h3_reference_video_stride_rope", False) and not args.reference_video_fps:
+            raise ValueError("H3 reference-video stride RoPE requires a positive --reference_video_fps")
         if args.h3_max_caption_tokens < 0:
             raise ValueError("MiniMax H3 --h3_max_caption_tokens must be non-negative")
         if args.reference_image_size_mode == "short_edge" and args.reference_image_max_pixels:
@@ -6657,7 +6659,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if args.h3_training_mode in ("ref2va", "ref2va_omni"):
                     reference_paths = prompt.get("reference_path")
                     if not isinstance(reference_paths, list) or not reference_paths:
-                        raise ValueError("MiniMax H3 Ref2VA one-frame sample requires at least one --ref image")
+                        raise ValueError("MiniMax H3 Ref2VA sample requires at least one --ref reference")
                     if prompt.get("image_path") or prompt.get("end_image_path") or prompt.get("control_image_path"):
                         raise ValueError("MiniMax H3 Ref2VA sample uses --ref rather than --i/--ei/--ci")
                     if requested_frames != 1 and prompt.get("one_frame") is not None:
@@ -6666,9 +6668,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     if control_indices is not None:
                         raise ValueError("MiniMax H3 Ref2VA one-frame sample does not accept control_index")
                     references = tuple(
-                        MediaAsset(Path(path), MediaModality.IMAGE, "reference", stream_index=index)
+                        MediaAsset(Path(path), _modality_for_path(Path(path)), "reference", stream_index=index)
                         for index, path in enumerate(reference_paths)
                     )
+                    if reference_route != "dual" and any(asset.modality is not MediaModality.IMAGE for asset in references):
+                        raise ValueError("MiniMax H3 nondual reference routes require image-only sample references")
                     item = SimpleNamespace(
                         h3_media_assets=references,
                         frame_count=requested_frames,
@@ -6717,6 +6721,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     raise ValueError("MiniMax H3 nondual FL2VA training samples require image controls")
                 prompt["reference_route"] = reference_route
                 prompt["target_noise_coupling"] = getattr(args, "h3_target_noise_coupling", "independent")
+                prompt["_h3_reference_video_stride_rope"] = bool(getattr(args, "h3_reference_video_stride_rope", False))
                 if args.h3_training_mode in ("ref2va", "ref2va_omni"):
                     prompt["_h3_reserved_reference_time"] = 0.0 if keep_dit else float(len(prompt["_h3_prepared_references"]))
                     if present_images:
@@ -6747,6 +6752,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         Path(args.audio_vae) if args.audio_vae else None,
                         prompt.pop("_h3_prepared_references"),
                         accelerator.device,
+                        **({"video_stride_rope": True} if prompt.get("_h3_reference_video_stride_rope") else {}),
                     )
                     if keep_dit
                     else H3EncodedReferences((), torch.empty(0, 96), torch.empty(0, 32))
@@ -7111,6 +7117,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         reference_video_fps = float(getattr(args, "reference_video_fps", REFERENCE_VIDEO_FPS) or REFERENCE_VIDEO_FPS)
         if reference_video_fps != REFERENCE_VIDEO_FPS:
             backend_kwargs["reference_video_fps"] = reference_video_fps
+        if getattr(args, "h3_reference_video_stride_rope", False):
+            backend_kwargs["reference_video_stride_rope"] = True
         text_visual_max_pixels = int(getattr(args, "h3_text_visual_max_pixels", 0) or 0)
         if text_visual_max_pixels:
             backend_kwargs["text_visual_max_pixels"] = text_visual_max_pixels
@@ -12171,6 +12179,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_reference_video_short_edge": str(args.reference_video_short_edge),
             "ss_h3_reference_video_max_pixels": str(args.reference_video_max_pixels),
             "ss_h3_reference_video_fps": str(args.reference_video_fps),
+            "ss_h3_reference_video_stride_rope": str(bool(getattr(args, "h3_reference_video_stride_rope", False))),
             "ss_h3_text_visual_max_pixels": str(args.h3_text_visual_max_pixels),
             "ss_h3_max_caption_tokens": str(args.h3_max_caption_tokens),
             "ss_h3_extension_video_frames": str(args.h3_extension_video_frames),
@@ -12758,6 +12767,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "reference-video subsampling rate in frames per source second the Ref2VA caches were built with; "
             "0 (default) selects the truncating caches and must equal the value given to both caching stages"
         ),
+    )
+    parser.add_argument(
+        "--h3_reference_video_stride_rope",
+        action="store_true",
+        help="use source-time RoPE for sampled reference videos; requires positive --reference_video_fps and matching cache metadata",
     )
     parser.add_argument(
         "--h3_mask_mode",

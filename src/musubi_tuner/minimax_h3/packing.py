@@ -60,6 +60,7 @@ class MiniMaxH3ReferenceGeometry:
     latent_width: int = 0
     num_audio_latents: int = 0
     aligned_to_target: bool = False
+    video_time_stride: float = 1.0
 
     def num_video_rows(self, patch_size: tuple[int, int, int]) -> int:
         if self.kind == 2:
@@ -253,19 +254,21 @@ def _fill_audio_positions(
     )
 
 
+def _reference_time_span(reference: MiniMaxH3ReferenceGeometry) -> float:
+    if reference.aligned_to_target:
+        return 0.0
+    if reference.kind == 0:
+        return 1.0
+    if reference.kind == 2:
+        return float(reference.num_audio_latents)
+    return max(
+        float(reference.num_audio_latents), _temporal_position_span(reference.num_latent_frames) * reference.video_time_stride
+    )
+
+
 def reference_time_span(references: tuple[MiniMaxH3ReferenceGeometry, ...]) -> float:
     """Rotary time the unaligned references of a Ref2VA sequence occupy before the target."""
-    span = 0.0
-    for reference in references:
-        if reference.aligned_to_target:
-            continue
-        if reference.kind == 0:
-            span += 1.0
-        elif reference.kind == 2:
-            span += float(reference.num_audio_latents)
-        else:
-            span += max(float(reference.num_audio_latents), _temporal_position_span(reference.num_latent_frames))
-    return span
+    return sum((_reference_time_span(reference) for reference in references), 0.0)
 
 
 def _one_frame_slot_placement(
@@ -555,6 +558,10 @@ def build_ref2va_packed_sequence(
             raise ValueError(f"invalid H3 visual reference geometry: {reference}")
         if reference.num_audio_latents < 0:
             raise ValueError(f"invalid H3 audio reference geometry: {reference}")
+        if not math.isfinite(reference.video_time_stride) or reference.video_time_stride <= 0:
+            raise ValueError("H3 reference video time stride must be finite and positive")
+        if reference.video_time_stride != 1.0 and (reference.kind != 1 or reference.aligned_to_target):
+            raise ValueError("H3 reference video time stride applies only to unaligned video references")
         if reference.aligned_to_target:
             if reference.kind != 1:
                 raise ValueError("only H3 video references can be aligned to the target timeline")
@@ -666,15 +673,8 @@ def build_ref2va_packed_sequence(
     cursor = num_text_rows
     rotary_time = float(num_text_rows)
     for reference in references:
-        if reference.aligned_to_target:
-            continue
-        if reference.kind == 0:
-            rotary_time += 1.0
-        elif reference.kind == 2:
-            rotary_time += float(reference.num_audio_latents)
-        else:
-            rotary_time += max(float(reference.num_audio_latents), _temporal_position_span(reference.num_latent_frames))
-    if reserved_reference_time < 0:
+        rotary_time += _reference_time_span(reference)
+    if not math.isfinite(reserved_reference_time) or reserved_reference_time < 0:
         raise ValueError("H3 reserved reference time must be non-negative")
     target_time = rotary_time + float(reserved_reference_time)
     if one_frame_target_index is not None:
@@ -729,10 +729,14 @@ def build_ref2va_packed_sequence(
             _fill_audio_positions(position_ids, audio_rows, reference.num_audio_latents, rotary_time, width_grid)
             reference_time = target_time if reference.aligned_to_target else rotary_time
             frame_time = _temporal_position_grid(reference.num_latent_frames, reference_time)
+            if reference.video_time_stride != 1.0:
+                frame_time = (
+                    reference_time + _temporal_position_grid(reference.num_latent_frames, 0.0) * reference.video_time_stride
+                )
             position_ids[video_rows, 0] = frame_time.repeat_interleave(frame_grid.shape[0])
             position_ids[video_rows, 1:] = frame_grid.repeat(reference.num_latent_frames, 1)
             if not reference.aligned_to_target:
-                rotary_time += max(float(reference.num_audio_latents), _temporal_position_span(reference.num_latent_frames))
+                rotary_time += _reference_time_span(reference)
 
     target_frame_time = slot_times if slot_times is not None else _temporal_position_grid(num_latent_frames, target_time)
     for guide in all_guides:
