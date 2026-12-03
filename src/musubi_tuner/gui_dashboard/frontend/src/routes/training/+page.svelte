@@ -73,6 +73,7 @@
 	const optimizerOptions = [
 		'Automagic3',
 		'CAdamW',
+		'AdamWCWD',
 		'adamw8bit',
 		'adamw',
 		'adafactor',

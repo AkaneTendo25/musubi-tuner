@@ -322,6 +322,13 @@ class NetworkTrainer:
             optimizer_class = CAdamW
             optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
 
+        elif optimizer_type in {"adamwcwd", "adamw_cwd", "adamw-cwd"}:
+            from musubi_tuner.optimizers import AdamWCWD
+
+            logger.info(f"use AdamWCWD optimizer | {optimizer_kwargs}")
+            optimizer_class = AdamWCWD
+            optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
+
         elif optimizer_type in {"adamw_optimi", "stableadamw_optimi"}:
             # optimi's fused/foreach AdamW is typically faster than both the
             # torch default and bitsandbytes at LoRA scale; the stable variant

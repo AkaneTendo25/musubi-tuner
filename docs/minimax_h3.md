@@ -811,6 +811,11 @@ moments and decoupled weight decay remain unmasked. Defaults match PyTorch AdamW
 `weight_decay=0.01`), and can be overridden with `--optimizer_args`. This is a regular, non-fused optimizer and keeps
 two Adam moment tensors in the parameter dtype. Use the same optimizer when resuming its saved state.
 
+`--optimizer_type AdamWCWD` is a separate AdamW option with [cautious weight decay](https://arxiv.org/abs/2510.12402):
+it applies decay only where the pre-step parameter and Adam update direction agree or either is zero. The Adam update
+and moments are unchanged. It has the same defaults and non-fused implementation limits as `CAdamW` above; set
+`weight_decay=0` in `--optimizer_args` to disable decay. Resume with the same optimizer selection.
+
 ### LoRA targets
 
 Without target-selection options, adapters target attention and feed-forward projections; norms and timestep/modality
