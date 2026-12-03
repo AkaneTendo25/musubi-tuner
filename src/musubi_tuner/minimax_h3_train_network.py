@@ -2845,7 +2845,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             and args.dim_from_weights
             and args.network_module in ("networks.lora_minimax_h3", "musubi_tuner.networks.lora_minimax_h3")
         ):
-            net_kwargs = dict(arg.split("=") for arg in (args.network_args or []))
+            net_kwargs = dict(arg.split("=", 1) for arg in (args.network_args or []))
             ratio = net_kwargs.get("loraplus_lr_ratio")
             if ratio is not None:
                 network.set_loraplus_lr_ratio(float(ratio))
