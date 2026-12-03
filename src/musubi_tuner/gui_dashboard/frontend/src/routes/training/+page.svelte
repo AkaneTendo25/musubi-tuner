@@ -72,6 +72,7 @@
 	// Common optimizer presets
 	const optimizerOptions = [
 		'Automagic3',
+		'CAdamW',
 		'adamw8bit',
 		'adamw',
 		'adafactor',

@@ -805,6 +805,12 @@ It adapts the rate itself, so `--learning_rate` is a starting
 point and schedulers, warmup and decay are ignored; the adapted rate stays within two decades of it unless `min_lr`/`max_lr` are
 passed in `--optimizer_args`. Weight decay defaults to `1e-4`. State costs about one byte per parameter.
 
+For LoRA, `--optimizer_type CAdamW` selects [Cautious AdamW](https://arxiv.org/abs/2411.16085). It applies an
+agreement mask between each tensor's current gradient and Adam momentum, normalized by the active fraction; the Adam
+moments and decoupled weight decay remain unmasked. Defaults match PyTorch AdamW (`betas=(0.9,0.999)`, `eps=1e-8`,
+`weight_decay=0.01`), and can be overridden with `--optimizer_args`. This is a regular, non-fused optimizer and keeps
+two Adam moment tensors in the parameter dtype. Use the same optimizer when resuming its saved state.
+
 ### LoRA targets
 
 Without target-selection options, adapters target attention and feed-forward projections; norms and timestep/modality
