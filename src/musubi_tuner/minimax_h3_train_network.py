@@ -5522,6 +5522,19 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if enabled == 0:
                 raise RuntimeError("--h3_lora_fused_bf16 found no LoRA modules to fuse")
             logger.info("--h3_lora_fused_bf16: addmm-epilogue LoRA path enabled on %d modules", enabled)
+        if getattr(args, "h3_lora_owned_2d", False):
+            unwrapped_network = accelerator.unwrap_model(network)
+            if getattr(unwrapped_network, "sds_enabled", False):
+                raise ValueError("--h3_lora_owned_2d supports standard LoRA, not SDS-LoRA")
+            enabled = 0
+            if isinstance(unwrapped_network, torch.nn.Module):
+                for module in unwrapped_network.modules():
+                    if hasattr(module, "lora_owned_2d"):
+                        module.lora_owned_2d = True
+                        enabled += 1
+            if enabled == 0:
+                raise RuntimeError("--h3_lora_owned_2d found no standard LoRA modules")
+            logger.info("--h3_lora_owned_2d: owned 2-D LoRA path enabled on %d modules", enabled)
         self._start_h3_profiler(args, accelerator)
 
     def _start_h3_profiler(self, args, accelerator) -> None:
@@ -12067,6 +12080,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_fused_swiglu": str(args.h3_fused_swiglu),
             "ss_h3_fused_elementwise": str(getattr(args, "h3_fused_elementwise", False)),
             "ss_h3_lora_fused_bf16": str(bool(getattr(args, "h3_lora_fused_bf16", False))),
+            "ss_h3_lora_owned_2d": str(bool(getattr(args, "h3_lora_owned_2d", False))),
             "ss_h3_compile_attention": str(getattr(args, "h3_compile_attention", "inline")),
             "ss_h3_swiglu_chunk_rows": str(args.h3_swiglu_chunk_rows),
             "ss_h3_int8_attention": args.h3_int8_attention,
@@ -13638,6 +13652,14 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "fold the LoRA delta add into the base Linear's cuBLAS GEMM epilogue (addmm) on bf16 layers; "
             "falls back to the unfused path for dropout/split_dims/bias/quantized or non-bf16 modules and "
             "inside torch.compile regions"
+        ),
+    )
+    parser.add_argument(
+        "--h3_lora_owned_2d",
+        action="store_true",
+        help=(
+            "use an owned 2-D up-projection output for eligible unit-scale standard LoRA; "
+            "supports fresh and weight-restored adapters and falls back on unsupported calls"
         ),
     )
     parser.add_argument(

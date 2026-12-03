@@ -219,6 +219,8 @@ class LoRAModule(torch.nn.Module):
         self.fused_scale_add = False
         # Opt in to the addmm-epilogue fused bf16 path (--h3_lora_fused_bf16).
         self.lora_fused_bf16 = False
+        # H3-only opt-in: make the unit-scale up projection an owned 2-D output.
+        self.lora_owned_2d = False
 
     def _down_modules(self):
         return [self.lora_down] if self.split_dims is None else list(self.lora_down)
@@ -340,6 +342,14 @@ class LoRAModule(torch.nn.Module):
         self.org_module.forward = self.forward
         del self.org_module
 
+    def _owned_2d_up_add(self, lx, org_forwarded):
+        delta = self.lora_up(lx.view(-1, lx.shape[-1]))
+        if delta.dtype == org_forwarded.dtype and delta._base is None:
+            delta.add_(org_forwarded.view(-1, org_forwarded.shape[-1]))
+            return delta.view(org_forwarded.shape)
+        delta = delta.view(org_forwarded.shape)
+        return self._match_org_dtype(self._fuse_delta(org_forwarded, delta, self.scale), org_forwarded)
+
     def forward(self, x):
         if not self.enabled:
             return self.org_forward(x)
@@ -420,7 +430,46 @@ class LoRAModule(torch.nn.Module):
             else:
                 scale = self.scale
 
-            lx = self.lora_up(lx)
+            # A 3-D Linear result is a view, so mutating it introduces CopySlices in
+            # backward. Project flattened rows instead and reshape only after the add.
+            # Hooks must still observe the original 3-D Linear call and output.
+            up = self.lora_up
+            module_hooks = torch.nn.modules.module
+            if (
+                self.lora_owned_2d
+                and not torch.compiler.is_compiling()
+                and self.multiplier == 1.0
+                and scale == 1.0
+                and self.dropout is None
+                and self.rank_dropout is None
+                and self.module_dropout is None
+                and self.nora == "off"
+                and type(up) is torch.nn.Linear
+                and getattr(up.forward, "__func__", None) is torch.nn.Linear.forward
+                and up.bias is None
+                and not up._forward_pre_hooks
+                and not up._forward_hooks
+                and not up._backward_pre_hooks
+                and not up._backward_hooks
+                and not module_hooks._global_forward_pre_hooks
+                and not module_hooks._global_forward_hooks
+                and not module_hooks._global_backward_pre_hooks
+                and not module_hooks._global_backward_hooks
+                and x.ndim == 3
+                and x.is_contiguous()
+                and lx.ndim == 3
+                and lx.is_contiguous()
+                and org_forwarded.ndim == 3
+                and org_forwarded.is_contiguous()
+                and org_forwarded.shape[:-1] == lx.shape[:-1]
+                and org_forwarded.shape[-1] == up.out_features
+                and org_forwarded.shape[-1] > 0
+                and org_forwarded.dtype == lx.dtype
+            ):
+                with _profile_scope("h3.lora.owned_2d_up"):
+                    return self._owned_2d_up_add(lx, org_forwarded)
+
+            lx = up(lx)
 
             # Add in the (possibly higher-precision) delta dtype, then round the sum once.
             return self._match_org_dtype(self._fuse_delta(org_forwarded, lx, scale), org_forwarded)
