@@ -2,17 +2,6 @@
 
 LoRA training and inference for MiniMax H3, a 50-block transformer that generates video and stereo audio jointly.
 
-> [!WARNING]
-> **Custom conditioning is not supported by stock ComfyUI inference.** Arbitrary timed one-frame controls/targets,
-> joint image slots, shared slot noise, non-default `--h3_reference_route` layouts and learned contexts combined with
-> multimodal Qwen conditioning require this trainer's inference implementation. Loading the weights alone into stock
-> ComfyUI does not reproduce these layouts. Use `minimax_h3_generate_video.py` or the training-time sampling path
-> described below, with matching layout, route and noise settings. These are experimental features: implementation
-> support does not establish a quality improvement.
->
-> Ordinary FL2VA first/last endpoints, Ref2VA references and same-resolution aligned/timeline guides remain expressible
-> with stock H3 nodes. The custom layout warning does not apply to those ordinary paths.
-
 
 Media contract: 24 fps video on the `17k+5` frame grid, 24-channel latents at spatial compression 16 with a `(1, 2, 2)` patch;
 32 kHz stereo audio, 32-channel latents at 40 latent frames per second; video and audio flow shifts 12.0 and 3.0.
@@ -23,6 +12,7 @@ Two released transformers, with different conditioning contracts:
 | --- | --- |
 | **FL2VA** | text-to-video, first-frame I2V, first+last keyframes, last-frame L2V, video-only, audio-only, still images |
 | **Ref2VA** | arbitrary image, video, and audio references |
+
 
 ## Contents
 
@@ -40,6 +30,9 @@ Two released transformers, with different conditioning contracts:
   - [Cache Ref2VA latents](#cache-ref2va-latents)
   - [Cache Ref2VA text embeddings](#cache-ref2va-text-embeddings)
   - [Start Ref2VA training](#start-ref2va-training)
+- [Inference](#inference)
+  - [Use a learned context](#use-a-learned-context)
+  - [FL2VA sampling methods and schedules](#fl2va-sampling-methods-and-schedules)
 - [Dataset](#dataset)
   - [External aligned video guides](#external-aligned-video-guides)
   - [Qwen control visuals](#qwen-control-visuals)
@@ -48,40 +41,29 @@ Two released transformers, with different conditioning contracts:
   - [Reference and target matrix](#reference-and-target-matrix)
 - [Pre-caching](#pre-caching)
 - [Training](#training)
-  - [Start LoRA training](#start-lora-training)
   - [Optimizers](#optimizers)
   - [LoRA targets](#lora-targets)
+  - [SDS-LoRA](#sds-lora)
   - [Key options](#key-options)
   - [Saving and resuming](#saving-and-resuming)
   - [Memory and speed](#memory-and-speed)
   - [Training modes](#training-modes)
   - [Auxiliary objectives](#auxiliary-objectives)
-    - [Differential Output Preservation](#differential-output-preservation)
-    - [CREPA](#crepa)
   - [Validation](#validation)
   - [Sampling during training](#sampling-during-training)
   - [Diagnostics](#diagnostics)
   - [Train a learned context](#train-a-learned-context)
-    - [Without an existing dataset](#without-an-existing-dataset)
-    - [With an existing dataset](#with-an-existing-dataset)
-    - [Train](#train)
   - [Train a slider LoRA](#train-a-slider-lora)
-  - [Full-parameter BF16 training](#full-parameter-bf16-training)
+  - [VA-Judger LoRA post-training](#va-judger-lora-post-training)
+- [Full-parameter BF16 training](#full-parameter-bf16-training)
+  - [Full-parameter BF16 speed stack chooser](#full-parameter-bf16-speed-stack-chooser)
+  - [Full-FT constraints and incompatibilities](#full-ft-constraints-and-incompatibilities)
 - [Training a guidance-distilled model](#training-a-guidance-distilled-model)
   - [Recommended: training adapter](#recommended-training-adapter)
+  - [Training a guidance-restoring adapter](#training-a-guidance-restoring-adapter)
   - [Experimental alternatives](#experimental-alternatives)
-    - [Plain LoRA](#plain-lora)
-    - [Teacher matching](#teacher-matching)
-    - [Contrastive guidance loss](#contrastive-guidance-loss)
-    - [Frozen-null target with the null anchor](#frozen-null-target-with-the-null-anchor)
-    - [Rollout supervision](#rollout-supervision)
-    - [Field length floor](#field-length-floor)
-    - [NAFP: Null-Anchored Field Preservation](#nafp-null-anchored-field-preservation)
-    - [Stability controls](#stability-controls)
   - [Metrics](#metrics)
   - [Experimental recipe examples](#experimental-recipe-examples)
-- [Inference](#inference)
-  - [Use a learned context](#use-a-learned-context)
 - [One-frame images and ordered FL2VA controls](#one-frame-images-and-ordered-fl2va-controls)
   - [One-frame images with several target slots](#one-frame-images-with-several-target-slots)
 - [Training dashboard](#training-dashboard)
@@ -279,6 +261,11 @@ This example uses the optional pre-quantized conditioner from [Model download](#
 
 ### Start FL2VA training
 
+> [!NOTE]
+> MiniMax H3 checkpoints are guidance-distilled. Plain LoRA training without a training adapter
+> removes that amplification and can produce soft, low-contrast results; see
+> [Training a guidance-distilled model](#training-a-guidance-distilled-model).
+
 ```shell
 accelerate launch minimax_h3_train_network.py \
   --dit /models/MiniMax-H3/diffusion_models/minimax_h3_fl2va_bf16.safetensors \
@@ -333,7 +320,7 @@ frame_extraction = "uniform"
 
 For example, `/data/targets/clip.mp4`, `/data/targets/clip.txt`, and `/data/references/clip.png` form one item. Use `source_video_directory` and/or `source_audio_directory` for other reference modalities. Set `source_video_audio_embedded = true` when each source video's own soundtrack is part of the reference, or `source_video_audio_paired = true` when separate video and audio source directories form one synchronized AV reference. See [`ref2va_modality_matrix.toml`](../examples/minimax_h3/ref2va_modality_matrix.toml) for image, video, AV, and audio targets in one config.
 
-Use `--task ref2va` when every record must have references. Use `ref2va_omni` only when records may intentionally have zero references. Audio-only references are supported for training but experimental because released inference requires reference audio to accompany an image or video.
+Use `--task ref2va` when every record must have references. Use `ref2va_omni` only when records may intentionally have zero references. Audio-only references are supported for training, though released inference requires reference audio to accompany an image or video.
 
 ### Cache Ref2VA latents
 
@@ -364,6 +351,11 @@ The memory trade-off stated in [Cache FL2VA text embeddings](#cache-fl2va-text-e
 
 ### Start Ref2VA training
 
+> [!NOTE]
+> MiniMax H3 checkpoints are guidance-distilled. Plain LoRA training without a training adapter
+> removes that amplification and can produce soft, low-contrast results; see
+> [Training a guidance-distilled model](#training-a-guidance-distilled-model).
+
 ```shell
 accelerate launch minimax_h3_train_network.py \
   --dit /models/MiniMax-H3/diffusion_models/minimax_h3_ref2va_bf16.safetensors \
@@ -383,6 +375,100 @@ accelerate launch minimax_h3_train_network.py \
 For a `ref2va_omni` text cache, change the trainer option to `--h3_training_mode ref2va_omni`. Ref2VA reference rows lengthen the packed sequence, so it normally needs more activation memory than an otherwise identical FL2VA run. Reduce reference resolution or frame sampling first, then increase block swap if model-weight residency is still the problem; block swapping does not reduce attention activations.
 
 **Next.** Track the run with [Validation](#validation) and, once a checkpoint exists, generate with [Inference](#inference) or use [training previews](#sampling-during-training). [Memory and speed](#memory-and-speed) lists what to reach for when the run does not fit or is too slow.
+
+## Inference
+
+Custom non-default conditioning layouts (see [One-frame images and ordered FL2VA controls](#one-frame-images-and-ordered-fl2va-controls) and [Use a learned context](#use-a-learned-context)) require `minimax_h3_generate_video.py` rather than stock ComfyUI.
+
+```shell
+python minimax_h3_generate_video.py \
+  --model /path/to/minimax_h3_fl2va_bf16.safetensors \
+  --text_encoder /path/to/qwen3vl_32b_minimax_h3_bf16.safetensors \
+  --vae /path/to/minimax_h3_video_vae_fp16.safetensors \
+  --audio_vae /path/to/minimax_h3_audio_vae_fp32.safetensors \
+  --prompt "A traveler walks through a sunlit mountain valley while birds sing." \
+  --duration 5 --ratio 16:9 --steps 20 --seed 42 \
+  --output output.mp4
+```
+
+| Option | Purpose |
+| --- | --- |
+| `--first_frame` / `--last_frame` | Keyframe conditioning at the ends. |
+| `--keyframe INDEX:PATH` | Image guide at an arbitrary latent frame, repeatable; negative indices count from the end. With the Ref2VA checkpoint it may be combined with ordinary image/video/audio references. |
+| `--guide_image PIXEL_FRAME:PATH` / `--guide_video PIXEL_FRAME:PATH` / `--guide_audio PIXEL_FRAME:PATH` | Comfy-style Ref2VA guides on the decoded 24-fps pixel timeline. Repeat them; image/video and audio entries with the same origin form one AV guide. Negative origins count from the end. Videos are cropped to the remaining target and to a valid `17k+5` length (batches shorter than five frames use their first image); audio is cropped to the remaining audio timeline. Ordinary references may be present or omitted. |
+| `--reference_image` / `--reference_video` / `--reference_audio` | Ref2VA references; audio must accompany an image or video. A reference video's own soundtrack is included automatically, so do not also pass it as `--reference_audio`. Requires the Ref2VA checkpoint. |
+| `--reference_image_size_mode` | Ref2VA image sizing: `short_edge` keeps the released behavior; `target_area` preserves aspect ratio and uses approximately the target output area. |
+| `--reference_image_short_edge` | Reference-image short edge in `short_edge` mode (default 2048). |
+| `--reference_image_max_pixels` | Optional pixel-area cap in `target_area` mode; `0` uses the target output area. |
+| `--reference_video_short_edge` | Reference-video short edge (default 768, minimum 32). Lower values reduce Ref2VA reference rows, speed cost, and VRAM. |
+| `--reference_video_max_pixels` | Maximum pixels per reference-video frame after aspect-preserving resize (default 768×1344, minimum 1024). The cap is enforced on the final 32-aligned dimensions, so extreme aspect ratios are downscaled rather than rounded back over it. |
+| `--reference_video_fps` | Caching and training only; no inference flag. Subsample every reference video to this many frames per **source** second so the whole clip conditions the model instead of only its opening span. `0` (default) truncates the reference to the target's frame count. Frame `k` is source frame `round(k × source_fps / F)`, and the result is snapped to the nearest legal reference length (`1` or `17n+5`) that still fits the target's frame budget, truncating or padding with the final frame to reach it. The subsampled reference video spans the whole clip while its paired soundtrack still covers only the clip's opening span. |
+| `--lora_weight` / `--lora_multiplier` | Attach saved adapters. ComfyUI key names are converted; incompatible module keys are rejected. |
+| `--h3_learned_context` | Prepend a post-Qwen H3 learned context; multimodal composition uses our inference, while text-only composition can use stock Load Conditioning. Repeat the option to concatenate contexts in command-line order. It composes with all attached LoRAs. |
+| `--h3_learned_context_multiplier` | Scale the corresponding learned context; omitted entries default to `1`. A value of `0` removes that context completely. Negative values are allowed for experimentation but are not a mathematically guaranteed inverse because context tokens influence nonlinear attention rather than adding a direction directly to the latent. |
+| `--steps` | Sigma grid points including terminal zero, so `20` runs 19 evaluations. |
+| `--latent_upscaler` / `--latent_upscale_scale` | Apply a trained latent upscaler before decoding. The default scale `1.0` leaves the latent unchanged. |
+| `--first_pass_scale` / `--first_pass_steps` | Denoise first at this canvas scale, then refine at full size. `0` disables the first pass; its step count otherwise defaults to `--steps`. |
+| `--second_pass_strength` | Fraction of the denoising schedule used by the full-size refinement; default `0.5`. |
+| `--first_pass_lora` | Apply attached LoRAs to the first pass as well as the refinement; off by default. |
+| `--h3_null_guidance_scale 0.0` | Classifier-free guidance at sampling time against the base checkpoint's empty-prompt branch: the prompted forward runs with the adapters, the null-prompt forward with them off, combined as `null + scale * (prompted - null)`. Restores the amplification a plainly trained adapter lost (its field settles near `1/w` of the base's, so a scale near `w`, measured at 4-5, brings it back). Two forwards per step. Needs `--lora_weight`; skipped on a first pass that runs without the adapters. |
+
+The `--reference_video_*` values enter the cache identity: pass the same value to `minimax_h3_cache_latents`,
+`minimax_h3_cache_text_encoder_outputs` and training, and re-cache both stages when one changes. The sizing values
+(`--reference_image_short_edge` and the max-pixel caps) must match at inference too; `--reference_video_fps` has no
+inference flag, because a reference supplied at generation time is sampled by the caller.
+
+For a conditioned still image, select `--h3_image_mode first` with `--first_frame`, or `first_last` with both endpoint
+images, and use an image extension for `--output`. The default 5-frame grid is decoded through the video VAE and
+`--h3_select_frame` chooses the saved frame; the audio VAE is not required for image-file output.
+
+`--fp8_base`, `--int8_convrot_base`, and the block-swap options are available here too. Output is a synchronized H.264/AAC MP4
+with a JSON sidecar recording prompt, geometry, schedule, LoRA names, timings, and memory peaks.
+
+The released weights are CFG-distilled: inference runs one evaluation per step with no negative-prompt branch.
+
+### Use a learned context
+
+Pass the saved file to `minimax_h3_generate_video.py`:
+
+```shell
+python minimax_h3_generate_video.py \
+  --model /path/to/minimax_h3_fl2va_bf16.safetensors \
+  --text_encoder /path/to/qwen3vl_32b_minimax_h3_bf16.safetensors \
+  --vae /path/to/minimax_h3_video_vae_fp16.safetensors \
+  --audio_vae /path/to/minimax_h3_audio_vae_fp32.safetensors \
+  --prompt "a person in a studio" --seed 42 \
+  --h3_learned_context output/my_context.safetensors \
+  --output context.mp4
+```
+
+Repeat `--h3_learned_context` to prepend multiple learned contexts in command-line order. Repeat
+`--h3_learned_context_multiplier` to scale the corresponding files; omitted multipliers default to `1`, and `0` disables that
+context. Learned contexts can be used together with `--lora_weight`.
+
+New context files contain a post-Qwen `conditioning` tensor shaped `[1, tokens, 5120]`.
+For a **text-only** prompt, stock ComfyUI can load this file using **Load Conditioning** (`ConditioningLoader`), then
+prepend it with **Conditioning (Concat)**: context on `conditioning_to`, encoded prompt on `conditioning_from`.
+For text-only replace, use the loaded conditioning alone. Nonzero multipliers can use **Conditioning (Multiply)**; at zero,
+omit the prefix entirely rather than leaving zero-valued tokens. Concatenate multiple contexts in CLI order.
+Do not use `embedding:my_context`: textual inversion inserts values before Qwen, whereas these contexts are trained after Qwen.
+Context files stored under the `qwen3vl_32b` tensor key remain readable locally.
+
+**Multimodal context composition requires our inference/sampling implementation.** Stock Concat does not combine the
+H3 token tags and reference metadata needed for multimodal reference-conditioned prompts.
+
+
+### FL2VA sampling methods and schedules
+
+Choose `--sampler euler|sde|res_2s|res_2m` and `--base_schedule linear|beta|beta57`.
+Defaults are Euler and linear. `--video_shift` and `--audio_shift` default to 12 and 3;
+custom values must be finite and positive.
+
+SDE noise is controlled by `--sde_eta` in `[0, 1]`; zero is deterministic.
+RES 2S adds model evaluations and supports `--res_c2` tuning.
+Step count includes the terminal zero, so model-call counts differ between samplers.
+These options support FL2VA only. Ref2VA requires Euler, linear, and default shifts.
+Compare alternatives on your data; they do not guarantee better quality.
 
 ## Dataset
 
@@ -417,7 +503,7 @@ references such as `X_0.png` and `X_1.png`.
   `source_modalities = ["video", "audio"]` and `source_video_audio_embedded = true`; `source_modalities = ["audio"]`
   keeps only that soundtrack. Do not also declare `source_audio_directory`.
 - Audio-only reference set (a voice clip and a caption, no image or video reference): accepted for training
-  (**experimental**). The released inference always pairs reference audio with an image or video, so such a LoRA runs off
+  only. The released inference always pairs reference audio with an image or video, so such a LoRA runs off
   the base model's reference statistics; validate it carefully. Inference guards are unchanged: `--reference_audio`
   still requires `--reference_image` or `--reference_video`.
 
@@ -429,7 +515,7 @@ Fixed or ordered reference roles cannot combine with `source_modality_probabilit
 
 Aligned guides always contribute video only, including references explicitly assigned `av`: their embedded or paired audio is ignored with a warning. Use a separate unaligned reference to retain audio conditioning. The dashboard requires an audio VAE only when another target or unaligned reference contributes audio.
 
-When opening an older dashboard project with both legacy `control_modality` and `control_modalities`, the ordered list takes precedence with a warning and both legacy fields are cleared. Invalid ordered roles or conflicts with already configured source-reference roles are rejected.
+If a dashboard project defines both `control_modality` and `control_modalities`, the ordered list takes precedence with a warning and both older fields are cleared. Invalid ordered roles or conflicts with already configured source-reference roles are rejected.
 
 Both caches record which reference files and roles produced them, so swapping, reordering, or editing a reference rebuilds that item under
 `--skip_existing`. Changing contribution modes, reference roles, or aligned-guide indices also changes cache identity; rerun both cache commands before training.
@@ -531,7 +617,7 @@ control-free presentation — and train with `--h3_qwen_control_dropout_rate P`,
 same presentation to the guidance and base-preservation branches. The twin doubles the text-encoding work and the cached
 presentations for those items; a rate above 0 refuses a cache written without the flag.
 
-Experimental: the released H3 never saw control imagery in this channel, so verify control adherence against a prompt-only
+Note: the released H3 was not trained on control imagery in this channel, so verify control adherence against a prompt-only
 baseline before relying on the recipe.
 
 ### Loss masks
@@ -624,7 +710,7 @@ Ref2VA reference and target modalities can be mixed across separate `[[datasets]
 | --- | --- | --- | --- | --- | --- |
 | image | yes | yes | yes | yes | yes |
 | video without soundtrack | yes | yes | yes | yes | yes |
-| audio only | experimental | experimental | experimental | experimental | experimental |
+| audio only | training only | training only | training only | training only | training only |
 | image + audio | yes | yes | yes | yes | yes |
 | paired video + audio | yes | yes | yes | yes | yes |
 
@@ -633,7 +719,7 @@ Omni) can train any target column, and different mappings may share one run as s
 visual output stream, so image and video are alternative visual target carriers rather than two simultaneous output heads; an
 image target uses the one-frame visual latent path. Text remains conditioning rather than a predicted media target.
 
-“Yes” means the cache and packed training layout support the combination; it does not imply that every combination was
+“Yes” means the cache and packed training layout support the combination (“training only” marks layouts not exposed in released inference); neither implies that every combination was
 represented in the released checkpoint.
 
 The released target canvas is a 768-pixel short edge with a 1344×768 area cap; reference videos are sized the same way
@@ -701,17 +787,11 @@ keeps BF16 activations and uses NVFP4 only for stored weights.
 
 ## Training
 
-Reference sections first, then the specialised trainers: learned context, slider, full-parameter. Training on the
-guidance-distilled checkpoints is a section of its own below.
-
-### Start LoRA training
-
-The LoRA command and its block-swap options are in [Start FL2VA training](#start-fl2va-training) and
-[Start Ref2VA training](#start-ref2va-training). The sections below apply to both.
+LoRA reference sections first, followed by specialized LoRA/context/slider/reward trainers. For full-parameter BF16 training, see [Full-parameter BF16 training](#full-parameter-bf16-training); for guidance-distilled checkpoints, see [Training a guidance-distilled model](#training-a-guidance-distilled-model).
 
 ### Optimizers
 
-`--optimizer_type` takes any musubi optimizer. AI Toolkit's Automagic v3 (**experimental**) is bundled as `Automagic3`:
+`--optimizer_type` takes any musubi optimizer. AI Toolkit's Automagic v3 is bundled as `Automagic3`:
 
 ```shell
 accelerate launch minimax_h3_train_network.py ... \
@@ -789,13 +869,15 @@ versions.
 
 ### Key options
 
+#### Attention and sparse routing
+
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--sdpa`, `--flash_attn`, `--flash3`, `--flash4` | required | Select one attention backend. SDPA needs no additional package; FlashAttention requires its corresponding installation and compatible GPU. Unsupported padded batches fall back to SDPA. |
 | `--h3_attn_auto_dispatch` | off | Prefer cuDNN SDPA for large maskless workloads. Requires `--sdpa`. Changes rounding; benchmark first. |
 | `--h3_attn_autotune` | off | Time available unmasked attention backends once per exact shape and use the fastest. Requires `--sdpa`; incompatible with `--h3_attn_auto_dispatch`. Masked, block-sparse, and INT8 calls are unchanged. Kernel choice can change rounding. |
-| `--h3_int8_attention {off,aux,train}` | `off` | Experimental native INT8-QK forward with BF16/FP16 P×V and an optimized training backward. `aux` affects only the auxiliary forwards -- guidance, base-preservation, teacher-matching, and the rollout prefix plus fused teacher/floor/anchor arms -- while the trainable forward stays dense; `train` also affects the trainable forward. Requires CUDA, Triton, and head width 128; masked or padded batches use the selected regular backend. Incompatible with `--compile`. |
-| `--h3_block_sparse_kv_fraction F` | `0.0` | Experimental block-sparse attention over the packed sequence. Rows are grouped into 128-row blocks, and each query block attends to the top-scoring key blocks by the dot product of their means plus its own block. `0` disables it, `1.0` keeps every block and reproduces dense attention. Requires CUDA (`flex_attention`); the first steps pay a one-time compilation. Masked or padded batches fall back to the dense SDPA path. Selection is an approximation, so results differ from dense attention; validate before a long run. Incompatible with `--h3_int8_attention` and `--compile`. |
+| `--h3_int8_attention {off,aux,train}` | `off` | Native INT8-QK forward with BF16/FP16 P×V and an optimized training backward. `aux` affects only the auxiliary forwards — guidance, base-preservation, teacher-matching, and the rollout prefix plus fused teacher/floor/anchor arms — while the trainable forward stays dense; `train` also affects the trainable forward. Requires CUDA, Triton, and head width 128; masked or padded batches use the selected regular backend. Incompatible with `--compile`. |
+| `--h3_block_sparse_kv_fraction F` | `0.0` | Block-sparse attention over the packed sequence. Rows are grouped into 128-row blocks, and each query block attends to the top-scoring key blocks by the dot product of their means plus its own block. `0` disables it, `1.0` keeps every block and reproduces dense attention. Requires CUDA (`flex_attention`); the first steps pay a one-time compilation. Masked or padded batches fall back to the dense SDPA path. Selection is an approximation, so results differ from dense attention; validate before a long run. Incompatible with `--h3_int8_attention` and `--compile`. |
 | `--h3_block_sparse_threshold F` | `0.0` | Alternative selection rule: keep the highest scoring key blocks until they hold this share of the score mass, instead of a fixed count. Takes precedence over `--h3_block_sparse_kv_fraction`; `1.0` keeps every block. |
 | `--h3_miowtion_predictor PATH` | off | Use a frozen Miowtion predictor for learned sparse training attention. Requires positive `--h3_block_sparse_kv_fraction`; incompatible with threshold/manual tile selection. |
 | `--h3_block_sparse_start_block N` | `0` | Index of the first main block to run block-sparse; earlier blocks stay dense, keeping their full-sequence mixing exact. |
@@ -805,42 +887,56 @@ versions.
 | `--h3_sparse_temporal_radius N` | `2` | Always retain reference blocks whose exact per-reference frame spans lie within this temporal radius. |
 | `--h3_sparse_data_path {packed,mapped_int64}` | `packed` | Sparse data layout: `packed` favors speed; `mapped_int64` avoids packed Q/K/V copies. |
 
-| `--h3_null_anchor_reuse_empty` | off | Reuse the guidance step's frozen empty-prompt prediction for the null anchor, saving one transformer pass. Requires guidance distillation, `--h3_guidance_null_source frozen`, and positive null-anchor weight; inert otherwise. |
-| `--h3_null_anchor_shared_draws` | off | Replay the student's RNG for the frozen null-anchor reference so both use the same conditioning-noise draw. Requires positive null-anchor weight; unused with `--h3_null_anchor_reuse_empty`. |
-| `--h3_lora_token_refiner` | off | Also place LoRA adapters on the two text token-refiner blocks. This experimental target adds eight adapter modules. |
+#### Compilation, kernels, and adapters
+
+| Option | Default | Purpose |
+| --- | --- | --- |
 | `--compile` | off | Regionally compile all H3 blocks with the selected backend/mode. Compatible with full or partial gradient checkpointing and with block swap; swapped Linear calls stay eager. |
+| `--h3_compile_attention {inline,auto,opaque}` | `inline` | With `--compile`, how the attention kernel call is presented to Dynamo. `inline` (the default) traces the kernel call and leaves graph partitioning as without this flag. Details below. |
 | `--h3_fused_qk_norm_rope` / `--no_h3_fused_qk_norm_rope` | auto | Use the custom Triton Q/K RMSNorm+RoPE kernel when available outside compiled graphs; the negative flag opts out. It changes BF16 rounding. |
 | `--h3_fused_indexed_adaln` / `--no_h3_fused_indexed_adaln` | auto | Fuse main-block RMSNorm with token-indexed AdaLN shift/scale for an eligible frozen LoRA base when Triton is available; the negative flag opts out. Unsupported cases use the regular path. It changes BF16 rounding. |
-| `--fused_backward_pass` | off | Step and free each gradient during backward. Requires Adafactor, `--max_grad_norm 0`, and a single process; per-parameter hooks can slow LoRA-scale training. |
-| `--adafactor_triton` | off | Use the Triton BF16 Adafactor fast path with `--fused_backward_pass` and manual learning rate. |
-| `--h3_apollo_mini` | off | Experimental dense optimizer: rank-one BF16 APOLLO-Mini on supported contiguous matrices, with FP32 moments, stochastic BF16 writeback, scale `128`, betas `(0.9, 0.999)`, epsilon `1e-6`, and norm-growth cap `1.01`; other tensors use Adafactor. Requires `--adafactor_triton`, `beta1=None`, and `weight_decay=0`; resume with the same setting. |
 | `--h3_fused_swiglu` / `--no_h3_fused_swiglu` | auto | Fuse the SwiGLU activation in main and token-refiner feed-forward layers when Triton is available; the negative flag opts out. Unsupported layouts and compiled blocks use the regular path. It changes BF16 rounding. |
 | `--h3_fused_elementwise` | off | Apply each main block's AdaLN modulation (`shift + normalized * (1 + scale)`), its two gated residual adds (`hidden + gate * branch`) and the LoRA delta add as single `addcmul` / `add(alpha=)` kernels. Eager mode only (compiled blocks fuse on their own). Details below. |
 | `--h3_lora_fused_bf16` | off | Fold the LoRA delta add into eligible bias-free BF16 Linear GEMM epilogues. Dropout, split, biased, quantized, non-BF16, NoRA-forward, and compiled calls use the regular path. BF16 reassociation can change rounding; measure quality and speed before a long run. |
+| `--h3_lora_token_refiner` | off | Also place LoRA adapters on the two text token-refiner blocks, adding eight adapter modules. |
 | `--h3_varlen_padding` | off | Pack key-validity-padded batches into one FlashAttention variable-length call; falls back for unsupported devices or dtypes, unavailable FlashAttention, and pairwise masks. |
-| `--h3_sample_keep_dit_resident` | off | Keep the DiT on GPU during training-sample decoding to avoid moving its weights to CPU and back. Needs enough VRAM for the decoder beside the model; decode OOM retries with the normal evacuation path. |
-| `--h3_compile_attention {inline,auto,opaque}` | `inline` | With `--compile`, how the attention kernel call is presented to Dynamo. `inline` (the default) traces the kernel call and leaves graph partitioning as without this flag. Details below. |
-| `--h3_quartet2_ffn` | off | Enable experimental NVFP4 FFNs in BF16 full fine-tuning. Requires Linux, Blackwell, CUDA nvcc, and PyTorch with NVFP4 scaled_mm. |
-| `--h3_quartet2_bf16_tail N` | `0` | Keep the last N main-block FFNs in BF16. On the 50-block model, `--h3_quartet2_ffn --h3_quartet2_bf16_tail 10` selects a 40/10 split. Leave at least one native block and resume with the same selection. |
-| `--h3_attention_mxfp8 {off,forward,forward_dx,forward_dx_tma_qkv_dw}` | `off` | Use MXFP8 for QKV and attention output projections during SM120 full fine-tuning. `forward_dx` also uses MXFP8 for input gradients. `forward_dx_tma_qkv_dw` adds a BF16 TMA kernel for the QKV weight gradient. |
+| `--fused_backward_pass` | off | Step and free each gradient during backward. Requires Adafactor, `--max_grad_norm 0`, and a single process; per-parameter hooks can slow LoRA-scale training. |
+| `--adafactor_triton` | off | Use the Triton BF16 Adafactor fast path with `--fused_backward_pass` and manual learning rate. |
+
+#### Activation checkpointing and offload
+
+| Option | Default | Purpose |
+| --- | --- | --- |
 | `--h3_swiglu_chunk_rows N` | `0` | Process each main-block feed-forward layer in sequence-row chunks to reduce peak VRAM. Start with `2048`; smaller values may save more memory but add overhead. Incompatible with `--compile`. |
-| `--h3_gradient_checkpointing_cpu_offload_pin_memory` | off | Pin CPU-offloaded checkpoint activations for faster transfers. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload` and substantial free system RAM. |
+| `--h3_gradient_checkpointing_cpu_offload_pin_memory` | off | Pin CPU-offloaded checkpoint activations to speed up transfers. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload` and substantial free system RAM. |
 | `--h3_reusable_activation_offload` | off | Reuse pinned CPU checkpoint buffers and prefetch them for backward. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload` and sufficient system RAM. |
 | `--h3_activation_offload_growth_mib` | `0` | With reusable offload, `4` or `8` bounds buffer growth in MiB; for physical savings above 16 MiB on PyTorch 2.13, add `pinned_max_cached_size_mb:16` to `PYTORCH_CUDA_ALLOC_CONF` before startup (affects pinned-memory caching process-wide). |
-| `--h3_multi_timestep_per_clip` | off | Train on two independent noise and timestep draws per clip in one optimizer update. Requires full fine-tuning with one video clip per dataset batch and timestep bucketing disabled. |
 | `--gradient_checkpointing_cpu_offload_dtype` | `none` | Wire dtype of the offloaded activations. `fp8_e4m3` quantizes each large bf16/fp16 activation on the GPU (per-tensor scale) before the D2H copy, halving PCIe traffic and pinned host memory. Recomputation then consumes a lossy activation, so gradients differ from an exact run deterministically but not bit-identically. Payloads under 1 MiB, integer/boolean saves, and fp32 activations pass through unquantized. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload --h3_reusable_activation_offload`; keep `none` for exactness-sensitive runs. |
 | `--h3_gradient_checkpointing_blocks N` | all 50 | Checkpoint only the last N main blocks. This explicit speed/VRAM trade-off requires `--gradient_checkpointing` and resident eager blocks. It can be combined with `--compile` (the eager blocks add one extra compiled variant) but not with block swap, whose streamed weights are only safe to reuse at recompute time. Each eager block retains its full activations, which at video sequence lengths costs several GB per block. Enabling `--h3_fused_qk_norm_rope`, `--h3_fused_indexed_adaln`, and `--h3_fused_swiglu` roughly halves each eager block's retained activation memory. |
 | `--h3_gradient_checkpointing_swapped` | off | Checkpoint only streamed blocks and leave resident blocks eager. Requires gradient checkpointing and block swap; incompatible with `--h3_gradient_checkpointing_blocks`. Uses more VRAM to reduce recomputation. |
+
+#### Sampling, timesteps, and loss schedule
+
+| Option | Default | Purpose |
+| --- | --- | --- |
 | `--h3_shift_video` / `--h3_shift_audio` | `12.0` / `3.0` | Released per-modality flow shifts. Both derive from one shared coordinate; keep the defaults. |
-| `--timestep_sampling` | `uniform` | Shape of the shared unshifted schedule. An explicit CLI or TOML selection also applies to image batches when `--h3_image_timestep_sampling auto`; omitting it preserves the historical image default below. Keep `uniform` unless deliberately testing a different distribution. `sigmoid`, `logsnr`, and `sigma` are experimental alternatives; `shift` with H3's required `--discrete_flow_shift 1` is equivalent to sigmoid sampling. Model-specific dynamic-shift modes are rejected because H3 applies its own video/audio shifts afterward. |
+| `--timestep_sampling` | `uniform` | Shape of the shared unshifted schedule. An explicit CLI or TOML selection also applies to image batches when `--h3_image_timestep_sampling auto`; omitting it keeps the automatic image schedule (`krea2_shift`) below. Keep `uniform` unless deliberately testing a different distribution. `sigmoid`, `logsnr`, and `sigma` are non-default alternatives; `shift` with H3's required `--discrete_flow_shift 1` is equivalent to sigmoid sampling. Model-specific dynamic-shift modes are rejected because H3 applies its own video/audio shifts afterward. |
 | `--weighting_scheme` | `none` | Optional loss weighting. H3 bounds `sigma_sqrt` inverse-square weighting so that a near-zero draw cannot dominate a batch-1 optimizer step; `cosmap` is intrinsically bounded. |
 | `--h3_sigma_sqrt_max_weight` | `10` | Maximum per-sample weight used by `sigma_sqrt`. It preserves extra emphasis at low sigma without the generic unbounded spike and has no effect with the default `none` scheme. |
 | `--discrete_flow_shift` | `1.0` | Must stay at the default; H3 applies its own shifts. |
-| `--h3_image_timestep_sampling` | `auto` | Image-batch distribution. `auto` uses an explicitly supplied global `--timestep_sampling`, including `uniform`, and otherwise preserves the resolution-aware shifted logit-normal (`krea2_shift`) used by existing image recipes. `inherit` always uses the global value; a named mode overrides it for images. |
-| `--h3_image_flow_shift` | auto | Optional fixed exponential shift applied once to the selected image distribution. With the historical automatic image mode it replaces the resolution-aware shift through the legacy `shift` sampler, preserving the existing ordering relative to min/max timestep bounds. With an explicitly selected distribution such as `uniform`, bounds select the base coordinate and the fixed shift is applied afterward. Omit it for no additional shift; the legacy `krea2_shift` mode still includes its own resolution-aware shift. |
+| `--h3_image_timestep_sampling` | `auto` | Image-batch distribution. `auto` uses an explicitly supplied global `--timestep_sampling`, including `uniform`, and otherwise uses the resolution-aware shifted logit-normal (`krea2_shift`) image schedule. `inherit` always uses the global value; a named mode overrides it for images. |
+| `--h3_image_flow_shift` | auto | Optional fixed exponential shift applied once to the selected image distribution. When `--h3_image_timestep_sampling` is `auto` with no explicit `--timestep_sampling`, it replaces the resolution-aware shift using the exponential `shift` sampler, preserving the existing ordering relative to min/max timestep bounds. With an explicitly selected distribution such as `uniform`, bounds select the base coordinate and the fixed shift is applied afterward. Omit it for no additional shift; `krea2_shift` otherwise includes its own resolution-aware shift. |
 | `--h3_timestep_focus_probability` | `0` | Optional video/AV curriculum: draw this fraction of the uniform base schedule from `--h3_timestep_focus_min` through `--h3_timestep_focus_max` (defaults `0.4` and `0.8`) while retaining full-range samples. It does not alter the image sampler. Requires `uniform` and cannot be combined with min/max timestep clipping. |
 | `--num_timestep_buckets` | off | Stratifies base timesteps across an epoch to reduce sampling imbalance. Incompatible with `--timestep_sampling sigma`. |
 | `--h3_video_loss_weight` / `--h3_audio_loss_weight` | `1.0` | Modality weights. `--h3_loss_balance token` switches from equal modality means to element weighting. |
+| `--h3_null_anchor_reuse_empty` | off | Reuse the guidance step's frozen empty-prompt prediction for the null anchor, saving one transformer pass. Requires guidance distillation, `--h3_guidance_null_source frozen`, and positive null-anchor weight; inert otherwise. |
+| `--h3_null_anchor_shared_draws` | off | Replay the student's RNG for the frozen null-anchor reference so both use the same conditioning-noise draw. Requires positive null-anchor weight; unused with `--h3_null_anchor_reuse_empty`. |
+
+#### Checkpointing and sample decoding
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `--h3_sample_keep_dit_resident` | off | Keep the DiT on GPU during training-sample decoding to avoid moving its weights to CPU and back. Needs enough VRAM for the decoder beside the model; decode OOM retries with the normal evacuation path. |
 | `--async_checkpoint_save` | off | Hash and write periodic checkpoints on a background thread. The step pauses only for the CPU snapshot, so the `.safetensors` file lands shortly after the step instead of stalling training for the write. Saves stay ordered and never overlap; the final checkpoint and `--save_state` remain synchronous. |
 
 **Miowtion.** Download the released
@@ -859,8 +955,7 @@ hf download Veda-Sparse/Minimax-H3-T2VA-Veda-8NFE-600Step-Preview \
 ```
 
 The released bundle accepts exact 16:9, 9:16, 4:3, and 1:1 grids at latent
-lengths 37, 72, or 102. At 10% keep, expect roughly 1.5-2x faster steady training
-steps, with larger gains at larger token counts. Peak VRAM can increase, and the
+lengths 37, 72, or 102. Benchmark step time and VRAM on your target shape; peak VRAM can increase, and the
 first run compiles sparse kernels. The predictor stays frozen and is not saved
 in or required by the trained LoRA. Its weights remain on CPU and are staged one layer at a time.
 
@@ -952,6 +1047,26 @@ the model checkpoint. Requests received during gradient accumulation wait for th
 
 ### Memory and speed
 
+#### LoRA base-weight precision chooser
+
+| Option | Stored weights | Compute / math | Requirements & incompatibilities | When to pick |
+| --- | --- | --- | --- | --- |
+| Default BF16 | BF16 | BF16 | Highest weight residency | When the BF16 base fits in VRAM or for exact reference numerics |
+| `--fp8_base` | FP8 (`block`, `channel`, or `tensor` scale via `--h3_fp8_quantization_mode`) | Dequantized to BF16 by default | Incompatible with `--int8_convrot_base`, `--h3_convrot_int8`, `--h3_frozen_nvfp4` | When you need ~half weight footprint while keeping BF16 compute |
+| `--fp8_base --h3_fp8_quantization_mode tensor --h3_fp8_scaled_mm` | Per-tensor scaled FP8 | FP8 tensor cores (`torch._scaled_mm`) with dynamic FP8 input quantization | Requires `--fp8_base` and `--h3_fp8_quantization_mode tensor`; rejected with `block`/`channel` | When your GPU supports FP8 tensor cores and you want FP8 GEMMs instead of BF16 dequantization |
+| `--h3_convrot_int8` or `--int8_convrot_base` | ConvRot INT8 (online from BF16 or pre-quantized file) | INT8 (`int8` fwd default) or BF16 (`--h3_convrot_int8_fwd bf16`) | Incompatible with `--fp8_base`, `--h3_frozen_nvfp4`, `--block_swap_granularity layer`; `--h3_adaln_rank 16` applies only to online `--h3_convrot_int8` | When you want INT8 weight residency (~half BF16) with rotated quantization; pre-quantized files skip load-time conversion and shrink AdaLN |
+| `--h3_frozen_nvfp4` | Block-16 NVFP4 (AdaLN stays BF16) | Decoded to compute dtype (BF16) for fwd and input grad | Requires `--blocks_to_swap`, `--block_swap_h2d_only`, `--block_swap_granularity block`; incompatible with FP8, ConvRot INT8, and layer streaming | Experimental: lowest frozen weight footprint when using whole-block H2D streaming |
+
+#### Block swap and activation checkpointing chooser
+
+| Mechanism | Scope | Requirements & constraints | Trade-off |
+| --- | --- | --- | --- |
+| LoRA H2D-only swap (`--blocks_to_swap N --block_swap_h2d_only --block_swap_ring_size 2`) | Frozen base weights (LoRA, learned context, slider, VA-Judger) | Requires `--gradient_checkpointing`; `N` up to 48 for `block` granularity; add `--use_pinned_memory_for_block_swap` when pinned host RAM fits | Streams base weights H2D only without D2H writeback |
+| Layer granularity (`--block_swap_granularity layer`) | Frozen base `Linear` layers | LoRA only; allows all 50 blocks; incompatible with `--h3_convrot_int8`, `--int8_convrot_base`, `--h3_frozen_nvfp4`, `--h3_checkpoint_keep`, `--h3_fc2_cache_blocks` | Fits tighter VRAM budgets at the cost of finer-grained transfers |
+| Full-FT trainable ring (`--block_swap_trainable_ring --use_pinned_memory_for_block_swap --block_swap_ring_size 2`, optional `--h3_split_trainable_ring`) | Trainable BF16 weights | Full-FT only; requires `--blocks_to_swap`, `--gradient_checkpointing`, `--fused_backward_pass`, pinned host RAM; do not pass `--block_swap_h2d_only` | Coalesced bidirectional transfers with pinned CPU masters |
+| `--h3_gradient_checkpointing_swapped` | Checkpoints only swapped blocks; keeps resident blocks eager | Requires `--gradient_checkpointing` and `--blocks_to_swap > 0`; incompatible with `--h3_gradient_checkpointing_blocks` | Uses extra VRAM on resident blocks to skip their backward recomputation |
+| `--h3_reusable_activation_offload` (+ optional `--h3_activation_offload_growth_mib {4,8}` and `--gradient_checkpointing_cpu_offload_dtype fp8_e4m3`) | Reuses pinned CPU buffers and prefetches offloaded activations in reverse block order | Requires `--gradient_checkpointing` and `--gradient_checkpointing_cpu_offload`; incompatible with `--h3_checkpoint_keep`, `--h3_audio_preservation_loss_weight`, `--h3_fc2_cache_blocks`, `--h3_attention_cache_blocks` | Reduces allocator churn and D2H/H2D wait on long video sequences (`fp8_e4m3` halves host RAM/PCIe at lossy recompute) |
+
 The following options reduce different parts of model-weight residency. They are not all required, and some combinations are
 mutually exclusive.
 
@@ -961,20 +1076,21 @@ mutually exclusive.
 
 | Option | Purpose |
 | --- | --- |
-| `--h3_frozen_nvfp4` | Experimental: quantize each block attention QKV/output and MLP FC1/FC2 frozen weight to NVFP4 while loading a dense checkpoint; AdaLN remains BF16. Requires H2D-only whole-block LoRA streaming (`--blocks_to_swap`, `--block_swap_h2d_only`, `--block_swap_granularity block`); layer streaming and FP8/ConvRot INT8 are unsupported. Forward and input gradients decode weights to the compute dtype. |
+| `--h3_frozen_nvfp4` | Quantize each block attention QKV/output and MLP FC1/FC2 frozen weight to NVFP4 while loading a dense checkpoint; AdaLN remains BF16. Requires H2D-only whole-block LoRA streaming (`--blocks_to_swap`, `--block_swap_h2d_only`, `--block_swap_granularity block`); layer streaming and FP8/ConvRot INT8 are unsupported. Forward and input gradients decode weights to the compute dtype. |
 | `--h3_convrot_int8` | Quantize the released BF16 checkpoint to ConvRot INT8 at load. Rejects `--fp8_base` and `--int8_convrot_base`. |
-| `--h3_convrot_int8_fwd bf16` | Default `int8`. `bf16` evaluates the matmul in BF16 without changing stored weights; usually faster on GPUs with fast BF16, measure both. |
+| `--h3_convrot_int8_fwd bf16` | Default `int8`. `bf16` evaluates the matmul in BF16 without changing stored weights; benchmark both on the target GPU. |
 | `--h3_convrot_int8_bwd int8` | Default `bf16`. INT8 input-gradient path; incompatible with `--h3_convrot_int8_fwd bf16`, which leaves no rotated activations. With `--h3_convrot_int8` it requires Triton; on a pre-quantized `--int8_convrot_base` it falls back to `torch._int_mm` and then to a dense matmul. |
 | `--h3_convrot_int8_fused_bf16_dequant` | Opt-in fused INT8-to-BF16 dequantization for input gradients. Requires online `--h3_convrot_int8`, INT8 forward and BF16 backward. Uses the regular dequantization for unsupported tensors or without CUDA/Triton. |
 | `--h3_convrot_int8_lora_fused` | Fuse LoRA application into supported ConvRot INT8 linear calls. Requires an INT8 ConvRot base (online or pre-quantized), `--h3_convrot_int8_fwd int8`, `--h3_convrot_int8_bwd int8`, and triton. |
 | `--fp8_base` | Scaled FP8. `--h3_fp8_quantization_mode` selects `block` (default, finest), `channel`, or `tensor`. |
+| `--h3_fp8_scaled_mm` | Compute FP8-base `Linear` forwards on FP8 tensor cores via `torch._scaled_mm` with per-tensor scales and dynamic input quantization, instead of dequantizing weights to BF16. Requires `--fp8_base` and `--h3_fp8_quantization_mode tensor` (`block` and `channel` modes dequantize to BF16 and are rejected). |
 | `--int8_convrot_base` | Load the released pre-quantized checkpoint instead of quantizing at load (see below). |
 | `--h3_adaln_rank 16` | Replace full AdaLN projections with rank-16 factors. Incompatible with a pre-quantized `--int8_convrot_base`. |
-| `--h3_checkpoint_keep {none,attention,qkv,adaln,mlp}` | Trade activation memory for recompute under `--gradient_checkpointing`. The default `none` uses plain checkpointing. The supported speed recipe is `--sdpa --h3_checkpoint_keep attention`, which retains fused SDPA outputs. `qkv`, `adaln`, and `mlp` retain additional projections and are experimental. Details below. |
+| `--h3_checkpoint_keep {none,attention,qkv,adaln,mlp}` | Trade activation memory for recompute under `--gradient_checkpointing`. The default `none` uses plain checkpointing. The supported speed recipe is `--sdpa --h3_checkpoint_keep attention`, which retains fused SDPA outputs. `qkv`, `adaln`, and `mlp` retain additional projections. Details below. |
 
 **`--h3_checkpoint_keep`.** Use `--sdpa --gradient_checkpointing --h3_checkpoint_keep attention` for attention-only selective activation checkpointing. It retains more activation memory than plain checkpointing. Higher modes retain the outputs named in the option table and include the lower modes. Selective checkpointing requires a visible fused attention kernel and is incompatible with checkpoint CPU offload, `--compile`, `--h3_int8_attention train`, block-sparse attention, layer-granularity swap, and fused ConvRot LoRA for `qkv`, `adaln`, or `mlp`.
 
-**`--h3_attention_cache_blocks N`.** Caches attention results for the first N checkpointed blocks to skip attention recomputation. Default: `0` (disabled).
+**`--h3_attention_cache_blocks N`.** Caches dense attention output/LSE for the first `N` checkpointed main blocks to skip attention recomputation with `--sdpa` or `--flash4` (default `0`, disabled; works with trainable ring too). Requires `--gradient_checkpointing` without `--gradient_checkpointing_cpu_offload` or `--h3_checkpoint_keep`; incompatible with `--compile_fullgraph`, `--h3_int8_attention train`, `--h3_attn_autotune`, sparse attention, and (with `--flash4`) `--h3_varlen_padding` or `--h3_attn_auto_dispatch`.
 
 To train against the released pre-quantized transformer instead, pass it with `--int8_convrot_base`:
 
@@ -1055,9 +1171,9 @@ non-blocking device copies, but consumes locked host RAM.
 **`--h3_batched_microbatch`.** Run the plain data objective for a multi-item batch through one shared forward: each
 item's text block is padded to the batch maximum (pad rows are attention-masked and excluded from every loss), the packed
 rows are stacked on the batch axis, and the per-item losses average into one backward. The per-dataset `batch_size` is the
-micro-batch size. Best for image datasets, where it is several times faster per optimizer step. Long video batches are
-grouped by exact text token count: each group runs without padding and keeps the fast attention kernels (about 10% faster
-per step at a batch of four), and items whose lengths all differ simply run one forward each. Steps that are not the plain objective (auxiliary branches, caption dropout, per-frame sigma jitter) and batches with
+micro-batch size. Best suited to image datasets with uniform or batched shapes. Long video batches are
+grouped by exact text token count: each group runs without padding and keeps the fast attention kernels, while
+items whose lengths all differ run one forward each. Steps that are not the plain objective (auxiliary branches, caption dropout, per-frame sigma jitter) and batches with
 incompatible packed layouts automatically use the ordinary per-item loop.
 
 ### Training modes
@@ -1107,7 +1223,7 @@ Ref2VA layout does not have, so pass `--h3_extension_route per_row_sigma`.
 **Keyframes.** Entries are `first`, `last`, or a latent frame index; negative indices count backward from the final latent
 window. Anchors stay in the loss, matching the released contract.
 `last` is the final *pixel* frame, not the same anchor as the integer `frames - 1`. A `t2va` cache is text-only, so the
-conditioner never sees the frames those anchors pin; cache with `--h3_keyframe_visuals first,11,last` (EXPERIMENTAL, `--task
+conditioner never sees the frames those anchors pin; cache with `--h3_keyframe_visuals first,11,last` (opt-in, `--task
 t2va` only, entries are decoded *target-video* frames) to present them to Qwen3-VL as picture spans ahead of any Qwen control
 spans, restoring the visibility the released `i2va`/`fl2va`/`l2va` presentations have. The list is part of the text-cache
 identity, so changing it rebuilds the cache under `--skip_existing`; latent caches and DiT rows are untouched, and a run whose
@@ -1186,9 +1302,9 @@ Every objective here is off unless its flag is given; a run that names none of t
 | `--h3_guidance_distillation_probability 0.5` | Evaluate the empty-conditioning branch on a synchronized random fraction of batches, skipping its extra forward on the rest, and scale the guidance correction by `1 / probability`. `1` (default) applies the objective every batch; smaller values preserve the expected loss, but rare larger corrections are not optimizer-equivalent to applying the dense objective every step. |
 | `--h3_guidance_loss_schedule {sigma,constant}` | `sigma` (default) scales guidance from `1` at the clean endpoint to the configured value at maximum noise, independently for video and audio. `constant` retains the configured scale everywhere. |
 | `--h3_guidance_null_source {live,frozen}` | `live` (default) evaluates the null-conditioning branch with the trainable adapter active, so that branch drifts along with training. `frozen` disables the adapter for that forward only, giving the guidance correction a fixed base-model anchor. Requires a network that supports runtime disabling; it replaces the existing empty forward rather than adding one. |
-| `--h3_fuse_frozen_teachers` | Experimental opt-in for runs that use both `--h3_guidance_null_source frozen` and base preservation. It batches the active empty-guidance and preservation teachers into one forward when their cached text layouts match, otherwise it safely uses the sequential path. It may increase transient teacher memory. |
+| `--h3_fuse_frozen_teachers` | Opt-in for runs that use both `--h3_guidance_null_source frozen` and base preservation. It batches the active empty-guidance and preservation teachers into one forward when their cached text layouts match, otherwise it safely uses the sequential path. It may increase transient teacher memory. |
 | `--h3_guidance_cfg_zero` | CFG-Zero* rescale of the null branch before the guidance form is applied: per sample and per modality, `alpha = <conditional, null> / (‖null‖² + 1e-8)` projects the null field onto the conditional one, so a null branch orthogonal to the conditional field collapses instead of being extrapolated away from. |
-| `--h3_base_preservation_loss_weight 0.02` | Experimental starting value. Penalizes drift from the frozen base's prediction and anchors to whichever base is loaded, quantized or not. |
+| `--h3_base_preservation_loss_weight 0.02` | Starting value. Penalizes drift from the frozen base's prediction and anchors to whichever base is loaded, quantized or not. |
 | `--h3_base_preservation_probability 1.0` | Evaluate preservation on a synchronized random fraction of batches and scale active losses by `1 / probability`. `1` applies the objective every batch; `0.25` evaluates it on a quarter of them at four times the weight. |
 | `--h3_audio_preservation_loss_weight 0.0` | Data-free `[text | audio]` base-preservation MSE weight for image-only or silent LoRA training; `0` disables it. Runs one trainable and one frozen synthetic audio arm fused with the primary forward (or in a separate fused pass after rollout/fused-teacher steps). Incompatible with `--h3_reusable_activation_offload` and `--h3_sparse_teacher_eval_only`; combining with `--h3_fuse_frozen_teachers` or `--h3_rollout_supervision` under `--blocks_to_swap` requires `--block_swap_h2d_only`. |
 | `--h3_audio_preservation_probability 1.0` | Evaluate the audio preservation arm on a synchronized random fraction of batches and scale active losses by `1 / probability`. |
@@ -1196,7 +1312,7 @@ Every objective here is off unless its flag is given; a run that names none of t
 | `--h3_guidance_null_anchor_weight 0.0` | Penalizes movement of the EMPTY-prompt prediction away from the frozen base's, weighted by this value, and leaves the prompted prediction free; unlike `--h3_base_preservation_loss_weight` it does not pull the prompted branch and so does not fight the data term directly. Details below. |
 | `--h3_guidance_null_anchor_probability 1.0` | Evaluate the null anchor on a synchronized random fraction of prompted steps and divide the active term by it, so the expected gradient is the dense anchor's at a fraction of its two forwards a step. Reported as `h3/null_anchor_active`. |
 | `--h3_guidance_null_anchor_sigma_min 0.0` | Evaluate the null anchor only on prompted steps whose shifted video sigma (batch mean, and the mean over frames under `--h3_frame_sigma_jitter`) is at least this value; below it the anchor forwards are skipped. Not rescaled. Reported as `h3/null_anchor_active`. Needs the anchor weight above `0`. |
-| `--h3_soar_weight 0.0` | Experimental SOAR correction loss; `0` disables it. Uses one detached step of the current model and extra trainable forwards at re-noised states. See [SOAR correction training](#soar-correction-training). |
+| `--h3_soar_weight 0.0` | SOAR correction loss; `0` disables it. Uses one detached step of the current model and extra trainable forwards at re-noised states. See [SOAR correction training](#soar-correction-training). |
 | `--h3_soar_aux_points 1` | Number of re-noised correction states per data step. Each adds a trainable forward. |
 | `--h3_soar_rollout_steps 20` | One detached Euler step descends by `1 / N` in the shared unshifted sigma coordinate. |
 | `--h3_rollout_supervision` | Supervise the adapter at states reached by its own sampler, against a privileged frozen teacher. Requires `--h3_rollout_teacher_config`. See [Rollout supervision](#rollout-supervision). |
@@ -1301,51 +1417,8 @@ one frozen and one trainable transformer pass on active steps; the trainable DOP
 backpropagated before the ordinary pass
 so variable prompt lengths remain compatible with activation checkpointing and block swapping.
 
-#### Two-teacher distillation
 
-The adapter is fitted to two frozen targets at the same noisy state instead of to the data: the concept teacher
-under the trigger, the untouched base under the trigger-free version of the same caption. The teacher is a second
-frozen LoRA on the same transformer, live only on its own forward; it is never merged, never optimized and never
-written to a checkpoint. The concept it carries may be anything an adapter holds.
-
-Two forms. Two commands, with a teacher trained beforehand:
-
-```shell
-python minimax_h3_cache_text_encoder_outputs.py ... \
-  --h3_dop_trigger "xyz style" --h3_dop_caption_mode bare
-
-accelerate launch minimax_h3_train_network.py ... \
-  --h3_dop_trigger "xyz style" --h3_dop_caption_mode bare \
-  --h3_two_teacher_weights teacher.safetensors --h3_two_teacher_loss_weight 1.0
-```
-
-One command, with `--h3_two_teacher_snapshot_step N` in place of `--h3_two_teacher_weights`: the run trains the
-concept up to step `N`, freezes the adapter as the teacher, and distils for the rest of the run. The student keeps
-its weights across the switch. The teacher is written to `<output_dir>/<output_name>-teacher-step<N>.safetensors`.
-
-Requirements.
-
-- Text cached with `--h3_dop_trigger` and `--h3_dop_caption_mode bare`, the same values passed to training. The
-  cache identity is checked before the first step.
-- T2VA/FL2VA only. Rejected for Ref2VA and with `--h3_adapter_prompt_only`.
-- `--h3_two_teacher_weights` and `--h3_two_teacher_snapshot_step` are mutually exclusive; one of them is required.
-- `--h3_rollout_supervision` and `--h3_guidance_distillation_scale` are rejected, except under
-  `--h3_two_teacher_snapshot_step`, where they run before the switch and stand down at it.
-- `--h3_two_teacher_snapshot_step` is rejected with `--scale_weight_norms`, and must be below the run's resolved
-  step count.
-- A run resumed past the snapshot step is refused: the teacher is not in the checkpoint. Continue as the
-  two-command form, passing the boundary checkpoint as `--h3_two_teacher_weights`.
-
-Behaviour. `--h3_two_teacher_data_weight 0` trains on the two teachers alone; above `0` it mixes the ordinary data
-objective back in. Caption-dropout steps and steps below `--h3_two_teacher_sigma_min` train the ordinary objective.
-After the snapshot step, further training changes the routing, not the concept, which is fixed at the teacher's.
-The trigger-free arm is backpropagated before the ordinary pass, so variable prompt lengths stay compatible with
-activation checkpointing and block swapping. Reports `loss/two_teacher_trigger`, `loss/two_teacher_bare` and
-`h3/two_teacher_active`.
-
-Limits. The concept is bounded by the teacher's and lands below it. States from a corpus unrelated to the concept
-transfer it weakly. Trigger-free behaviour on captions outside the training corpus, and the equivalence of
-`--h3_two_teacher_snapshot_step` to the two-command form, are not established.
+**Two-teacher distillation.** See [Two-teacher distillation](#two-teacher-distillation) under [Training a guidance-distilled model](#training-a-guidance-distilled-model) for caching, snapshot-step, and two-command details.
 
 #### CREPA
 
@@ -1404,7 +1477,7 @@ a run that mixes masking and extension — so successive numbers stay comparable
 
 Bins are equal-width midpoints between `--validation_min_timestep` and `--validation_max_timestep` in the shared *unshifted*
 coordinate; video and audio then receive their own shifts. Image validation applies the same effective image shift as training:
-the resolution-aware shift for the legacy `krea2_shift` mode, the explicit `--h3_image_flow_shift`, or no shift for an unshifted
+the resolution-aware shift for `krea2_shift`, the explicit `--h3_image_flow_shift`, or no shift for an unshifted
 image sampler. TensorBoard receives `val/loss`, `val/loss/video`, `val/loss/audio`, and `val/loss/bin_NN`. CREPA
 and base-preservation are excluded. Guidance distillation is applied during validation whenever
 `--h3_guidance_distillation_scale` is set, so the cached empty-text conditioning must be present. With `--weighting_scheme`
@@ -1534,7 +1607,7 @@ accelerate launch minimax_h3_train_learned_context.py \
   --blocks_to_swap 30 --block_swap_h2d_only --block_swap_ring_size 2
 ```
 
-Reduce `--blocks_to_swap` for faster training when more device memory is available.
+Reduce `--blocks_to_swap` to reduce transfer overhead when more device memory is available.
 
 Use `--h3_training_mode fl2va` for `t2va`/`i2va`/`fl2va`/`l2va` caches, with either the FL2VA checkpoint or an explicit Ref2VA checkpoint file; use `ref2va` or `ref2va_omni` with the Ref2VA checkpoint for reference caches. Start around `1e-3` for a semantic initializer. Compare fixed
 base and trained renders on held-out inputs; a lower training loss alone does not prove that the context transfers.
@@ -1657,18 +1730,30 @@ quantizes a BF16 transformer while loading; `--int8_convrot_base` instead requir
 checkpoint. These two transformer modes cannot be combined. Block swap accepts 0-48 blocks;
 `--block_swap_h2d_only` and `--use_pinned_memory_for_block_swap` require a nonzero `--blocks_to_swap`.
 BF16 transformer training with an INT8 text encoder and unpinned H2D block swap is GPU-verified;
-transformer quantization and pinned-memory swapping remain experimental.
+transformer quantization and pinned-memory swapping have not been validated end to end in this path.
 Native scoring loads the full BF16 VA-Judger checkpoint onto one device. H3 block swapping does not offload the judge.
 
-
-### Full-parameter BF16 training
+## Full-parameter BF16 training
 
 `minimax_h3_train.py` updates the entire transformer and writes a native MiniMax H3 BF16 checkpoint. It is separate from the
-LoRA entry point in [Start LoRA training](#start-lora-training). Full training requires the ordinary BF16 FL2VA or Ref2VA checkpoint; FP8, ConvRot INT8,
+LoRA entry points in [Start FL2VA training](#start-fl2va-training) and [Start Ref2VA training](#start-ref2va-training). Full training requires the ordinary BF16 FL2VA or Ref2VA checkpoint; FP8, ConvRot INT8,
 LoRA initialization/merge weights, and architecture-changing options are rejected. `--h3_adaln_rank 16` is the one
 architectural option it accepts: it trains the rank-reduced AdaLN projections (~77M parameters in place of 13.0B, in float32)
 against a frozen timestep table and writes the checkpoint in the pruned layout, which loads like the released pruned
 checkpoints without the flag and cannot be reduced a second time.
+
+
+### Full-parameter BF16 speed stack chooser
+
+| Option / stack | What it changes | Requirements & key incompatibilities | When to pick |
+| --- | --- | --- | --- |
+| Base BF16 (`minimax_h3_train.py --mixed_precision bf16 --full_bf16`) | Full-parameter BF16 weights + fused Adafactor (`--adafactor_triton` optional) | Single process/GPU; no FP8/INT8 base, no LoRA/overlay/preservation/rollout; `--adafactor_triton` requires `--fused_backward_pass`, `--max_grad_norm 0`, manual-LR Adafactor | Exact BF16 full fine-tuning baseline |
+| `DisplacedRing` (`--block_swap_trainable_ring --h3_split_trainable_ring --use_pinned_memory_for_block_swap --block_swap_ring_size 2`) + `--h3_short_batch_swap` + `--h3_activation_offload_growth_mib 4` | Separate H2D/D2H streams with displaced prefetch; lowers swap count on short clips; bounds reusable activation-offload buffer growth | Requires `--blocks_to_swap`, `--gradient_checkpointing`, `--fused_backward_pass`, pinned RAM; `--h3_short_batch_swap` needs full checkpointing and `gradient_accumulation_steps = 1`; growth MiB needs `--h3_reusable_activation_offload` | When model weights exceed VRAM and the host has sufficient pinned RAM |
+| `--h3_attention_mxfp8 {forward,forward_dx,forward_dx_tma_qkv_dw}` | MXFP8 for `qkv_proj` and `out_proj` (optionally input grad `dx` and BF16 TMA QKV `dw`) | SM120 CUDA GPU + PyTorch Triton runtime (`forward_dx_tma_qkv_dw` also needs Triton `TensorDescriptor.from_tensor`); rejects `--h3_checkpoint_keep qkv/adaln/mlp` | On SM120 GPUs to reduce attention projection compute |
+| `--h3_quartet2_ffn` + `--h3_quartet2_bf16_tail 10` (`--h3_quartet2_backward {nvfp4,mxfp8}`) | NVFP4 Quartet-II main-block FFNs, keeping the last `N` main blocks in BF16 | Linux + CUDA `nvcc`; BF16 Full-FT only; incompatible with FP8/INT8, `--compile_fullgraph`, `--h3_swiglu_chunk_rows`, `--h3_fc2_cache_blocks`, `--h3_checkpoint_keep mlp`, `--h3_freeze_blocks`, and FFN-matching `--h3_freeze_params` | On supported Linux/CUDA toolchains (e.g. 40/10 split with `--h3_quartet2_bf16_tail 10`) |
+| `--h3_multi_timestep_per_clip` | Two independent noise and timestep draws per clip in one optimizer update (`h3_batched_microbatch=True`) | Batch size 1 video `[1,C,T,H,W]`; `gradient_accumulation_steps = 1`; incompatible with `--h3_immiscible`, `--num_timestep_buckets`, `--h3_projection_scale`, `--h3_timestep_focus_probability`, `--h3_sparse_teacher_loss_weight`, `--h3_sparse_router` | To amortize weight/block transfers across two timestep draws per clip |
+| `--h3_immiscible` | Matches existing video noise draws to the closest batch sample by total Euclidean distance | Batch size 1 or 2 (`[B,C,T,H,W]` on same device; batch 1 is a no-op); incompatible with `--h3_multi_timestep_per_clip` | With batch size 2 when pairing video targets to nearest noise draws |
+| `--h3_apollo_mini` | Rank-one BF16 APOLLO-Mini on supported contiguous matrices (FP32 moments, stochastic BF16 writeback, scale `128`, betas `(0.9, 0.999)`, epsilon `1e-6`, norm-growth cap `1.01`; other tensors use Adafactor) | Requires `--adafactor_triton`, `beta1=None`, `weight_decay=0`; resume with the same setting | To replace full Adafactor states on supported dense matrices |
 
 ```shell
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTORCH_ALLOC_CONF=expandable_segments:True accelerate launch \
@@ -1695,7 +1780,7 @@ ring's step time (table below). Fall back to the ordinary swap only when the hos
 For dense training, `--save_state` writes a standalone `*-state` directory containing the full transformer, optimizer,
 scheduler, RNG and training position. Budget disk space for a full model in each retained state, in addition to the ordinary
 weight checkpoints. Packed ring tensors are streamed without a whole-model CPU clone. Resume from the state directory,
-not the neighboring weight file. Incomplete legacy ring states are rejected; a complete legacy state is accepted only when
+not the neighboring weight file. Incomplete ring states from earlier builds are rejected; a complete earlier-format state is accepted only when
 all model names, shapes and dtypes match. Starting a new run from an ordinary checkpoint restores weights only.
 An interrupted dense save retains `h3_dense_state.incomplete`; `--resume` and `--autoresume` reject that directory.
 
@@ -1713,6 +1798,13 @@ manual-learning-rate Adafactor arguments; if you replace `--optimizer_args`, inc
 | `--block_swap_ring_size N` | Number of reusable GPU block buffers for the trainable ring; `2` enables double buffering. |
 | `--block_swap_pin_pool_blocks N` | Group up to `N` trainable-ring CPU masters per pinned allocation; default `1`. |
 | `--h3_short_batch_swap SWAP MAX_LATENT_FRAMES` | Use a smaller trainable-ring swap count for video batches within this latent-frame limit. Requires full gradient checkpointing and one microbatch per step. |
+| `--h3_apollo_mini` | Dense rank-one BF16 APOLLO-Mini optimizer on supported contiguous matrices (FP32 moments, stochastic BF16 writeback, scale `128`, betas `(0.9, 0.999)`, epsilon `1e-6`, norm-growth cap `1.01`); other tensors use Adafactor. Requires `--adafactor_triton`, `beta1=None`, and `weight_decay=0`; resume with the same setting. |
+| `--h3_quartet2_ffn` | NVFP4 Quartet-II FFN projections for BF16 full fine-tuning. Requires Linux and CUDA `nvcc`. See incompatibilities below. |
+| `--h3_quartet2_backward` | Backward precision for `--h3_quartet2_ffn`: `nvfp4` (default) or `mxfp8` (SM120 GPUs). Rejected unless `--h3_quartet2_ffn` is enabled. |
+| `--h3_quartet2_bf16_tail N` | Keep BF16 FFNs in the last `N` main blocks when `--h3_quartet2_ffn` is enabled (`0` default); `N` must leave at least one Quartet-II main block. The 40/10 split with `nvfp4` backward has been measured. |
+| `--h3_attention_mxfp8 {off,forward,forward_dx,forward_dx_tma_qkv_dw}` | Use MXFP8 for QKV and attention output projections during SM120 full fine-tuning (`off` default). `forward_dx` also uses MXFP8 for input gradients; `forward_dx_tma_qkv_dw` adds a BF16 TMA kernel for the QKV weight gradient. |
+| `--h3_multi_timestep_per_clip` | Train on two independent noise and timestep draws per video clip in one optimizer update; forces `h3_batched_microbatch=True`. Requires batch size 1 and timestep bucketing disabled. |
+| `--h3_fc2_cache_blocks N` | Cache FC2 output in the first `N` (`0..50`) checkpointed main blocks during full fine-tuning; `0` disables. |
 | `--h3_immiscible` | Opt into matching existing video noise draws to the closest batch assignment by total Euclidean distance. Requires matching floating-point `[B,C,T,H,W]` video and noise on the same device, with batch size 1 or 2; batch size 1 is unchanged. |
 | `--h3_adaln_rank 16` | Train the rank-reduced AdaLN projections instead of the full 13.0B AdaLN weights; the saved checkpoint carries `adaln_t_table` and the reduced weights (metadata `ss_h3_adaln_layout=pruned`). Rejected on already-pruned and INT8 ConvRot sources. |
 | `--h3_freeze_blocks 0-19,45` | Keep these transformer blocks frozen: they get no gradient, no optimizer state, and are saved unchanged. Indices outside the model are an error. |
@@ -1721,6 +1813,15 @@ manual-learning-rate Adafactor arguments; if you replace `--optimizer_args`, inc
 | `--mem_eff_save` | Stream native transformer tensors during `.safetensors` output; enabled by default. |
 | `--no_mem_eff_save` | Write checkpoints with the ordinary safetensors writer instead of the streaming one; needs the whole checkpoint contiguous in host memory. |
 | `--skip_final_save` | Skip the automatic final model checkpoint and final training state on completion or dashboard stop, including with `--save_state` or `--save_state_on_train_end`. Off by default. Step/epoch checkpoints and manual save requests still save; an explicit save-and-stop request overrides this flag. Pending background saves finish before exit. |
+
+
+### Full-FT constraints and incompatibilities
+
+- **`--h3_quartet2_ffn`:** BF16 full fine-tuning only (`--mixed_precision bf16 --full_bf16`; rejects `--full_fp16` and LoRA/adapter weights). Incompatible with `--fp8_base`, `--h3_fp8_scaled_mm`, `--int8_convrot_base`, `--h3_convrot_int8`, `--h3_int8_attention`, `--compile_fullgraph`, `--h3_swiglu_chunk_rows`, `--h3_fc2_cache_blocks`, `--h3_checkpoint_keep mlp`, `--h3_freeze_blocks`, and `--h3_freeze_params` patterns matching any main-block `fc1` or `fc2` weight.
+- **`--h3_attention_mxfp8`:** Full fine-tuning only; rejects `--h3_checkpoint_keep` values `qkv`, `adaln`, or `mlp` (`none` and `attention` are allowed). Requires an SM120 CUDA GPU and the PyTorch Triton runtime (`forward_dx_tma_qkv_dw` additionally requires Triton `TensorDescriptor.from_tensor` support).
+- **`--h3_multi_timestep_per_clip`:** Full fine-tuning only with batch size 1 (`[1, C, T, H, W]` video clip) and `--gradient_accumulation_steps 1`. Incompatible with `--h3_immiscible`, `--num_timestep_buckets`, `--h3_projection_scale`, `--h3_timestep_focus_probability`, `--h3_sparse_teacher_loss_weight`, and `--h3_sparse_router`.
+- **`--h3_immiscible`:** Full fine-tuning only, batch size 1 or 2 with matching floating-point `[B, C, T, H, W]` video latents and noise on the same device (batch size 1 is a no-op). Incompatible with `--h3_multi_timestep_per_clip`.
+- **`--h3_fc2_cache_blocks`:** Full fine-tuning only (`0..50`); requires `--gradient_checkpointing` without `--gradient_checkpointing_cpu_offload` or `--h3_checkpoint_keep` (`none` only). Incompatible with `--compile_fullgraph`, `--h3_swiglu_chunk_rows`, `--block_swap_granularity layer`, and `--h3_quartet2_ffn`.
 
 The combination `--blocks_to_swap 48`, the trainable ring, and `--block_swap_ring_size 2` minimizes resident model blocks for
 full-parameter training, but its host-memory and transfer requirements are high. Fit also depends on resolution, frame length,
@@ -1807,7 +1908,7 @@ Use an adapter built for the checkpoint being trained. Do not apply these FL2VA 
 
 Cache text with `--cache_guidance_empty`, then add
 `--h3_repair_reference empty --h3_repair_scale 0.86,4.24` to the LoRA training command.
-This experimental objective reconstructs a less amplified prediction from the frozen checkpoint;
+This objective reconstructs a less amplified prediction from the frozen checkpoint;
 it does not recover the original undistilled teacher. The example scale is checkpoint-specific.
 A constant scale must be at least 1; `intercept,slope` uses `max(1, intercept + slope*sigma)`.
 
@@ -1846,7 +1947,7 @@ of the checkpoint's within a few hundred steps.
 - **Flags:** none.
 
 The [DiffSynth-Studio training adapter](https://huggingface.co/DiffSynth-Studio/MiniMax-H3-TrainingAdapter)
-is another experimental adapter option; verify its checkpoint and task compatibility before use.
+is another adapter option; verify its checkpoint and task compatibility before use.
 
 #### Teacher matching
 
@@ -1951,7 +2052,7 @@ input adapters when resuming. Automatic scaling requires validation with those a
 
 Requires empty-conditioning caches and the stock H3 LoRA module. Merged base weights, SDS-LoRA,
 full fine-tuning, caption dropout, and other replacement objectives are unsupported.
-These objectives are experimental; compare output quality with ordinary LoRA training.
+Compare output quality with ordinary LoRA training.
 
 #### SOAR correction training
 
@@ -2070,7 +2171,7 @@ is measured against the frozen empty branch, so it goes together with the null a
   reference-privileged teacher (Ref2VA) it keeps a longer field at the same direction; part of that recipe. With a
   keyframe teacher and a trigger word (FL2VA) it suppresses the concept: the teacher's direction is the base's, and
   following it alone leaves nothing to learn. Do not use it there. Upstream musubi-tuner applies the same split to
-  its off-policy teacher-matching loss (kohya-ss/musubi-tuner#1065, #1086).
+  its off-policy teacher-matching loss.
 
 #### NAFP: Null-Anchored Field Preservation
 
@@ -2090,22 +2191,42 @@ together. The anchor fixes the reference point, the teacher sets the direction, 
 #### Two-teacher distillation
 
 The adapter is fitted to two frozen targets at the same noisy state instead of to the data: a concept teacher
-under the trigger, the untouched base under the trigger-free version of the same caption. The clips supply the
-states, not the targets.
+under the trigger, and the untouched base under the trigger-free version of the same caption. The clips supply the
+states, not the targets. The teacher is a second frozen LoRA on the same transformer, live only on its own forward;
+it is never merged, never optimized, and never written to a checkpoint.
+
+Two forms. Two commands, with a teacher trained beforehand:
+
+```shell
+python minimax_h3_cache_text_encoder_outputs.py ... \
+  --h3_dop_trigger "xyz style" --h3_dop_caption_mode bare
+
+accelerate launch minimax_h3_train_network.py ... \
+  --h3_dop_trigger "xyz style" --h3_dop_caption_mode bare \
+  --h3_two_teacher_weights teacher.safetensors --h3_two_teacher_loss_weight 1.0
+```
+
+One command, with `--h3_two_teacher_snapshot_step N` in place of `--h3_two_teacher_weights`: the run trains the
+concept up to step `N`, freezes the adapter as the teacher, and distils for the rest of the run. The student keeps
+its weights across the switch. The teacher is written to `<output_dir>/<output_name>-teacher-step<N>.safetensors`.
 
 - **Applies to:** the T2VA/FL2VA family, any concept an adapter can carry. Rejected for Ref2VA and with
-  `--h3_adapter_prompt_only`. Rejected with `--h3_rollout_supervision` and `--h3_guidance_distillation_scale`,
-  except under `--h3_two_teacher_snapshot_step`, which runs them before the switch.
+  `--h3_adapter_prompt_only`.
 - **Advantages:** the trigger-free prediction stays at the base's. No teacher dataset and no rollout: only the
   trigger-free text cache. About **1.6x** a plain step.
-- **Disadvantages:** needs a teacher, so two phases, as two commands or one with
-  `--h3_two_teacher_snapshot_step`. The concept is bounded by the teacher's and lands below it. States from a
-  corpus unrelated to the concept transfer it weakly.
-- **Flags:** `--h3_two_teacher_weights`, `--h3_two_teacher_loss_weight`; optionally
-  `--h3_two_teacher_bare_weight`, `--h3_two_teacher_data_weight`, `--h3_two_teacher_sigma_min`,
-  `--h3_two_teacher_multiplier`, `--h3_two_teacher_snapshot_step`. Needs a text cache written with `--h3_dop_trigger` and
-  `--h3_dop_caption_mode bare`, and the same values passed to training. See
-  [Two-teacher distillation](#two-teacher-distillation) under the auxiliary objectives for the caching command.
+- **Disadvantages and limits:** needs a teacher (two phases, via two commands or `--h3_two_teacher_snapshot_step`).
+  The concept is bounded by the teacher's and lands below it; states from a corpus unrelated to the concept transfer it
+  weakly. Trigger-free behaviour on captions outside the training corpus, and the equivalence of
+  `--h3_two_teacher_snapshot_step` to the two-command form, are not established.
+- **Requirements:**
+  - Text cached with `--h3_dop_trigger` and `--h3_dop_caption_mode bare`, the same values passed to training; cache identity is checked before the first step.
+  - `--h3_two_teacher_weights` and `--h3_two_teacher_snapshot_step` are mutually exclusive; one is required.
+  - `--h3_rollout_supervision` and `--h3_guidance_distillation_scale` are rejected, except under `--h3_two_teacher_snapshot_step`, where they run before the switch and stand down at it.
+  - `--h3_two_teacher_snapshot_step` is rejected with `--scale_weight_norms`, and must be below the run's resolved step count.
+  - A run resumed past the snapshot step is refused because the teacher is not in the checkpoint; continue as the two-command form with the boundary checkpoint as `--h3_two_teacher_weights`.
+- **Behaviour and flags:** `--h3_two_teacher_weights`, `--h3_two_teacher_loss_weight`; optionally
+  `--h3_two_teacher_bare_weight`, `--h3_two_teacher_data_weight` (`0` trains on the two teachers alone; above `0` mixes the ordinary data objective back in), `--h3_two_teacher_sigma_min`,
+  `--h3_two_teacher_multiplier`, `--h3_two_teacher_snapshot_step`. Caption-dropout steps and steps below `--h3_two_teacher_sigma_min` train the ordinary objective. The trigger-free arm is backpropagated before the ordinary pass so variable prompt lengths stay compatible with activation checkpointing and block swapping. Reports `loss/two_teacher_trigger`, `loss/two_teacher_bare`, and `h3/two_teacher_active`.
 
 #### Stability controls
 
@@ -2306,88 +2427,20 @@ Variations. `--h3_two_teacher_bare_weight` above `1.0` lowers the leak further a
 `--h3_two_teacher_data_weight 0.0` trains on the two teachers alone, at the same cleanliness and slightly less
 concept. Train the states on the concept's own corpus.
 
-## Inference
-
-```shell
-python minimax_h3_generate_video.py \
-  --model /path/to/minimax_h3_fl2va_bf16.safetensors \
-  --text_encoder /path/to/qwen3vl_32b_minimax_h3_bf16.safetensors \
-  --vae /path/to/minimax_h3_video_vae_fp16.safetensors \
-  --audio_vae /path/to/minimax_h3_audio_vae_fp32.safetensors \
-  --prompt "A traveler walks through a sunlit mountain valley while birds sing." \
-  --duration 5 --ratio 16:9 --steps 20 --seed 42 \
-  --output output.mp4
-```
-
-| Option | Purpose |
-| --- | --- |
-| `--first_frame` / `--last_frame` | Keyframe conditioning at the ends. |
-| `--keyframe INDEX:PATH` | Image guide at an arbitrary latent frame, repeatable; negative indices count from the end. With the Ref2VA checkpoint it may be combined with ordinary image/video/audio references. |
-| `--guide_image PIXEL_FRAME:PATH` / `--guide_video PIXEL_FRAME:PATH` / `--guide_audio PIXEL_FRAME:PATH` | Comfy-style Ref2VA guides on the decoded 24-fps pixel timeline. Repeat them; image/video and audio entries with the same origin form one AV guide. Negative origins count from the end. Videos are cropped to the remaining target and to a valid `17k+5` length (batches shorter than five frames use their first image); audio is cropped to the remaining audio timeline. Ordinary references may be present or omitted. |
-| `--reference_image` / `--reference_video` / `--reference_audio` | Ref2VA references; audio must accompany an image or video. A reference video's own soundtrack is included automatically, so do not also pass it as `--reference_audio`. Requires the Ref2VA checkpoint. |
-| `--reference_image_size_mode` | Ref2VA image sizing: `short_edge` keeps the released behavior; `target_area` preserves aspect ratio and uses approximately the target output area. |
-| `--reference_image_short_edge` | Reference-image short edge in `short_edge` mode (default 2048). |
-| `--reference_image_max_pixels` | Optional pixel-area cap in `target_area` mode; `0` uses the target output area. |
-| `--reference_video_short_edge` | Reference-video short edge (default 768, minimum 32). Lower values reduce Ref2VA reference rows, speed cost, and VRAM. |
-| `--reference_video_max_pixels` | Maximum pixels per reference-video frame after aspect-preserving resize (default 768×1344, minimum 1024). The cap is enforced on the final 32-aligned dimensions, so extreme aspect ratios are downscaled rather than rounded back over it. |
-| `--reference_video_fps` | Caching and training only; no inference flag. Subsample every reference video to this many frames per **source** second so the whole clip conditions the model instead of only its opening span. `0` (default) truncates the reference to the target's frame count. Frame `k` is source frame `round(k × source_fps / F)`, and the result is snapped to the nearest legal reference length (`1` or `17n+5`) that still fits the target's frame budget, truncating or padding with the final frame to reach it. The subsampled reference video spans the whole clip while its paired soundtrack still covers only the clip's opening span. |
-| `--lora_weight` / `--lora_multiplier` | Attach saved adapters. ComfyUI key names are converted; incompatible module keys are rejected. |
-| `--h3_learned_context` | Prepend a post-Qwen H3 learned context; multimodal composition uses our inference, while text-only composition can use stock Load Conditioning. Repeat the option to concatenate contexts in command-line order. It composes with all attached LoRAs. |
-| `--h3_learned_context_multiplier` | Scale the corresponding learned context; omitted entries default to `1`. A value of `0` removes that context completely. Negative values are allowed for experimentation but are not a mathematically guaranteed inverse because context tokens influence nonlinear attention rather than adding a direction directly to the latent. |
-| `--steps` | Sigma grid points including terminal zero, so `20` runs 19 evaluations. |
-| `--latent_upscaler` / `--latent_upscale_scale` | Apply a trained latent upscaler before decoding. The default scale `1.0` leaves the latent unchanged. |
-| `--first_pass_scale` / `--first_pass_steps` | Denoise first at this canvas scale, then refine at full size. `0` disables the first pass; its step count otherwise defaults to `--steps`. |
-| `--second_pass_strength` | Fraction of the denoising schedule used by the full-size refinement; default `0.5`. |
-| `--first_pass_lora` | Apply attached LoRAs to the first pass as well as the refinement; off by default. |
-| `--h3_null_guidance_scale 0.0` | Classifier-free guidance at sampling time against the base checkpoint's empty-prompt branch: the prompted forward runs with the adapters, the null-prompt forward with them off, combined as `null + scale * (prompted - null)`. Restores the amplification a plainly trained adapter lost (its field settles near `1/w` of the base's, so a scale near `w`, measured at 4-5, brings it back). Two forwards per step. Needs `--lora_weight`; skipped on a first pass that runs without the adapters. |
-
-The `--reference_video_*` values enter the cache identity: pass the same value to `minimax_h3_cache_latents`,
-`minimax_h3_cache_text_encoder_outputs` and training, and re-cache both stages when one changes. The sizing values
-(`--reference_image_short_edge` and the max-pixel caps) must match at inference too; `--reference_video_fps` has no
-inference flag, because a reference supplied at generation time is sampled by the caller.
-
-For a conditioned still image, select `--h3_image_mode first` with `--first_frame`, or `first_last` with both endpoint
-images, and use an image extension for `--output`. The default 5-frame grid is decoded through the video VAE and
-`--h3_select_frame` chooses the saved frame; the audio VAE is not required for image-file output.
-
-`--fp8_base`, `--int8_convrot_base`, and the block-swap options are available here too. Output is a synchronized H.264/AAC MP4
-with a JSON sidecar recording prompt, geometry, schedule, LoRA names, timings, and memory peaks.
-
-The released weights are CFG-distilled: inference runs one evaluation per step with no negative-prompt branch.
-
-### Use a learned context
-
-Pass the saved file to `minimax_h3_generate_video.py`:
-
-```shell
-python minimax_h3_generate_video.py \
-  --model /path/to/minimax_h3_fl2va_bf16.safetensors \
-  --text_encoder /path/to/qwen3vl_32b_minimax_h3_bf16.safetensors \
-  --vae /path/to/minimax_h3_video_vae_fp16.safetensors \
-  --audio_vae /path/to/minimax_h3_audio_vae_fp32.safetensors \
-  --prompt "a person in a studio" --seed 42 \
-  --h3_learned_context output/my_context.safetensors \
-  --output context.mp4
-```
-
-Repeat `--h3_learned_context` to prepend multiple learned contexts in command-line order. Repeat
-`--h3_learned_context_multiplier` to scale the corresponding files; omitted multipliers default to `1`, and `0` disables that
-context. Learned contexts can be used together with `--lora_weight`.
-
-New context files contain a post-Qwen `conditioning` tensor shaped `[1, tokens, 5120]`.
-For a **text-only** prompt, stock ComfyUI can load this file using **Load Conditioning** (`ConditioningLoader`), then
-prepend it with **Conditioning (Concat)**: context on `conditioning_to`, encoded prompt on `conditioning_from`.
-For text-only replace, use the loaded conditioning alone. Nonzero multipliers can use **Conditioning (Multiply)**; at zero,
-omit the prefix entirely rather than leaving zero-valued tokens. Concatenate multiple contexts in CLI order.
-Do not use `embedding:my_context`: textual inversion inserts values before Qwen, whereas these contexts are trained after Qwen.
-Legacy `qwen3vl_32b` context files remain readable locally.
-
-**Multimodal context composition requires our inference/sampling implementation.** Stock Concat does not combine the
-H3 token tags and reference metadata needed for multimodal reference-conditioned prompts.
-
 ## One-frame images and ordered FL2VA controls
 
-Use `--frame_count 1` to generate a PNG with a single target video latent. One-frame generation is experimental; three or more FL2VA controls are also experimental. Compare results with one or two controls before choosing a dataset layout.
+> [!WARNING]
+> **Custom conditioning is not supported by stock ComfyUI inference.** Arbitrary timed one-frame controls/targets,
+> joint image slots, shared slot noise, non-default `--h3_reference_route` layouts and learned contexts combined with
+> multimodal Qwen conditioning require this trainer's inference implementation. Loading the weights alone into stock
+> ComfyUI does not reproduce these layouts. Use `minimax_h3_generate_video.py` or the training-time sampling path
+> described below, with matching layout, route and noise settings. These are experimental features: implementation
+> support does not establish a quality improvement.
+>
+> Ordinary FL2VA first/last endpoints, Ref2VA references and same-resolution aligned/timeline guides remain expressible
+> with stock H3 nodes. The custom layout warning does not apply to those ordinary paths.
+
+Use `--frame_count 1` to generate a PNG with a single target video latent. One-frame generation and three or more FL2VA controls are experimental; compare results with one or two controls before choosing a dataset layout.
 
 Add these options to the [inference command](#inference), using the FL2VA checkpoint:
 
@@ -2434,20 +2487,15 @@ Caption with numbered pictures --w 512 --h 512 --f 1 --s 30 --ci /images/a.png -
 
 `--i` and `--ei` are the two-slot aliases and cannot be mixed with `--ci`.
 
-`--skip_existing` rebuilds outdated one-frame latent caches; legacy endpoint caches require re-caching. Changing only timestamps rebuilds latents; changing control files also rebuilds text embeddings. Existing video caches retain their format.
+`--skip_existing` rebuilds outdated one-frame latent caches; earlier endpoint-only caches require re-caching. Changing only timestamps rebuilds latents; changing control files also rebuilds text embeddings. Existing video caches retain their format.
 
 In the dashboard, enable **One-frame images** for caching and training, then set the image dataset's control and target indices. For generation, enable **One-frame image**, enter the ordered condition paths and frame positions, and choose an output name; the output is a PNG.
 
 ### One-frame images with several target slots
 
-> [!WARNING]
-> This section uses custom H3 layouts. Stock ComfyUI nodes do not implement these joint slots, signed target/control
-> placement, coupled slot noise or non-dual ghost-reference layouts. Use our standalone generator or training previews
-> with the same settings used for training.
-
 One-frame mode can generate and train several target images jointly in one forward pass. Each target slot is its own
 single-frame latent, encoded and decoded separately by the video VAE, placed at its own 24 fps pixel-frame index. Slot
-indices may be negative. Experimental.
+indices may be negative.
 
 | Option | Where | Values | Effect |
 | --- | --- | --- | --- |
@@ -2545,15 +2593,3 @@ On Windows, run `launch_musubi_dashboard.bat`, which passes `--host 127.0.0.1`. 
 > The dashboard can launch arbitrary training processes with the permissions of its user. Do not bind it to a public interface unless access is protected. For remote use, keep `--host 127.0.0.1` and use an SSH tunnel.
 
 Frontend developers can rebuild the bundled assets with `npm ci && npm run build` in `src/musubi_tuner/gui_dashboard/frontend`.
-
-### FL2VA sampling methods and schedules
-
-Choose `--sampler euler|sde|res_2s|res_2m` and `--base_schedule linear|beta|beta57`.
-Defaults are Euler and linear. `--video_shift` and `--audio_shift` default to 12 and 3;
-custom values must be finite and positive.
-
-SDE noise is controlled by `--sde_eta` in `[0, 1]`; zero is deterministic.
-RES 2S adds model evaluations and supports `--res_c2` tuning.
-Step count includes the terminal zero, so model-call counts differ between samplers.
-These options support FL2VA only. Ref2VA requires Euler, linear, and default shifts.
-Compare alternatives on your data; they do not guarantee better quality.
