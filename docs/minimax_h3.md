@@ -257,6 +257,7 @@ This example uses the optional pre-quantized conditioner from [Model download](#
   values cost less transfer and keep more blocks resident. Streaming works with BF16 and both NVFP4 modes, not with the
   bitsandbytes `int8` or `nf4` loaders.
 - If the full BF16 conditioner fits, use `--text_encoder_quantization none` without streaming.
+- `--text_encoder_dtype bfloat16` is the required compute dtype for text-cache generation and the default.
 - Add `--cache_guidance_empty` if training will use caption dropout or guidance distillation.
 
 ### Start FL2VA training
@@ -404,6 +405,8 @@ python minimax_h3_generate_video.py \
 | `--reference_video_max_pixels` | Maximum pixels per reference-video frame after aspect-preserving resize (default 768×1344, minimum 1024). The cap is enforced on the final 32-aligned dimensions, so extreme aspect ratios are downscaled rather than rounded back over it. |
 | `--reference_video_fps` | Caching and training only; no inference flag. Subsample every reference video to this many frames per **source** second so the whole clip conditions the model instead of only its opening span. `0` (default) truncates the reference to the target's frame count. Frame `k` is source frame `round(k × source_fps / F)`, and the result is snapped to the nearest legal reference length (`1` or `17n+5`) that still fits the target's frame budget, truncating or padding with the final frame to reach it. The subsampled reference video spans the whole clip while its paired soundtrack still covers only the clip's opening span. |
 | `--lora_weight` / `--lora_multiplier` | Attach saved adapters. ComfyUI key names are converted; incompatible module keys are rejected. |
+| `--compile_backend` / `--compile_mode` | Inference compiler backend and mode when `--compile` is enabled. Defaults are `inductor` and `max-autotune-no-cudagraphs`. |
+| `--compile_dynamic` / `--compile_cache_size_limit` | Set dynamic-shape handling (`true`, `false`, or `auto`) and the Dynamo graph cache limit. |
 | `--h3_learned_context` | Prepend a post-Qwen H3 learned context; multimodal composition uses our inference, while text-only composition can use stock Load Conditioning. Repeat the option to concatenate contexts in command-line order. It composes with all attached LoRAs. |
 | `--h3_learned_context_multiplier` | Scale the corresponding learned context; omitted entries default to `1`. A value of `0` removes that context completely. Negative values are allowed for experimentation but are not a mathematically guaranteed inverse because context tokens influence nonlinear attention rather than adding a direction directly to the latent. |
 | `--steps` | Sigma grid points including terminal zero, so `20` runs 19 evaluations. |
@@ -1546,6 +1549,7 @@ you intend to keep. The two validation probes cost extra no-grad forwards per va
 | `--h3_profile_steps N` | After three warm-up optimizer steps, record the next `N` with `torch.profiler` and print one table of device time per kernel category — attention, GEMM, host↔device swap (`Memcpy HtoD/DtoH`, i.e. block swap and offload traffic), elementwise/other — plus the idle time of the window outside the union of all kernel intervals. Details below. |
 | `--h3_validation_field_probe` | Report what the adapter did to the guidance field, measured against the frozen base on the validation items. Details below. |
 | `--h3_validation_rollout_probe N` | Roll the adapter and the frozen base from the same noise for `N` Euler steps and report, at the states reached, the adapter's clean-clip error and the surviving field. The field probe measures on noised data states, which generation never visits. Details below. |
+| `--h3_validation_rollout_stop` | Unshifted sigma where the validation rollout stops (default `0.5`). Lower values walk further with the same step count. |
 
 **`--h3_profile_steps`.** Kernels and copies overlap across streams, so the category shares can add up to more than the busy time. The forward carries `h3.adaln`, `h3.attn`, `h3.mlp` and `h3.lora` labels, visible when the trace is inspected; outside profiling they cost a flag read per block, negligible next to its compute. Written to the log and to `<output_dir>/<output_name>_profile.txt`, which also lists the 30 heaviest kernels by name with the category each was filed under, so a kernel the patterns miss can be fixed from the file without a rerun; the profiler then stops and training continues. The run must be at least `3 + N` optimizer steps long, and a run that ends earlier still writes what the window holds. `0` (default) disables.
 
