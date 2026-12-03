@@ -1031,6 +1031,12 @@ ranks from that file. Use `--save_state_on_train_end` if only the final state is
 rejected instead of silently restarting at step zero. Add `--autoresume` to select the highest-step complete state matching
 `--output_name` in `--output_dir`; an explicit `--resume` path takes priority.
 
+For stock H3 LoRA, `--network_args loraplus_lr_ratio=2` gives the B/up weights twice the A/down learning rate.
+Omitting the ratio puts both in one optimizer group; `1` keeps separate groups at the same rate, and `0` excludes B
+from the optimizer. Keep the same ratio and network construction arguments when resuming: the saved optimizer restores
+its own group learning rates. Older states created with `--network_weights --dim_from_weights` ignored this argument;
+omit it when resuming those states, even if it appeared in the original command, to preserve their optimizer groups.
+
 Add `--async_checkpoint_save` to keep periodic saves off the training thread; see [Key options](#key-options).
 
 For an external save trigger, provide one or both request paths:

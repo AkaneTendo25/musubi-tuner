@@ -2838,6 +2838,19 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
     def load_network_weights(self, path: str, network_module_name: str) -> dict[str, torch.Tensor]:
         return self.convert_weight_keys(load_file(path), network_module_name)
 
+    def _build_network(self, args, accelerator, transformer, vae, weight_dtype):
+        network = super()._build_network(args, accelerator, transformer, vae, weight_dtype)
+        if (
+            network is not None
+            and args.dim_from_weights
+            and args.network_module in ("networks.lora_minimax_h3", "musubi_tuner.networks.lora_minimax_h3")
+        ):
+            net_kwargs = dict(arg.split("=") for arg in (args.network_args or []))
+            ratio = net_kwargs.get("loraplus_lr_ratio")
+            if ratio is not None:
+                network.set_loraplus_lr_ratio(float(ratio))
+        return network
+
     def load_trained_network_weights(self, network, path: str, network_module):
         """Load ``--network_weights`` in any supported key format, refusing tensors that match no module."""
         if not str(path).endswith(".safetensors"):
