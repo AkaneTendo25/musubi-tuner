@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -234,7 +234,21 @@ def _source_frame_limit(target_frames: int, source_fps: float) -> int:
     return max(1, math.ceil((target_frames - 0.5) / (VIDEO_FPS / source_fps)))
 
 
-def _decode_video(path: Path, target_frames: int | None = None) -> tuple[np.ndarray, float]:
+def _reference_subsample_indices(source_fps: float, sample_fps: float) -> Iterator[int]:
+    if source_fps <= 0 or sample_fps <= 0:
+        raise ValueError("H3 reference video subsampling requires positive source and sample frame rates")
+    stride = source_fps / sample_fps
+    step = 0
+    previous = -1
+    while True:
+        index = math.floor(step * stride + 0.5)
+        if index > previous:
+            yield index
+            previous = index
+        step += 1
+
+
+def _decode_video(path: Path, target_frames: int | None = None, *, sample_fps: float | None = None) -> tuple[np.ndarray, float]:
     try:
         import av
 
@@ -248,9 +262,14 @@ def _decode_video(path: Path, target_frames: int | None = None) -> tuple[np.ndar
             source_fps = float(rate)
             source_limit = _source_frame_limit(target_frames, source_fps) if target_frames is not None else None
             frames = []
-            for frame in container.decode(stream):
-                frames.append(frame.to_ndarray(format="rgb24"))
-                if source_limit is not None and len(frames) >= source_limit:
+            indices = _reference_subsample_indices(source_fps, sample_fps) if sample_fps is not None else None
+            next_index = next(indices) if indices is not None else None
+            for frame_index, frame in enumerate(container.decode(stream)):
+                if indices is None or frame_index == next_index:
+                    frames.append(frame.to_ndarray(format="rgb24"))
+                    if indices is not None:
+                        next_index = next(indices)
+                if source_limit is not None and frame_index + 1 >= source_limit:
                     break
     except ValueError:
         raise
@@ -281,19 +300,11 @@ def subsample_reference_frames(frames: np.ndarray, source_fps: float, sample_fps
     degenerates to every frame exactly once, because a repeated index is dropped
     rather than duplicated.
     """
-    if source_fps <= 0 or sample_fps <= 0:
-        raise ValueError("H3 reference video subsampling requires positive source and sample frame rates")
-    stride = source_fps / sample_fps
-    total = int(frames.shape[0])
     indices: list[int] = []
-    step = 0
-    while True:
-        index = math.floor(step * stride + 0.5)
-        if index >= total:
+    for index in _reference_subsample_indices(source_fps, sample_fps):
+        if index >= frames.shape[0]:
             break
-        if not indices or index > indices[-1]:
-            indices.append(index)
-        step += 1
+        indices.append(index)
     if not indices:
         raise ValueError("H3 reference video subsampling produced no frames")
     return frames[indices]
@@ -355,8 +366,7 @@ def _prepare_video(
     if validate_reference_video_fps(sample_fps):
         # Subsampling conditions on the whole clip, so the decode cannot stop at
         # the target's worth of source frames the way the truncation path does.
-        frames, source_fps = _decode_video(asset.path)
-        frames = subsample_reference_frames(frames, source_fps, sample_fps)
+        frames, _ = _decode_video(asset.path, sample_fps=sample_fps)
         count = land_reference_frame_count(frames.shape[0], target_frames)
         if frames.shape[0] > count:
             frames = frames[:count]

@@ -4,6 +4,7 @@ import math
 import os
 import re
 import struct
+import sys
 import wave
 from argparse import Namespace
 from pathlib import Path
@@ -2045,11 +2046,112 @@ def _reference_frame_stack(count: int) -> np.ndarray:
 def _fake_decoder(monkeypatch, frames: np.ndarray, source_fps: float) -> None:
     """Stand in for PyAV, honouring the decode limit the truncation path relies on."""
 
-    def decode(_path, target_frames=None):
+    def decode(_path, target_frames=None, *, sample_fps=None):
         limit = None if target_frames is None else _source_frame_limit(target_frames, source_fps)
-        return (frames if limit is None else frames[:limit]), source_fps
+        decoded = frames if limit is None else frames[:limit]
+        if sample_fps is not None:
+            decoded = subsample_reference_frames(decoded, source_fps, sample_fps)
+        return decoded, source_fps
 
     monkeypatch.setattr(h3_references, "_decode_video", decode)
+
+
+def _fake_reference_av(monkeypatch, frames, source_fps):
+    decoded, converted = [], []
+    stream = SimpleNamespace(average_rate=source_fps)
+
+    class Frame:
+        def __init__(self, index):
+            self.index = index
+
+        def to_ndarray(self, *, format):
+            assert format == "rgb24"
+            converted.append(self.index)
+            return frames[self.index].copy()
+
+    class Container:
+        streams = SimpleNamespace(video=[stream])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def decode(self, requested_stream):
+            assert requested_stream is stream
+            for index in range(len(frames)):
+                decoded.append(index)
+                yield Frame(index)
+
+    monkeypatch.setitem(sys.modules, "av", SimpleNamespace(open=lambda _path: Container()))
+    return decoded, converted
+
+
+@pytest.mark.parametrize(
+    ("frame_count", "source_fps", "sample_fps", "sample_count", "landed_count"),
+    [
+        (240, 24.0, 2.0, 20, 22),
+        (100, 25.0, 2.0, 8, 5),
+        (240, 24.0, 96.0, 240, 124),
+        (7, 30.0, 0.5, 1, 1),
+        (100, 24000 / 1001, 2.5, 11, 5),
+    ],
+)
+def test_reference_decode_converts_only_frames_on_subsample_grid(
+    monkeypatch, frame_count, source_fps, sample_fps, sample_count, landed_count
+):
+    frames = _reference_frame_stack(frame_count)
+    decoded, converted = _fake_reference_av(monkeypatch, frames, source_fps)
+    expected_indices = []
+    step = 0
+    stride = source_fps / sample_fps
+    while True:
+        index = math.floor(step * stride + 0.5)
+        if index >= frame_count:
+            break
+        if not expected_indices or index > expected_indices[-1]:
+            expected_indices.append(index)
+        step += 1
+    assert len(expected_indices) == sample_count
+
+    actual, actual_fps = h3_references._decode_video(Path("reference.mp4"), sample_fps=sample_fps)
+
+    assert decoded == list(range(frame_count))
+    assert converted == expected_indices
+    assert actual_fps == source_fps
+    np.testing.assert_array_equal(actual, frames[expected_indices])
+
+    decoded.clear()
+    converted.clear()
+    asset = MediaAsset(Path("reference.mp4"), MediaModality.VIDEO, "reference", metadata={"include_audio": False})
+    item = SimpleNamespace(h3_media_assets=(asset,), frame_count=124)
+    (reference,) = h3_references.prepare_references(
+        item, video_short_edge=CANVAS_MULTIPLE, video_max_pixels=CANVAS_MULTIPLE**2, video_sample_fps=sample_fps
+    )
+    expected = frames[expected_indices][:landed_count]
+    if len(expected) < landed_count:
+        expected = np.concatenate((expected, np.repeat(expected[-1:], landed_count - len(expected), axis=0)))
+    assert decoded == list(range(frame_count))
+    assert converted == expected_indices
+    assert reference.sample_fps == sample_fps
+    np.testing.assert_array_equal(reference.frames, expected)
+
+
+@pytest.mark.parametrize("aligned", [False, True])
+def test_reference_decode_preserves_truncation_and_aligned_paths(monkeypatch, aligned):
+    frames = _reference_frame_stack(60)
+    decoded, converted = _fake_reference_av(monkeypatch, frames, 24.0)
+    asset = MediaAsset(Path("reference.mp4"), MediaModality.VIDEO, "reference")
+    aligned_size = (CANVAS_MULTIPLE, CANVAS_MULTIPLE) if aligned else None
+
+    actual = h3_references._prepare_video(
+        asset, 22, CANVAS_MULTIPLE, CANVAS_MULTIPLE**2, sample_fps=2.0 if aligned else 0.0, aligned_size=aligned_size
+    )
+
+    expected_decoded_count = 60 if aligned else _source_frame_limit(22, 24.0)
+    assert decoded == converted == list(range(expected_decoded_count))
+    np.testing.assert_array_equal(actual, frames[:22])
 
 
 def test_reference_video_fps_default_keeps_the_released_truncation(monkeypatch):
