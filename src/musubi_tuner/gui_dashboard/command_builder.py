@@ -681,8 +681,7 @@ def _build_h3_training_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--h3_training_mode", t.h3_training_mode]
     if t.h3_one_frame:
         cmd.append("--one_frame")
-    if t.h3_loss_balance != "modality":
-        cmd += ["--h3_loss_balance", t.h3_loss_balance]
+    cmd += ["--h3_loss_balance", t.h3_loss_balance]
     if t.h3_video_loss_weight != 1.0:
         cmd += ["--h3_video_loss_weight", str(t.h3_video_loss_weight)]
     if t.h3_audio_loss_weight != 1.0:

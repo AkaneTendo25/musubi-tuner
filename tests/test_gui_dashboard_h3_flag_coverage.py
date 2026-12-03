@@ -26,6 +26,14 @@ def _config(tmp_path: Path) -> ProjectConfig:
     return config
 
 
+def test_h3_loss_balance_matches_dashboard_selection(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    for mode in ("modality", "token"):
+        config.training.h3_loss_balance = mode
+        argv = build_training_cmd(config)
+        assert argv[argv.index("--h3_loss_balance") + 1] == mode
+
+
 def test_every_new_h3_training_control_emits_its_flag(tmp_path: Path) -> None:
     config = _config(tmp_path)
     values = {
