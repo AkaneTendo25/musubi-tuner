@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 from torch import nn
@@ -316,15 +317,62 @@ class MiniMaxH3AudioAttnProjection(nn.Module):
         return hidden_states + self.mlp(self.norm2(hidden_states))
 
 
+def _resolve_audio_chunk_steps(
+    explicit_steps: int | None,
+    instance_steps: int | None,
+    default_steps: int,
+) -> int | None:
+    if explicit_steps is not None:
+        if explicit_steps <= 0:
+            raise ValueError(f"chunk_core_steps must be positive, got {explicit_steps}")
+        return explicit_steps
+    if instance_steps is not None:
+        if instance_steps <= 0:
+            raise ValueError(f"chunk_core_steps must be positive, got {instance_steps}")
+        return instance_steps
+    raw_env = os.environ.get("MUSUBI_TUNER_H3_AUDIO_VAE_CHUNK_STEPS", "").strip().lower()
+    if not raw_env or raw_env in ("0", "off", "false", "none"):
+        return None
+    if raw_env == "auto":
+        return default_steps
+    try:
+        parsed = int(raw_env)
+    except ValueError as exc:
+        raise ValueError(f"Invalid MUSUBI_TUNER_H3_AUDIO_VAE_CHUNK_STEPS={raw_env!r}") from exc
+    if parsed <= 0:
+        raise ValueError(f"MUSUBI_TUNER_H3_AUDIO_VAE_CHUNK_STEPS must be positive, got {parsed}")
+    return parsed
+
+
 class MiniMaxH3AudioEncoderModel(nn.Module):
     """Encoder-only FP32 MiniMax H3 audio VAE used for deterministic caches."""
 
     hop_length = 800
+    # 5-stage DAC conv backbone (strides 2,4,4,5,5; dilations 1,3,9) has <= 9,317-sample one-sided reach (< 12 steps).
+    default_chunk_core_steps = 200
+    min_chunk_halo_steps = 12
+    default_chunk_halo_steps = min_chunk_halo_steps
 
-    def __init__(self, latents_mean: tuple[float, ...], latents_std: tuple[float, ...]) -> None:
+    def __init__(
+        self,
+        latents_mean: tuple[float, ...],
+        latents_std: tuple[float, ...],
+        *,
+        chunk_core_steps: int | None = None,
+        chunk_halo_steps: int = default_chunk_halo_steps,
+    ) -> None:
         super().__init__()
         if len(latents_mean) != 32 or len(latents_std) != 32:
             raise ValueError("MiniMax H3 audio latent statistics must contain 32 channels")
+        if chunk_core_steps is not None and chunk_core_steps <= 0:
+            raise ValueError(f"chunk_core_steps must be positive, got {chunk_core_steps}")
+        if chunk_halo_steps < self.min_chunk_halo_steps:
+            raise ValueError(
+                f"chunk_halo_steps must be >= {self.min_chunk_halo_steps} to preserve encoder receptive field, "
+                f"got {chunk_halo_steps}"
+            )
+        self.chunk_core_steps = chunk_core_steps
+        self.chunk_halo_steps = chunk_halo_steps
         self.encoder = MiniMaxH3AudioEncoder(d_model=64, strides=(2, 4, 4, 5, 5), d_latent=2048)
         self.pre_block = MiniMaxH3AudioAttnProjection(2048, 32, num_heads=8)
         self.mean_proj = nn.Conv1d(32, 32, 1)
@@ -332,15 +380,41 @@ class MiniMaxH3AudioEncoderModel(nn.Module):
         self.register_buffer("latents_mean", torch.tensor(latents_mean, dtype=torch.float32), persistent=False)
         self.register_buffer("latents_std", torch.tensor(latents_std, dtype=torch.float32), persistent=False)
 
-    def encode(self, waveform: torch.Tensor) -> torch.Tensor:
+    def encode(
+        self,
+        waveform: torch.Tensor,
+        *,
+        chunk_core_steps: int | None = None,
+        chunk_halo_steps: int | None = None,
+    ) -> torch.Tensor:
         if waveform.ndim != 3 or waveform.shape[1] != 1:
             raise ValueError(f"audio waveform must have shape [B, 1, samples], got {tuple(waveform.shape)}")
+        if waveform.shape[-1] == 0:
+            raise ValueError("audio waveform must be non-empty")
         if waveform.dtype is not torch.float32:
             raise ValueError("MiniMax H3 audio VAE input must be float32")
+        core_steps = _resolve_audio_chunk_steps(chunk_core_steps, self.chunk_core_steps, self.default_chunk_core_steps)
+        halo_steps = self.chunk_halo_steps if chunk_halo_steps is None else chunk_halo_steps
+        if halo_steps < self.min_chunk_halo_steps:
+            raise ValueError(
+                f"chunk_halo_steps must be >= {self.min_chunk_halo_steps} to preserve encoder receptive field, got {halo_steps}"
+            )
         right_pad = math.ceil(waveform.shape[-1] / self.hop_length) * self.hop_length - waveform.shape[-1]
         if right_pad:
             waveform = F.pad(waveform, (0, right_pad))
-        hidden_states = self.encoder(waveform)
+        total_steps = waveform.shape[-1] // self.hop_length
+        if core_steps is not None and total_steps > core_steps:
+            # Chunk only the local conv backbone; run global causal attention once over the full sequence.
+            chunks = []
+            for start in range(0, total_steps, core_steps):
+                stop = min(start + core_steps, total_steps)
+                lo = max(0, start - halo_steps)
+                hi = min(total_steps, stop + halo_steps)
+                sub_hidden = self.encoder(waveform[:, :, lo * self.hop_length : hi * self.hop_length])
+                chunks.append(sub_hidden[:, :, (start - lo) : (stop - lo)])
+            hidden_states = torch.cat(chunks, dim=-1)
+        else:
+            hidden_states = self.encoder(waveform)
         hidden_states = self.pre_block(hidden_states.transpose(1, 2)).transpose(1, 2)
         latent = self.mean_proj(hidden_states)
         mean = self.latents_mean.view(1, -1, 1)
@@ -438,22 +512,66 @@ class MiniMaxH3AudioDecoderModel(nn.Module):
 
     sample_rate = 32_000
     hop_length = 800
+    # BigVGAN decoder receptive field is ~30.8 latent steps (< 32 steps).
+    default_chunk_core_steps = 256
+    min_chunk_halo_steps = 32
+    default_chunk_halo_steps = min_chunk_halo_steps
 
-    def __init__(self, latents_mean: tuple[float, ...], latents_std: tuple[float, ...]) -> None:
+    def __init__(
+        self,
+        latents_mean: tuple[float, ...],
+        latents_std: tuple[float, ...],
+        *,
+        chunk_core_steps: int | None = None,
+        chunk_halo_steps: int = default_chunk_halo_steps,
+    ) -> None:
         super().__init__()
         if len(latents_mean) != 32 or len(latents_std) != 32:
             raise ValueError("MiniMax H3 audio latent statistics must contain 32 channels")
+        if chunk_core_steps is not None and chunk_core_steps <= 0:
+            raise ValueError(f"chunk_core_steps must be positive, got {chunk_core_steps}")
+        if chunk_halo_steps < self.min_chunk_halo_steps:
+            raise ValueError(
+                f"chunk_halo_steps must be >= {self.min_chunk_halo_steps} to preserve decoder receptive field, "
+                f"got {chunk_halo_steps}"
+            )
+        self.chunk_core_steps = chunk_core_steps
+        self.chunk_halo_steps = chunk_halo_steps
         self.dec_in_proj = nn.Conv1d(32, 2048, 1)
         self.decoder = MiniMaxH3AudioBigVGANDecoder()
         self.register_buffer("latents_mean", torch.tensor(latents_mean, dtype=torch.float32), persistent=False)
         self.register_buffer("latents_std", torch.tensor(latents_std, dtype=torch.float32), persistent=False)
 
-    def decode(self, latents: torch.Tensor) -> torch.Tensor:
+    def decode(
+        self,
+        latents: torch.Tensor,
+        *,
+        chunk_core_steps: int | None = None,
+        chunk_halo_steps: int | None = None,
+    ) -> torch.Tensor:
         """Decode normalized stereo latents ``[B, 2, 32, T]`` to ``[B, 2, samples]``."""
         if latents.ndim != 4 or latents.shape[1:3] != (2, 32):
             raise ValueError(f"audio latents must have shape [B, 2, 32, T], got {tuple(latents.shape)}")
+        if latents.shape[-1] == 0:
+            raise ValueError("audio latents must be non-empty")
+        core_steps = _resolve_audio_chunk_steps(chunk_core_steps, self.chunk_core_steps, self.default_chunk_core_steps)
+        halo_steps = self.chunk_halo_steps if chunk_halo_steps is None else chunk_halo_steps
+        if halo_steps < self.min_chunk_halo_steps:
+            raise ValueError(
+                f"chunk_halo_steps must be >= {self.min_chunk_halo_steps} to preserve decoder receptive field, got {halo_steps}"
+            )
         batch_size, channels, latent_channels, frames = latents.shape
         latents = latents.reshape(batch_size * channels, latent_channels, frames).float()
         latents = latents * self.latents_std.view(1, -1, 1) + self.latents_mean.view(1, -1, 1)
-        waveform = self.decoder(self.dec_in_proj(latents))
+        if core_steps is not None and frames > core_steps:
+            chunks = []
+            for start in range(0, frames, core_steps):
+                stop = min(start + core_steps, frames)
+                lo = max(0, start - halo_steps)
+                hi = min(frames, stop + halo_steps)
+                sub_waveform = self.decoder(self.dec_in_proj(latents[:, :, lo:hi]))
+                chunks.append(sub_waveform[:, :, (start - lo) * self.hop_length : (stop - lo) * self.hop_length])
+            waveform = torch.cat(chunks, dim=-1)
+        else:
+            waveform = self.decoder(self.dec_in_proj(latents))
         return waveform.reshape(batch_size, channels, -1).float()
