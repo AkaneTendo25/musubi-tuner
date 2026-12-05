@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import types
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -735,6 +736,17 @@ class MiniMaxH3Attention(nn.Module):
     _attention_core_opaque = torch.compiler.disable(_attention_core, recursive=True)
 
 
+def _resolve_ffn_chunk_recompute(explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get("MUSUBI_TUNER_H3_SWIGLU_CHUNK_RECOMPUTE", "").strip().lower()
+    if not raw or raw in ("0", "off", "false", "none"):
+        return False
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    raise ValueError(f"Invalid MUSUBI_TUNER_H3_SWIGLU_CHUNK_RECOMPUTE={raw!r}")
+
+
 class MiniMaxH3FeedForward(nn.Module):
     def __init__(self, hidden_size: int, ffn_dim: int):
         super().__init__()
@@ -742,6 +754,7 @@ class MiniMaxH3FeedForward(nn.Module):
         self.fc2 = nn.Linear(ffn_dim, hidden_size, bias=False)
         self.fused_swiglu = False
         self.chunk_rows = 0
+        self.chunk_recompute: bool | None = None
         # Set by ``MiniMaxH3Transformer.set_checkpoint_keep("mlp")``; gates the
         # region ``install_mlp_region`` wraps around the input projection.
         self.checkpoint_keep_mlp = False
@@ -827,6 +840,14 @@ class MiniMaxH3FeedForward(nn.Module):
             return self._forward_quartet2(hidden_states)
         if self.chunk_rows <= 0 or hidden_states.shape[-2] <= self.chunk_rows:
             return self._forward_rows(hidden_states)
+        if torch.is_grad_enabled() and not torch.compiler.is_compiling() and _resolve_ffn_chunk_recompute(self.chunk_recompute):
+            return torch.cat(
+                tuple(
+                    checkpoint(self._forward_rows, chunk, use_reentrant=False)
+                    for chunk in hidden_states.split(self.chunk_rows, dim=-2)
+                ),
+                dim=-2,
+            )
         return torch.cat(
             tuple(self._forward_rows(chunk) for chunk in hidden_states.split(self.chunk_rows, dim=-2)),
             dim=-2,

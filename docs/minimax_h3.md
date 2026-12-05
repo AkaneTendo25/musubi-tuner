@@ -938,7 +938,7 @@ versions.
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--h3_swiglu_chunk_rows N` | `0` | Process each main-block feed-forward layer in sequence-row chunks to reduce peak VRAM. Start with `2048`; smaller values may save more memory but add overhead. Incompatible with `--compile`. |
+| `--h3_swiglu_chunk_rows N` | `0` | Process each main-block feed-forward layer in sequence-row chunks to reduce peak VRAM. Start with `2048`; smaller values may save more memory but add overhead. Pair with `MUSUBI_TUNER_H3_SWIGLU_CHUNK_RECOMPUTE=1` to also recompute one chunk at a time during backward for extra long-sequence VRAM savings. Incompatible with `--compile`. |
 | `--h3_gradient_checkpointing_cpu_offload_pin_memory` | off | Pin CPU-offloaded checkpoint activations to speed up transfers. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload` and substantial free system RAM. |
 | `--h3_reusable_activation_offload` | off | Reuse pinned CPU checkpoint buffers and prefetch them for backward. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload` and sufficient system RAM. |
 | `--h3_activation_offload_growth_mib` | `0` | With reusable offload, `4` or `8` bounds buffer growth in MiB; for physical savings above 16 MiB on PyTorch 2.13, add `pinned_max_cached_size_mb:16` to `PYTORCH_CUDA_ALLOC_CONF` before startup (affects pinned-memory caching process-wide). |
