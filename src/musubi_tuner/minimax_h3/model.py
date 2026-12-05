@@ -212,12 +212,12 @@ def _autotune_attention_choice(query: torch.Tensor, key: torch.Tensor, value: to
                 continue
             start = torch.cuda.Event(enable_timing=True)
             end = torch.cuda.Event(enable_timing=True)
-            torch.cuda.synchronize(query.device)
+            torch.cuda.synchronize(query.device)  # perf-lint-ok: one-time attention autotune per cache key
             start.record()
             for _ in range(_ATTN_AUTOTUNE_REPS):
                 call()
             end.record()
-            torch.cuda.synchronize(query.device)
+            torch.cuda.synchronize(query.device)  # perf-lint-ok: one-time attention autotune per cache key
             timings[name] = start.elapsed_time(end)
     if not timings:
         _ATTN_AUTOTUNE_CACHE[cache_key] = "torch"

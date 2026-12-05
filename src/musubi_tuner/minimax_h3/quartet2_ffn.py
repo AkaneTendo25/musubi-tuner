@@ -214,17 +214,17 @@ def _probe_native_stream(backend):
         g = ((a.remainder(23) - 11) / 16).to(torch.bfloat16)
         reference = _probe_once(backend, x, w, g)
     # Finish any native work before making an independent reference snapshot.
-    torch.cuda.synchronize(device)
+    torch.cuda.synchronize(device)  # perf-lint-ok: startup preflight stream-isolation probe
     with torch.cuda.stream(default):
         reference = tuple(value.clone() for value in reference)
-    default.synchronize()
+    default.synchronize()  # perf-lint-ok: startup preflight stream-isolation probe
 
     # Warm both the backend and the verification allocations on the stream that
     # will run the experiment. Also drain any wrongly dispatched warmup work.
     with torch.cuda.stream(other):
         warm = _probe_once(backend, x, w, g)
         warm_snapshots = tuple(value.clone() for value in warm)
-    torch.cuda.synchronize(device)
+    torch.cuda.synchronize(device)  # perf-lint-ok: startup preflight stream-isolation probe
     del warm, warm_snapshots
 
     gate = torch.cuda.Event()
@@ -238,10 +238,10 @@ def _probe_native_stream(backend):
             # Keep candidate alive through cleanup; compare only these snapshots.
             snapshots = tuple(value.clone() for value in candidate)
             done.record()
-        done.synchronize()
+        done.synchronize()  # perf-lint-ok: startup preflight stream-isolation probe
         overlapped = not gate.query()
     finally:
-        default.synchronize()
+        default.synchronize()  # perf-lint-ok: startup preflight stream-isolation probe
     if not overlapped:
         raise RuntimeError("Quartet-II stream probe was inconclusive: default stream finished before the probe")
     for expected, actual in zip(reference, snapshots):

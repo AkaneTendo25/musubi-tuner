@@ -628,12 +628,12 @@ class _NativeGenerator:
 
     def _measure(self, name: str, operation, metrics: dict[str, dict]):
         if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+            torch.cuda.synchronize(self.device)  # perf-lint-ok: cold per-stage benchmark timing
             torch.cuda.reset_peak_memory_stats(self.device)
         started = time.perf_counter()
         result = operation()
         if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+            torch.cuda.synchronize(self.device)  # perf-lint-ok: cold per-stage benchmark timing
         values = {"seconds": time.perf_counter() - started}
         if self.device.type == "cuda":
             values.update(

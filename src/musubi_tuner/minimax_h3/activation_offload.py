@@ -162,7 +162,7 @@ class ReusableActivationOffloader:
         for handle in self._handles.values():
             if handle.gpu is not None:
                 assert handle.h2d_event is not None
-                handle.h2d_event.synchronize()
+                handle.h2d_event.synchronize()  # perf-lint-ok: step-end reset retires speculative H2D before reuse
         self._handles.clear()
 
     @contextmanager

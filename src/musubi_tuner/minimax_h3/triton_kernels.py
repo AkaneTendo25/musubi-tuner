@@ -6,6 +6,8 @@ import logging
 
 import torch
 
+from musubi_tuner.minimax_h3.perf_telemetry import record_fallback
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -869,21 +871,31 @@ def try_fused_qk_norm_rope(
     """Return fused Q/K results, or ``None`` when the safe eager path is required."""
     global _LOGGED
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)
-    if not HAS_TRITON or is_compiling():
+    if is_compiling():
         return None
-    if query.device.type != "cuda" or query.dtype not in (torch.float16, torch.bfloat16):
+    if not HAS_TRITON:
+        record_fallback("qk_norm_rope", "no_triton", unexpected=query.device.type == "cuda")
         return None
-    if key.shape != query.shape or key.dtype != query.dtype:
+    if query.device.type != "cuda":
+        record_fallback("qk_norm_rope", "non_cuda")
         return None
-    if query.ndim != 4 or query.shape[-1] > 256 or query.shape[-1] & (query.shape[-1] - 1):
+    if query.dtype not in (torch.float16, torch.bfloat16) or key.dtype != query.dtype:
+        record_fallback("qk_norm_rope", "dtype", unexpected=True)
+        return None
+    if key.shape != query.shape or query.ndim != 4 or query.shape[-1] > 256 or query.shape[-1] & (query.shape[-1] - 1):
+        record_fallback("qk_norm_rope", "shape", unexpected=True)
         return None
     if cos.ndim != 2 or sin.shape != cos.shape or cos.shape[0] != query.shape[1]:
+        record_fallback("qk_norm_rope", "rope_shape", unexpected=True)
         return None
     if cos.shape[-1] <= 0 or cos.shape[-1] > query.shape[-1] or cos.shape[-1] % 2:
+        record_fallback("qk_norm_rope", "rope_dim", unexpected=True)
         return None
     if q_weight.requires_grad or k_weight.requires_grad:
+        record_fallback("qk_norm_rope", "requires_grad")
         return None
     if not (query.stride(-1) == key.stride(-1) == cos.stride(-1) == 1):
+        record_fallback("qk_norm_rope", "stride", unexpected=True)
         return None
     cos = cos.to(query.dtype)
     sin = sin.to(query.dtype)
@@ -908,24 +920,38 @@ def try_fused_indexed_adaln_rmsnorm(
 ) -> torch.Tensor | None:
     """Fuse RMSNorm with token-indexed AdaLN modulation for frozen H3 bases."""
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)
-    if not HAS_TRITON or is_compiling() or x.device.type != "cuda":
+    if is_compiling():
         return None
-    if x.ndim != 3 or x.dtype not in (torch.float16, torch.bfloat16) or not x.is_contiguous():
+    if not HAS_TRITON:
+        record_fallback("indexed_adaln_rmsnorm", "no_triton", unexpected=x.device.type == "cuda")
+        return None
+    if x.device.type != "cuda":
+        record_fallback("indexed_adaln_rmsnorm", "non_cuda")
+        return None
+    if x.dtype not in (torch.float16, torch.bfloat16) or any(t.dtype != x.dtype for t in (weight, shift, scale)):
+        record_fallback("indexed_adaln_rmsnorm", "dtype", unexpected=True)
+        return None
+    if x.ndim != 3 or not x.is_contiguous():
+        record_fallback("indexed_adaln_rmsnorm", "layout", unexpected=True)
         return None
     hidden = x.shape[-1]
     if hidden <= 0 or hidden > 8192:
+        record_fallback("indexed_adaln_rmsnorm", "shape", unexpected=True)
         return None
     if weight.shape != (hidden,) or shift.ndim != 2 or scale.shape != shift.shape or shift.shape[1] != hidden:
+        record_fallback("indexed_adaln_rmsnorm", "shape", unexpected=True)
         return None
     if indices.ndim != 1 or indices.shape[0] != x.shape[1] or indices.dtype not in (torch.int32, torch.int64):
+        record_fallback("indexed_adaln_rmsnorm", "indices", unexpected=True)
         return None
     if any(t.device != x.device for t in (weight, shift, scale, indices)):
-        return None
-    if any(t.dtype != x.dtype for t in (weight, shift, scale)):
+        record_fallback("indexed_adaln_rmsnorm", "device_mismatch", unexpected=True)
         return None
     if any(t.requires_grad for t in (weight, shift, scale)):
+        record_fallback("indexed_adaln_rmsnorm", "requires_grad")
         return None
     if not weight.is_contiguous() or not indices.is_contiguous() or shift.stride(1) != 1 or scale.stride(1) != 1:
+        record_fallback("indexed_adaln_rmsnorm", "stride", unexpected=True)
         return None
     return _FusedIndexedAdaLNRMSNorm.apply(x, weight, shift, scale, indices, eps)
 
@@ -933,11 +959,22 @@ def try_fused_indexed_adaln_rmsnorm(
 def try_fused_swiglu(projected: torch.Tensor) -> torch.Tensor | None:
     """Apply H3's fused-gate SwiGLU without materializing gate/value outputs."""
     is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)
-    if not HAS_TRITON or is_compiling() or projected.device.type != "cuda":
+    if is_compiling():
+        return None
+    if not HAS_TRITON:
+        record_fallback("swiglu", "no_triton", unexpected=projected.device.type == "cuda")
+        return None
+    if projected.device.type != "cuda":
+        record_fallback("swiglu", "non_cuda")
         return None
     if projected.ndim < 2 or projected.shape[-1] % 2 or projected.shape[-1] == 0:
+        record_fallback("swiglu", "shape", unexpected=True)
         return None
-    if projected.dtype not in (torch.float16, torch.bfloat16) or not projected.is_contiguous():
+    if projected.dtype not in (torch.float16, torch.bfloat16):
+        record_fallback("swiglu", "dtype", unexpected=True)
+        return None
+    if not projected.is_contiguous():
+        record_fallback("swiglu", "non_contiguous", unexpected=True)
         return None
     return _FusedSwiGLU.apply(projected)
 

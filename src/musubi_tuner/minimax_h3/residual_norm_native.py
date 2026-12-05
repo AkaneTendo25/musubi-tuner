@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 from torch.autograd.function import once_differentiable
 
+from musubi_tuner.minimax_h3.perf_telemetry import record_fallback
+
 try:
     import triton
     import triton.language as tl
@@ -176,9 +178,42 @@ def _eligible(hidden, branch, gate, weight, shift, scale, indices) -> bool:
     return shared or batched
 
 
+def _classify_ineligible(hidden, branch, gate, weight, shift, scale, indices) -> str:
+    if not HAS_TRITON:
+        return "no_triton"
+    if _native_rms_ops() is None:
+        return "no_native_rms_ops"
+    if hidden.device.type != "cuda":
+        return "non_cuda"
+    if hidden.ndim != 3 or hidden.shape != branch.shape:
+        return "shape"
+    batch, sequence, width = hidden.shape
+    if gate.ndim != 2 or gate.shape != shift.shape or gate.shape != scale.shape or gate.shape[1] != width:
+        return "shape"
+    if weight.shape != (width,):
+        return "shape"
+    floating = (hidden, branch, gate, weight, shift, scale)
+    if any(value.device != hidden.device for value in floating):
+        return "device_mismatch"
+    if any(value.dtype is not torch.bfloat16 for value in floating):
+        return "dtype"
+    if not hidden.is_contiguous() or not branch.is_contiguous() or not weight.is_contiguous():
+        return "non_contiguous"
+    if any(value.stride(1) != 1 for value in (gate, shift, scale)):
+        return "stride"
+    return "indices"
+
+
 def try_residual_norm_adaln_gated(hidden, branch, gate, weight, shift, scale, indices, eps):
     """Return the fused boundary when eligible, otherwise let the caller use eager PyTorch."""
     if not _eligible(hidden, branch, gate, weight, shift, scale, indices):
+        if not torch.compiler.is_compiling():
+            reason = _classify_ineligible(hidden, branch, gate, weight, shift, scale, indices)
+            record_fallback(
+                "residual_norm_adaln_gated",
+                reason,
+                unexpected=hidden.device.type == "cuda" and reason != "non_cuda",
+            )
         return None
     batch, sequence, width = hidden.shape
     residual, modulated = _ResidualNormAdaLNNative.apply(

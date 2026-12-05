@@ -2,6 +2,8 @@
 
 import torch
 
+from musubi_tuner.minimax_h3.perf_telemetry import record_fallback
+
 try:
     import triton
     import triton.language as tl
@@ -76,6 +78,17 @@ def can_decode(payload, rows, width, dtype):
 
 def decode_or_reference(payload, rows, width, dtype, reference):
     if not can_decode(payload, rows, width, dtype):
+        if not torch.compiler.is_compiling():
+            if triton is None:
+                reason = "no_triton"
+                unexpected = isinstance(payload, torch.Tensor) and payload.device.type == "cuda"
+            elif not isinstance(payload, torch.Tensor) or payload.device.type != "cuda":
+                reason = "non_cuda"
+                unexpected = False
+            else:
+                reason = "layout_or_alignment"
+                unexpected = True
+            record_fallback("frozen_nvfp4_decode", reason, unexpected=unexpected)
         return reference(payload, rows, width, dtype)
     result = torch.empty((rows, width), device=payload.device, dtype=dtype)
     n = rows * width

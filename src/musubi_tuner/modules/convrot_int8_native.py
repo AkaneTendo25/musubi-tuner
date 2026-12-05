@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import torch
 
+from musubi_tuner.minimax_h3.perf_telemetry import record_fallback
+
 try:
     import triton
     import triton.language as tl
@@ -56,14 +58,16 @@ if HAS_TRITON:
 
 def transpose_int8_contiguous_or_fallback(source: torch.Tensor) -> torch.Tensor:
     """Return a contiguous transpose, using the measured Triton path in eager CUDA."""
-    if (
-        not HAS_TRITON
-        or torch.compiler.is_compiling()
-        or source.device.type != "cuda"
-        or source.dtype is not torch.int8
-        or source.ndim != 2
-        or not source.is_contiguous()
-    ):
+    if torch.compiler.is_compiling():
+        return source.t().contiguous()
+    if not HAS_TRITON:
+        record_fallback("convrot_int8_transpose", "no_triton", unexpected=source.device.type == "cuda")
+        return source.t().contiguous()
+    if source.device.type != "cuda":
+        record_fallback("convrot_int8_transpose", "non_cuda")
+        return source.t().contiguous()
+    if source.dtype is not torch.int8 or source.ndim != 2 or not source.is_contiguous():
+        record_fallback("convrot_int8_transpose", "dtype_or_layout", unexpected=True)
         return source.t().contiguous()
     rows, cols = source.shape
     output = torch.empty((cols, rows), device=source.device, dtype=source.dtype)
