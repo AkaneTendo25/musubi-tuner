@@ -4,9 +4,11 @@ import gc
 import json
 import logging
 import math
+import os
 import re
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,6 +135,7 @@ from musubi_tuner.minimax_h3.references import (
     H3PreparedReference,
     H3ReferenceKind,
     prepare_references,
+    reference_assets,
     reference_video_rope_stride,
     trim_reference_frames,
 )
@@ -3145,8 +3148,36 @@ class _NativeLatentEncoder:
             raise ValueError(f"H3 audio cache length mismatch: encoder produced {latents.shape[-1]} rows, mask has {mask.shape[0]}")
         return latents, mask
 
+    def _resolve_latent_prefetch_workers(self, batch_size: int) -> int:
+        raw_env = os.environ.get("MUSUBI_TUNER_H3_LATENT_PREFETCH_WORKERS", "").strip().lower()
+        if not raw_env or raw_env in ("0", "off", "false", "none"):
+            return 0
+        if raw_env == "auto":
+            return min(4, batch_size) if batch_size > 0 else 0
+        try:
+            parsed = int(raw_env)
+        except ValueError as exc:
+            raise ValueError(f"Invalid MUSUBI_TUNER_H3_LATENT_PREFETCH_WORKERS={raw_env!r}") from exc
+        if parsed < 0:
+            raise ValueError(f"MUSUBI_TUNER_H3_LATENT_PREFETCH_WORKERS must be non-negative, got {parsed}")
+        return min(parsed, batch_size) if batch_size > 0 else 0
+
+    def _prepare_item_references(self, item: Any) -> list[Any]:
+        return list(
+            prepare_references(
+                item,
+                self.reference_image_short_edge,
+                self.reference_image_size_mode,
+                self.reference_image_max_pixels,
+                self.reference_video_short_edge,
+                self.reference_video_max_pixels,
+                self.reference_video_fps,
+            )
+        )
+
     def encode_latents(self, batch: list[Any]) -> tuple[dict[str, torch.Tensor], ...]:
         dtype_name = dtype_to_str(self.output_dtype)
+        prefetch_workers = self._resolve_latent_prefetch_workers(len(batch))
         # Items in a bucket share resolution and frame count, so their visual
         # targets can run through the VAE as one batch per identical shape.
         # encode/encode_image read only the posterior mean, which makes the
@@ -3166,52 +3197,59 @@ class _NativeLatentEncoder:
             target = self._target_asset(item)
             is_image = target.modality is MediaModality.IMAGE and not conditioned_image
             groups.setdefault((is_image, tuple(normalized.shape)), []).append(index)
-        for (is_image, _), indices in groups.items():
-            if self.video_encoder is None:
-                raise ValueError("MiniMax H3 visual latent caching requires --vae")
 
-            def encode_indices(chunk: list[int]) -> None:
-                pixels = None
-                latents = None
-                try:
-                    pixels = torch.cat([self._video_pixels(batch[index].content) for index in chunk], dim=0)
-                    with torch.inference_mode():
-                        encode = self.video_encoder.encode_image if is_image else self.video_encoder.encode
-                        latents = encode(pixels)
-                    for index, latent in zip(chunk, latents):
-                        grouped_latents[index] = latent.to(self.output_dtype)
-                except torch.OutOfMemoryError:
-                    if len(chunk) == 1:
-                        raise
-                    pixels = None
-                    latents = None
-                    midpoint = len(chunk) // 2
-                    encode_indices(chunk[:midpoint])
-                    encode_indices(chunk[midpoint:])
+        has_refs = prefetch_workers > 0 and any(reference_assets(item) for item in batch)
+        prefetched_refs: dict[int, Future[list[Any]]] = {}
+        pool_ctx = ThreadPoolExecutor(max_workers=prefetch_workers) if has_refs else nullcontext()
+        with pool_ctx as pool:
+            try:
+                if pool is not None:
+                    for index, item in enumerate(batch):
+                        prefetched_refs[index] = pool.submit(self._prepare_item_references, item)
+                for (is_image, _), indices in groups.items():
+                    if self.video_encoder is None:
+                        raise ValueError("MiniMax H3 visual latent caching requires --vae")
 
-            # Bound encoder input and activation size independently of the dataset bucket size.
-            for start in range(0, len(indices), 4):
-                encode_indices(indices[start : start + 4])
+                    def encode_indices(chunk: list[int]) -> None:
+                        pixels = None
+                        latents = None
+                        try:
+                            pixels = torch.cat([self._video_pixels(batch[index].content) for index in chunk], dim=0)
+                            with torch.inference_mode():
+                                encode = self.video_encoder.encode_image if is_image else self.video_encoder.encode
+                                latents = encode(pixels)
+                            for index, latent in zip(chunk, latents):
+                                grouped_latents[index] = latent.to(self.output_dtype)
+                        except torch.OutOfMemoryError:
+                            if len(chunk) == 1:
+                                raise
+                            pixels = None
+                            latents = None
+                            midpoint = len(chunk) // 2
+                            encode_indices(chunk[:midpoint])
+                            encode_indices(chunk[midpoint:])
 
-        # Reference-side encodes (visual references, keyframes, one-frame
-        # controls) batch the same way as targets: encode_reference draws its
-        # posterior noise per item from a fixed seed, so stacking same-shape
-        # inputs reproduces every solo call's latents exactly.
-        prepared_refs: dict[int, list[Any]] = {}
-        ref_pending: dict[tuple[bool, tuple[int, ...]], list[tuple[tuple[int, str, int], np.ndarray]]] = {}
+                    # Bound encoder input and activation size independently of the dataset bucket size.
+                    for start in range(0, len(indices), 4):
+                        encode_indices(indices[start : start + 4])
+
+                # Reference-side encodes (visual references, keyframes, one-frame
+                # controls) batch the same way as targets: encode_reference draws its
+                # posterior noise per item from a fixed seed, so stacking same-shape
+                # inputs reproduces every solo call's latents exactly.
+                prepared_refs: dict[int, list[Any]] = {}
+                ref_pending: dict[tuple[bool, tuple[int, ...]], list[tuple[tuple[int, str, int], np.ndarray]]] = {}
+                for index, item in enumerate(batch):
+                    references = (
+                        prefetched_refs[index].result() if index in prefetched_refs else self._prepare_item_references(item)
+                    )
+                    prepared_refs[index] = references
+            except BaseException:
+                for future in prefetched_refs.values():
+                    future.cancel()
+                raise
         for index, item in enumerate(batch):
-            references = list(
-                prepare_references(
-                    item,
-                    self.reference_image_short_edge,
-                    self.reference_image_size_mode,
-                    self.reference_image_max_pixels,
-                    self.reference_video_short_edge,
-                    self.reference_video_max_pixels,
-                    self.reference_video_fps,
-                )
-            )
-            prepared_refs[index] = references
+            references = prepared_refs[index]
             for ref_index, reference in enumerate(references):
                 if reference.kind is H3ReferenceKind.IMAGE and reference.image is not None:
                     content = np.asarray(reference.image)
