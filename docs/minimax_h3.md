@@ -2081,6 +2081,25 @@ Cache text with `--cache_guidance_empty`. `--h3_field_preservation_steps N` limi
 zero keeps it active throughout. The objective is off by default and adds model passes.
 It cannot combine with `--h3_adapter_prompt_only` or classic block swap plus `--fused_backward_pass`.
 
+#### Reverse-distillation CFG-consistency
+
+`--h3_cfg_consistency_weight W` adds an opt-in reverse-distillation consistency loss with a trainable empty
+branch: it minimizes `||(A(empty) + s(sigma) * (A(prompt) - A(empty)) - g_base(prompt)) / s(sigma)||^2`
+against the frozen base prompted prediction `g_base(prompt)`. Cache text with `--cache_guidance_empty`.
+`0` (default) disables the term.
+
+- `--h3_cfg_consistency_probability P`: probability in `(0, 1]` of evaluating the term on a step
+  (one synchronized draw per batch, gated locally on prompted items; active losses are scaled by `1 / P` so expected
+  magnitude stays invariant).
+- `--h3_cfg_consistency_video_scale` / `--h3_cfg_consistency_audio_scale`: comma-separated schedules `s(base_sigma) >= 1.0`
+  evaluated piecewise-linearly across equal-width `base_sigma` bin centers (defaults: `1.07,2.09,3.31,3.59` for video
+  and `1.16,1.69,2.04,2.07` for audio).
+- `--h3_cfg_consistency_staged`: stages the empty-branch backward before the prompted forward so two live autograd
+  graphs are not held simultaneously in VRAM (also enabled automatically under classic `--blocks_to_swap`).
+- Requires adapter training (unsupported for full fine-tuning). Incompatible with merged `--base_weights`
+  (use `--h3_base_weights_runtime_attach` or `--h3_overlay_weights`), `--h3_adapter_prompt_only`,
+  `--h3_reusable_activation_offload`, and in staged mode incompatible with `--fused_backward_pass`.
+
 #### Orthogonal projection target
 
 `--h3_projection_scale S` replaces the prompted data target with a projection that constrains changes
@@ -2353,6 +2372,7 @@ field metrics need `--h3_validation_field_probe` or `--h3_validation_rollout_pro
 | `loss/guidance_null_anchor`, `loss/rollout_null_anchor` | anchor weights above 0 | Data-state and rollout-state null anchor terms. | small, stable |
 | `loss/base_preservation`, `loss/dop` | `--h3_base_preservation_loss_weight`, `--h3_dop_loss_weight` | Base-preservation and Differential Output Preservation terms. | — |
 | `loss/audio_preservation` | `--h3_audio_preservation_loss_weight` | Scaled audio base-preservation MSE (`h3/audio_preservation_active` marks active steps). | near 0 initially; small |
+| `loss/cfg_consistency`, `loss/cfg_consistency_video`, `loss/cfg_consistency_audio` | `--h3_cfg_consistency_weight` | Unweighted `1/s(sigma)`-normalized CFG-consistency MSE (`h3/cfg_consistency_active` marks active steps). | decreases smoothly; small |
 | `val/field_if_null_pinned` | field probe | Field length the adapter would have if its empty branch were held at the base's. | diagnostic only |
 | `h3/sigma_video`, `h3/sigma_audio` | always | Mean shifted sigma of the step's draw per modality. | matches the schedule |
 | `h3/*_active`, `h3/caption_dropped`, `h3/no_active_target` | the corresponding flag | 1.0 on steps where that path fired (guidance branch, base preservation, DOP, null anchor, rollout, caption or control dropout); `no_active_target` flags a step with nothing to supervise. | means track the configured probabilities; `no_active_target` never |

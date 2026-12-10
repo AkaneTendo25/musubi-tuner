@@ -1,0 +1,497 @@
+from __future__ import annotations
+
+from contextlib import nullcontext
+import math
+
+import pytest
+import torch
+
+from musubi_tuner.minimax_h3.cache import (
+    H3_AUDIO_LATENTS_KEY,
+    H3_CONDITIONING_TASK_IDS,
+    H3_CONDITIONING_TASK_KEY,
+    H3_EMPTY_TEXT_HIDDEN_KEY,
+    H3_EMPTY_TEXT_TOKEN_TAGS_KEY,
+    H3_TEXT_HIDDEN_KEY,
+    H3_TEXT_TOKEN_TAGS_KEY,
+)
+from musubi_tuner.minimax_h3.integration import _NativeTrainingBackend
+from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer, MiniMaxH3TransformerConfig
+from musubi_tuner.minimax_h3.training import H3ModelPrediction
+from musubi_tuner.minimax_h3_train_network import (
+    MiniMaxH3NetworkTrainer,
+    _eval_cfg_consistency_scale,
+    _parse_cfg_consistency_scales,
+    cfg_consistency_loss,
+    create_parser,
+)
+from musubi_tuner.networks import lora_minimax_h3
+
+
+class _FakeAccelerator:
+    device = torch.device("cpu")
+    num_processes = 1
+
+    @staticmethod
+    def autocast():
+        return nullcontext()
+
+    @staticmethod
+    def unwrap_model(model):
+        return model
+
+    @staticmethod
+    def print(*args, **kwargs):
+        pass
+
+    @staticmethod
+    def backward(loss):
+        loss.backward()
+
+
+def _tiny_config() -> MiniMaxH3TransformerConfig:
+    return MiniMaxH3TransformerConfig(
+        num_attention_heads=2,
+        attention_head_dim=16,
+        hidden_size=32,
+        num_layers=2,
+        num_refiner_layers=1,
+        ffn_dim=32,
+        in_channels=4,
+        audio_in_channels=6,
+        patch_size=(1, 2, 2),
+        text_dim=8,
+        freq_dim=8,
+        time_embed_hidden_dim=24,
+        time_embed_dim=16,
+        rope_freq_dim=2,
+    )
+
+
+def _build_tiny_model(seed: int = 11):
+    torch.manual_seed(seed)
+    transformer = MiniMaxH3Transformer(_tiny_config()).requires_grad_(False)
+    network = lora_minimax_h3.create_arch_network(1.0, 4, 4.0, None, [], transformer)
+    network.apply_to(None, transformer, apply_text_encoder=False, apply_unet=True)
+    # Initialize lora_up to non-zero so the adapted model diverges from frozen base immediately.
+    with torch.no_grad():
+        for name, param in network.named_parameters():
+            if "lora_up" in name:
+                param.normal_(mean=0.0, std=0.05)
+    return transformer, network
+
+
+def _av_packed_batch(batch_size: int = 2, include_empty: bool = True):
+    gen = torch.Generator().manual_seed(123)
+    video = torch.randn(batch_size, 4, 1, 4, 4, generator=gen)
+    noise = torch.randn(batch_size, 4, 1, 4, 4, generator=gen)
+    audio = torch.randn(batch_size, 2, 6, 4, generator=gen)
+    batch: dict[str, object] = {
+        H3_AUDIO_LATENTS_KEY: audio,
+        H3_TEXT_HIDDEN_KEY: [torch.randn(5, 8, generator=gen) for _ in range(batch_size)],
+        H3_TEXT_TOKEN_TAGS_KEY: [torch.ones(5, dtype=torch.long) for _ in range(batch_size)],
+        H3_CONDITIONING_TASK_KEY: [torch.tensor(H3_CONDITIONING_TASK_IDS["t2va"]) for _ in range(batch_size)],
+        "timesteps": [0.35 + 0.25 * idx for idx in range(batch_size)],
+    }
+    if include_empty:
+        batch[H3_EMPTY_TEXT_HIDDEN_KEY] = [torch.randn(3, 8, generator=gen) for _ in range(batch_size)]
+        batch[H3_EMPTY_TEXT_TOKEN_TAGS_KEY] = [torch.ones(3, dtype=torch.long) for _ in range(batch_size)]
+    return batch, video, noise
+
+
+def _make_trainer(args, transformer):
+    trainer = MiniMaxH3NetworkTrainer()
+    trainer.handle_model_specific_args(args)
+    trainer.dit_dtype = torch.float32
+    trainer.backend = _NativeTrainingBackend(transformer)
+    return trainer
+
+
+def test_parse_cfg_consistency_scales():
+    assert _parse_cfg_consistency_scales("2.5", "--flag") == (2.5,)
+    assert _parse_cfg_consistency_scales("1.07, 2.09, 3.31, 3.59", "--flag") == (1.07, 2.09, 3.31, 3.59)
+    for bad in ("", "0.9", "1.0,0.5", "nan", "inf", "abc"):
+        with pytest.raises(ValueError):
+            _parse_cfg_consistency_scales(bad, "--flag")
+
+
+def test_eval_cfg_consistency_scale_piecewise_linear_and_clamp():
+    sched = (1.07, 2.09, 3.31, 3.59)
+    sigmas = torch.tensor([0.0, 0.125, 0.25, 0.375, 0.625, 0.875, 1.0])
+    dummy = torch.zeros(len(sigmas), 4, 2)
+    out = _eval_cfg_consistency_scale(sigmas, sched, dummy).reshape(-1)
+    expected = torch.tensor([1.07, 1.07, 1.58, 2.09, 3.31, 3.59, 3.59])
+    assert torch.allclose(out, expected, atol=1e-6)
+
+
+def test_cfg_consistency_zero_manifold_video_and_audio():
+    torch.manual_seed(0)
+    b = 2
+    base_sigma = torch.tensor([0.125, 0.875])
+    v_scales = (1.07, 2.09, 3.31, 3.59)
+    a_scales = (1.16, 1.69, 2.04, 2.07)
+
+    u_v = torch.randn(b, 8, 2, 4, 4)
+    c_v = torch.randn(b, 8, 2, 4, 4)
+    u_a = torch.randn(b, 4, 16)
+    c_a = torch.randn(b, 4, 16)
+
+    s_v = _eval_cfg_consistency_scale(base_sigma, v_scales, c_v)
+    s_a = _eval_cfg_consistency_scale(base_sigma, a_scales, c_a)
+    g_v = u_v + s_v * (c_v - u_v)
+    g_a = u_a + s_a * (c_a - u_a)
+
+    res = cfg_consistency_loss(
+        H3ModelPrediction(video=c_v, audio=c_a),
+        H3ModelPrediction(video=u_v, audio=u_a),
+        H3ModelPrediction(video=g_v, audio=g_a),
+        base_sigma,
+        video_scales=v_scales,
+        audio_scales=a_scales,
+    )
+    assert res.loss.item() < 1e-11
+    assert res.video_loss.item() < 1e-11
+    assert res.audio_loss.item() < 1e-11
+
+
+def test_cfg_consistency_staged_matches_joint_gradients_exactly():
+    torch.manual_seed(42)
+    b, d = 2, 16
+    x_c = torch.randn(b, d)
+    x_u = torch.randn(b, d)
+    g_v = torch.randn(b, d)
+    g_a = torch.randn(b, d)
+    base_sigma = torch.tensor([0.375, 0.875])
+    v_scales = (1.07, 2.09, 3.31, 3.59)
+    a_scales = (1.16, 1.69, 2.04, 2.07)
+
+    w_v_joint = torch.randn(d, d, requires_grad=True)
+    w_a_joint = torch.randn(d, d, requires_grad=True)
+    w_v_staged = w_v_joint.detach().clone().requires_grad_(True)
+    w_a_staged = w_a_joint.detach().clone().requires_grad_(True)
+
+    res_j = cfg_consistency_loss(
+        H3ModelPrediction(video=x_c @ w_v_joint, audio=x_c @ w_a_joint),
+        H3ModelPrediction(video=x_u @ w_v_joint, audio=x_u @ w_a_joint),
+        H3ModelPrediction(video=g_v, audio=g_a),
+        base_sigma,
+        video_scales=v_scales,
+        audio_scales=a_scales,
+        video_weight=1.0,
+        audio_weight=0.65,
+    )
+    res_j.loss.backward()
+
+    with torch.no_grad():
+        c_v_probe = x_c @ w_v_staged
+        c_a_probe = x_c @ w_a_staged
+    u_v_graph = x_u @ w_v_staged
+    u_a_graph = x_u @ w_a_staged
+    res_s1 = cfg_consistency_loss(
+        H3ModelPrediction(video=c_v_probe.detach(), audio=c_a_probe.detach()),
+        H3ModelPrediction(video=u_v_graph, audio=u_a_graph),
+        H3ModelPrediction(video=g_v, audio=g_a),
+        base_sigma,
+        video_scales=v_scales,
+        audio_scales=a_scales,
+        video_weight=1.0,
+        audio_weight=0.65,
+    )
+    res_s1.loss.backward()
+
+    res_s2 = cfg_consistency_loss(
+        H3ModelPrediction(video=x_c @ w_v_staged, audio=x_c @ w_a_staged),
+        H3ModelPrediction(video=u_v_graph.detach(), audio=u_a_graph.detach()),
+        H3ModelPrediction(video=g_v, audio=g_a),
+        base_sigma,
+        video_scales=v_scales,
+        audio_scales=a_scales,
+        video_weight=1.0,
+        audio_weight=0.65,
+    )
+    res_s2.loss.backward()
+
+    assert torch.allclose(w_v_staged.grad, w_v_joint.grad, atol=1e-6, rtol=1e-5)
+    assert torch.allclose(w_a_staged.grad, w_a_joint.grad, atol=1e-6, rtol=1e-5)
+    assert math.isclose(res_s2.loss.item(), res_j.loss.item(), rel_tol=1e-6, abs_tol=1e-6)
+
+
+def test_cfg_consistency_trainer_joint_vs_staged_and_classic_swap_packed():
+    """Verify joint, explicit staged, and classic block-swap staged produce identical gradients on packed batch_size=2."""
+
+    def run_mode(extra_flags: list[str], *, classic_swap: bool = False):
+        transformer, network = _build_tiny_model(seed=17)
+        swap_events: list[str] = []
+        swap_state = {"mode": "training"}
+
+        if classic_swap:
+
+            def _to_inf():
+                swap_state["mode"] = "inference"
+                swap_events.append("inference")
+
+            def _to_train():
+                swap_state["mode"] = "training"
+                swap_events.append("training")
+
+            transformer.switch_block_swap_for_inference = _to_inf
+            transformer.switch_block_swap_for_training = _to_train
+
+        args = create_parser().parse_args(
+            [
+                "--sdpa",
+                "--seed",
+                "1234",
+                "--h3_cfg_consistency_weight",
+                "0.35",
+                "--h3_cfg_consistency_probability",
+                "1.0",
+                "--h3_video_loss_weight",
+                "1.0",
+                "--h3_audio_loss_weight",
+                "0.65",
+                *extra_flags,
+            ]
+        )
+        trainer = _make_trainer(args, transformer)
+        if classic_swap:
+            trainer.blocks_to_swap = 1
+        batch, video, noise = _av_packed_batch(batch_size=2, include_empty=True)
+
+        # Inject controlled stochastic noise inside _predict to ensure fork_rng aligns probe and primary.
+        orig_predict = trainer._predict
+
+        def _stochastic_predict(*p_args, **p_kwargs):
+            pred = orig_predict(*p_args, **p_kwargs)
+            v_eps = torch.randn_like(pred.video) * 1e-3 if pred.video is not None else None
+            a_eps = torch.randn_like(pred.audio) * 1e-3 if pred.audio is not None else None
+            return H3ModelPrediction(
+                video=None if pred.video is None else pred.video + v_eps,
+                audio=None if pred.audio is None else pred.audio + a_eps,
+            )
+
+        trainer._predict = _stochastic_predict
+        torch.manual_seed(999)
+        loss, metrics = trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=0,
+        )
+        grads = {name: param.grad.detach().clone() for name, param in network.named_parameters() if param.grad is not None}
+        return loss.item(), metrics, grads, swap_state["mode"], swap_events
+
+    loss_joint, metrics_joint, grads_joint, _, _ = run_mode([])
+    loss_staged, metrics_staged, grads_staged, _, _ = run_mode(["--h3_cfg_consistency_staged"])
+    loss_swap, metrics_swap, grads_swap, swap_mode, swap_events = run_mode(["--blocks_to_swap", "1"], classic_swap=True)
+
+    assert metrics_joint["h3/cfg_consistency_active"] == 1.0
+    assert metrics_staged["h3/cfg_consistency_active"] == 1.0
+    assert metrics_swap["h3/cfg_consistency_active"] == 1.0
+    assert metrics_joint["loss/cfg_consistency"] > 0.0
+    assert math.isclose(loss_joint, loss_staged, rel_tol=1e-5, abs_tol=1e-5)
+    assert math.isclose(loss_joint, loss_swap, rel_tol=1e-5, abs_tol=1e-5)
+
+    assert grads_joint and set(grads_joint) == set(grads_staged) == set(grads_swap)
+    nonzero = 0
+    for name in grads_joint:
+        if grads_joint[name].abs().max().item() > 0:
+            nonzero += 1
+        torch.testing.assert_close(grads_staged[name], grads_joint[name], atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(grads_swap[name], grads_joint[name], atol=1e-5, rtol=1e-4)
+    assert nonzero > 0
+
+    # Classic block swap must always pair inference/training switches and restore training mode.
+    assert swap_mode == "training"
+    assert swap_events.count("inference") == swap_events.count("training") >= 2
+
+
+def test_cfg_consistency_ddp_draw_runs_even_when_caption_dropped():
+    """Both prompted and caption-dropped ranks must execute the shared CFG probability draw to avoid DDP deadlocks."""
+    calls: dict[str, int] = {"prompt": 0, "empty": 0}
+    actives: dict[str, float] = {}
+
+    for label, drop_rate in (("prompt", "0.0"), ("empty", "1.0")):
+        transformer, network = _build_tiny_model(seed=21)
+        args = create_parser().parse_args(
+            [
+                "--sdpa",
+                "--seed",
+                "1234",
+                "--h3_cfg_consistency_weight",
+                "0.35",
+                "--h3_cfg_consistency_probability",
+                "0.5",
+                "--h3_caption_dropout_rate",
+                drop_rate,
+            ]
+        )
+        trainer = _make_trainer(args, transformer)
+        orig_draw = trainer._cfg_consistency_active
+
+        def _counting_draw(acc, prob, _label=label, _orig=orig_draw):
+            calls[_label] += 1
+            return True
+
+        trainer._cfg_consistency_active = _counting_draw
+        batch, video, noise = _av_packed_batch(batch_size=1, include_empty=True)
+        _, metrics = trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=0,
+        )
+        actives[label] = metrics["h3/cfg_consistency_active"]
+
+        # Direct _process_single_batch (override=None) must also draw before conditioning gate.
+        trainer._process_single_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=1,
+        )
+
+    assert calls["prompt"] == calls["empty"] == 2
+    assert actives["prompt"] == 1.0
+    assert actives["empty"] == 0.0
+
+
+def test_cfg_consistency_fails_fast_on_missing_empty_cache_even_when_prob_skips():
+    transformer, network = _build_tiny_model(seed=31)
+    args = create_parser().parse_args(
+        [
+            "--sdpa",
+            "--h3_cfg_consistency_weight",
+            "0.35",
+            "--h3_cfg_consistency_probability",
+            "0.01",
+        ]
+    )
+    trainer = _make_trainer(args, transformer)
+    trainer._cfg_consistency_active = lambda acc, prob: False
+    batch, video, noise = _av_packed_batch(batch_size=1, include_empty=False)
+
+    with pytest.raises(KeyError, match="--cache_guidance_empty"):
+        trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=0,
+        )
+
+
+def test_cfg_consistency_cli_defaults_validation_and_metadata(tmp_path):
+    parser = create_parser()
+    args = parser.parse_args([])
+    assert args.h3_cfg_consistency_weight == 0.0
+    assert args.h3_cfg_consistency_probability == 1.0
+    assert args.h3_cfg_consistency_staged is False
+
+    invalid_cases = [
+        (["--h3_cfg_consistency_weight", "0.3", "--h3_cfg_consistency_probability", "0"], "h3_cfg_consistency_probability"),
+        (["--h3_cfg_consistency_weight", "0.3", "--h3_cfg_consistency_video_scale", "0.8,2.0"], "h3_cfg_consistency_video_scale"),
+        (["--h3_cfg_consistency_weight", "0.3", "--h3_adapter_prompt_only"], "h3_adapter_prompt_only"),
+        (
+            [
+                "--h3_cfg_consistency_weight",
+                "0.3",
+                "--gradient_checkpointing",
+                "--gradient_checkpointing_cpu_offload",
+                "--h3_reusable_activation_offload",
+            ],
+            "h3_reusable_activation_offload",
+        ),
+        (
+            [
+                "--h3_cfg_consistency_weight",
+                "0.3",
+                "--h3_cfg_consistency_staged",
+                "--fused_backward_pass",
+                "--optimizer_type",
+                "Adafactor",
+                "--max_grad_norm",
+                "0",
+            ],
+            "fused_backward_pass",
+        ),
+        (
+            [
+                "--h3_cfg_consistency_weight",
+                "0.3",
+                "--blocks_to_swap",
+                "1",
+                "--fused_backward_pass",
+                "--optimizer_type",
+                "Adafactor",
+                "--max_grad_norm",
+                "0",
+            ],
+            "fused_backward_pass",
+        ),
+        (
+            ["--h3_cfg_consistency_weight", "0.3", "--base_weights", "dummy.safetensors"],
+            "base_weights",
+        ),
+    ]
+    for extra, match in invalid_cases:
+        bad_args = parser.parse_args(["--sdpa", *extra])
+        with pytest.raises(ValueError, match=match):
+            MiniMaxH3NetworkTrainer().handle_model_specific_args(bad_args)
+
+    # Full fine-tuning trainer subclass must be rejected upfront.
+    full_trainer = MiniMaxH3NetworkTrainer()
+    full_trainer._validate_full_finetune_args = lambda a: None
+    with pytest.raises(ValueError, match="full fine-tuning"):
+        full_trainer.handle_model_specific_args(parser.parse_args(["--sdpa", "--h3_cfg_consistency_weight", "0.3"]))
+
+    # Runtime-attached base_weights is accepted.
+    dummy_base = tmp_path / "dummy.safetensors"
+    dummy_base.write_bytes(b"")
+    rt_args = parser.parse_args(
+        [
+            "--sdpa",
+            "--h3_cfg_consistency_weight",
+            "0.35",
+            "--h3_cfg_consistency_probability",
+            "0.25",
+            "--base_weights",
+            str(dummy_base),
+            "--h3_base_weights_runtime_attach",
+        ]
+    )
+    trainer = MiniMaxH3NetworkTrainer()
+    trainer.handle_model_specific_args(rt_args)
+    assert trainer._cfg_consistency_video_scales == (1.07, 2.09, 3.31, 3.59)
+    assert trainer._cfg_consistency_audio_scales == (1.16, 1.69, 2.04, 2.07)

@@ -248,6 +248,93 @@ def _field_preservation_active(args, conditioning: str, global_step: int) -> boo
     )
 
 
+def _parse_cfg_consistency_scales(spec: str, flag_name: str) -> tuple[float, ...]:
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError(f"{flag_name} must be a comma-separated list of finite scales >= 1.0")
+    try:
+        values = tuple(float(piece.strip()) for piece in raw.split(",") if piece.strip())
+    except ValueError as error:
+        raise ValueError(f"{flag_name} must contain numeric scales >= 1.0; got {spec!r}") from error
+    if not values or any(not math.isfinite(v) or v < 1.0 for v in values):
+        raise ValueError(f"{flag_name} scales must be finite and >= 1.0; got {spec!r}")
+    return values
+
+
+def _eval_cfg_consistency_scale(
+    base_sigma: torch.Tensor,
+    schedule: tuple[float, ...],
+    target: torch.Tensor,
+) -> torch.Tensor:
+    sigma = base_sigma.to(device=target.device, dtype=torch.float32).reshape(-1)
+    n_bins = len(schedule)
+    if n_bins == 1:
+        scale = torch.full_like(sigma, float(schedule[0]))
+    else:
+        vals = torch.tensor(schedule, device=target.device, dtype=torch.float32)
+        # Equal-width bin centers at (idx + 0.5) / n_bins, clamped without host sync.
+        pos = (sigma * float(n_bins) - 0.5).clamp(0.0, float(n_bins - 1))
+        lo = pos.floor().long().clamp(0, n_bins - 2)
+        frac = (pos - lo.to(torch.float32)).clamp(0.0, 1.0)
+        scale = vals[lo] + frac * (vals[lo + 1] - vals[lo])
+    return scale.reshape(-1, *([1] * (target.ndim - 1)))
+
+
+def cfg_consistency_loss(
+    adapted_prompt: H3ModelPrediction,
+    adapted_empty: H3ModelPrediction,
+    base_prompt: H3ModelPrediction,
+    base_sigma: torch.Tensor,
+    *,
+    video_scales: tuple[float, ...],
+    audio_scales: tuple[float, ...],
+    video_mask: torch.Tensor | None = None,
+    audio_mask: torch.Tensor | None = None,
+    video_sample_weight: torch.Tensor | None = None,
+    audio_sample_weight: torch.Tensor | None = None,
+    balance: str = "token",
+    mask_normalization: str = "weighted",
+    video_weight: float = 1.0,
+    audio_weight: float = 1.0,
+):
+    """Reverse-distillation CFG-consistency loss normalized by 1/s(sigma).
+
+    Minimizes ||(A(empty) + s(sigma) * (A(prompt) - A(empty)) - g_base(prompt)) / s(sigma)||^2
+    so the zero-loss manifold matches A(empty) + s(sigma) * (A(prompt) - A(empty)) == g_base(prompt)
+    while keeping the gradient scale wrt A(prompt) at 1x across all sigma bins.
+    """
+
+    def combine(
+        prompt_val: torch.Tensor | None,
+        empty_val: torch.Tensor | None,
+        base_val: torch.Tensor | None,
+        scales: tuple[float, ...],
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if prompt_val is None or empty_val is None or base_val is None:
+            return None, None
+        s = _eval_cfg_consistency_scale(base_sigma, scales, prompt_val)
+        inv_s = 1.0 / s
+        # (u + s * (c - u)) / s == c + ((1 - s) / s) * u; target == g_base / s
+        pred = prompt_val.float() + (inv_s - 1.0) * empty_val.float()
+        target = base_val.detach().float() * inv_s
+        return pred, target
+
+    pred_v, tgt_v = combine(adapted_prompt.video, adapted_empty.video, base_prompt.video, video_scales)
+    pred_a, tgt_a = combine(adapted_prompt.audio, adapted_empty.audio, base_prompt.audio, audio_scales)
+    return joint_prediction_loss(
+        H3ModelPrediction(video=pred_v, audio=pred_a),
+        H3ModelPrediction(video=tgt_v, audio=tgt_a),
+        video_mask=video_mask,
+        audio_mask=audio_mask,
+        video_sample_weight=video_sample_weight,
+        audio_sample_weight=audio_sample_weight,
+        balance=balance,
+        mask_normalization=mask_normalization,
+        video_weight=video_weight,
+        audio_weight=audio_weight,
+    )
+
+
 def _parse_h3_sparse_teacher_budgets(spec: str) -> tuple[int, ...]:
     if not spec.strip():
         return ()
@@ -2350,6 +2437,23 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             return bool(selected.item())
         return active
 
+    def _cfg_consistency_active(self, accelerator: Accelerator, probability: float) -> bool:
+        """Draw one CFG-consistency decision shared across ranks on a private RNG stream."""
+        if probability >= 1.0:
+            return True
+        generator = self._cfg_consistency_probability_generator
+        if generator is None:
+            seed = 0 if self._cfg_consistency_seed is None else int(self._cfg_consistency_seed)
+            material = f"minimax-h3-cfg-consistency:{seed}".encode("utf-8")
+            generator = random.Random(int.from_bytes(hashlib.blake2b(material, digest_size=8).digest(), "little"))
+            self._cfg_consistency_probability_generator = generator
+        active = generator.random() < probability
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            selected = torch.tensor(1 if active else 0, device=accelerator.device)
+            torch.distributed.broadcast(selected, src=0)
+            return bool(selected.item())
+        return active
+
     def _audio_preservation_noise_stream(self, accelerator: Accelerator) -> torch.Generator:
         """The private CPU generator the synthetic audio arm samples from.
 
@@ -2783,6 +2887,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._reamplify_schedule: tuple[float, ...] | str | None = None
         self._reamplify_overlay_identity_bound: dict[str, object] | None = None
         self._reamplify_overlay_runtime_verified = False
+        self._cfg_consistency_probability_generator: random.Random | None = None
+        self._cfg_consistency_seed: int | None = None
+        self._cfg_consistency_video_scales: tuple[float, ...] = ()
+        self._cfg_consistency_audio_scales: tuple[float, ...] = ()
         self._reamplify_resolved_schedule: tuple[float, ...] | None = None
         self._reamplify_last_field_ratios: dict[int, float] | None = None
         self._reamplify_last_field_measurement: dict[str, object] | None = None
@@ -4741,6 +4849,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 "base preservation": float(args.h3_base_preservation_loss_weight) > 0,
                 "audio preservation": float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0) > 0,
                 "field preservation": float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0) > 0,
+                "CFG consistency": float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0) > 0,
                 "DOP": float(args.h3_dop_loss_weight) > 0,
                 "two-teacher training": float(getattr(args, "h3_two_teacher_loss_weight", 0.0) or 0.0) > 0,
                 "null anchoring": float(getattr(args, "h3_guidance_null_anchor_weight", 0.0) or 0.0) > 0,
@@ -4917,6 +5026,46 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 "--h3_field_preservation_weight with classic block swap stages the empty-branch backward before the "
                 "prompted branch, so it cannot use --fused_backward_pass, whose hooks would step parameters between them"
             )
+        cfg_weight = float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)
+        cfg_prob = float(getattr(args, "h3_cfg_consistency_probability", 1.0))
+        if not math.isfinite(cfg_weight) or cfg_weight < 0:
+            raise ValueError("--h3_cfg_consistency_weight must be finite and non-negative")
+        if not math.isfinite(cfg_prob) or not (0.0 < cfg_prob <= 1.0):
+            raise ValueError("--h3_cfg_consistency_probability must lie in (0, 1]")
+        if cfg_weight > 0:
+            self._cfg_consistency_video_scales = _parse_cfg_consistency_scales(
+                getattr(args, "h3_cfg_consistency_video_scale", "1.07,2.09,3.31,3.59"),
+                "--h3_cfg_consistency_video_scale",
+            )
+            self._cfg_consistency_audio_scales = _parse_cfg_consistency_scales(
+                getattr(args, "h3_cfg_consistency_audio_scale", "1.16,1.69,2.04,2.07"),
+                "--h3_cfg_consistency_audio_scale",
+            )
+            if callable(getattr(self, "_validate_full_finetune_args", None)):
+                raise ValueError(
+                    "--h3_cfg_consistency_weight requires a trainable adapter network and does not support full fine-tuning"
+                )
+            if getattr(args, "base_weights", None) and not getattr(args, "h3_base_weights_runtime_attach", False):
+                raise ValueError(
+                    "--h3_cfg_consistency_weight needs the unmodified checkpoint for its frozen prompt target, "
+                    "but --base_weights is merged and cannot be disabled; use --h3_base_weights_runtime_attach or "
+                    "--h3_overlay_weights"
+                )
+            if getattr(args, "h3_adapter_prompt_only", False):
+                raise ValueError(
+                    "--h3_cfg_consistency_weight requires both adapted prompt and empty branches; "
+                    "it cannot be combined with --h3_adapter_prompt_only"
+                )
+            if getattr(args, "h3_reusable_activation_offload", False):
+                raise ValueError(
+                    "--h3_cfg_consistency_weight cannot be combined with --h3_reusable_activation_offload: "
+                    "the reusable activation offloader is not safe across multi-branch CFG-consistency forwards"
+                )
+            cfg_stages = bool(getattr(args, "h3_cfg_consistency_staged", False)) or (
+                bool(args.blocks_to_swap or 0) and not getattr(args, "block_swap_h2d_only", False)
+            )
+            if cfg_stages and getattr(args, "fused_backward_pass", False):
+                raise ValueError("--h3_cfg_consistency_weight in staged mode cannot use --fused_backward_pass")
         projection_scale = getattr(args, "h3_projection_scale", None)
         if projection_scale is not None:
             if not math.isfinite(projection_scale) or projection_scale <= 0:
@@ -9427,6 +9576,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             or float(args.h3_base_preservation_loss_weight) > 0
             or float(getattr(args, "h3_audio_preservation_loss_weight", 0.0) or 0.0) > 0
             or float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0) > 0
+            or float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0) > 0
             or float(args.h3_dop_loss_weight) > 0
             or float(getattr(args, "h3_two_teacher_loss_weight", 0.0) or 0.0) > 0
             or bool(getattr(args, "h3_rollout_supervision", False))
@@ -9745,6 +9895,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         inactive_drawn = getattr(args, "h3_rollout_inactive_supervision", "off") != "off" and (
             self._rollout_inactive_supervision_active(accelerator, args.h3_rollout_inactive_probability)
         )
+        self._cfg_consistency_seed = getattr(args, "seed", None)
+        cfg_consistency_weight = float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)
+        cfg_consistency_drawn = cfg_consistency_weight > 0 and self._cfg_consistency_active(
+            accelerator, float(getattr(args, "h3_cfg_consistency_probability", 1.0))
+        )
         if batch_size == 1:
             loss, metrics = self._process_single_batch(
                 args,
@@ -9762,6 +9917,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 preservation_active_override=preservation_active,
                 dop_active_override=dop_active,
                 audio_preservation_active_override=audio_preservation_active,
+                cfg_consistency_active_override=cfg_consistency_drawn,
                 auxiliary_backward_scale=1.0,
                 guidance_active_override=guidance_active,
                 recipe_override=recipe,
@@ -9819,6 +9975,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     preservation_active_override=preservation_active,
                     dop_active_override=dop_active,
                     audio_preservation_active_override=audio_preservation_active,
+                    cfg_consistency_active_override=cfg_consistency_drawn,
                     auxiliary_backward_scale=1.0 / batch_size,
                     guidance_active_override=guidance_active,
                     recipe_override=recipe,
@@ -9943,6 +10100,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         preservation_active_override: bool | None = None,
         dop_active_override: bool | None = None,
         audio_preservation_active_override: bool | None = None,
+        cfg_consistency_active_override: bool | None = None,
         auxiliary_backward_scale: float = 1.0,
         guidance_active_override: bool | None = None,
         recipe_override: str | None = None,
@@ -10166,6 +10324,26 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             )
         field_preservation_active = _field_preservation_active(args, conditioning, global_step)
         field_base_prompt = field_base_empty = field_adapted_empty = None
+        cfg_consistency_weight = float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)
+        cfg_consistency_prob = float(getattr(args, "h3_cfg_consistency_probability", 1.0))
+        if self._cfg_consistency_seed is None:
+            self._cfg_consistency_seed = getattr(args, "seed", None)
+        cfg_set_enabled = None
+        if cfg_consistency_weight > 0:
+            missing = [key for key in (H3_EMPTY_TEXT_HIDDEN_KEY, H3_EMPTY_TEXT_TOKEN_TAGS_KEY) if key not in batch]
+            if missing:
+                raise KeyError("--h3_cfg_consistency_weight requires --cache_guidance_empty; missing " + ", ".join(missing))
+            cfg_set_enabled = self._runtime_network_toggle(accelerator, network, "--h3_cfg_consistency_weight")
+            # Draw on every rank before gating on local caption-dropout conditioning so DDP never deadlocks.
+            cfg_consistency_drawn = (
+                bool(cfg_consistency_active_override)
+                if cfg_consistency_active_override is not None
+                else self._cfg_consistency_active(accelerator, cfg_consistency_prob)
+            )
+            cfg_consistency_active = cfg_consistency_drawn and conditioning == "prompt" and not routing_phase
+        else:
+            cfg_consistency_active = False
+        cfg_base_prompt = cfg_adapted_empty = None
         projection_scale = getattr(args, "h3_projection_scale", None)
         projection_active = projection_scale is not None and conditioning == "prompt"
         projection_references = None
@@ -10382,6 +10560,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 or two_teacher_active
                 or sparse_teacher_weight > 0
                 or field_preservation_active
+                or cfg_consistency_active
                 or projection_active
                 or getattr(args, "h3_teacher_matching", False)
             )
@@ -10478,6 +10657,22 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                             return self._predict(accelerator, transformer, batch, inputs, conditioning=branch)
                         finally:
                             set_enabled(True)
+
+            if cfg_consistency_active:
+                cfg_fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
+                cfg_int8_context = getattr(transformer, "int8_attention_context", None)
+                with (
+                    torch.random.fork_rng(devices=cfg_fork_devices),
+                    torch.no_grad(),
+                    cfg_int8_context(auxiliary=True) if callable(cfg_int8_context) else nullcontext(),
+                    self._overlay_disabled(True),
+                    self._runtime_base_enabled(False),
+                ):
+                    cfg_set_enabled(False)
+                    try:
+                        cfg_base_prompt = self._predict(accelerator, transformer, batch, inputs, conditioning="prompt")
+                    finally:
+                        cfg_set_enabled(True)
 
             if getattr(args, "h3_teacher_matching", False):
                 teacher_batch, teacher_mode = self._teacher_matching_batch(args, batch, inputs, teacher_conditioned)
@@ -10875,6 +11070,50 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             with torch.random.fork_rng(devices=[accelerator.device] if accelerator.device.type == "cuda" else []):
                 field_adapted_empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
 
+        cfg_use_staged = auxiliary_block_swap or bool(getattr(args, "h3_cfg_consistency_staged", False))
+        if cfg_consistency_active and cfg_use_staged:
+            cfg_fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
+            if auxiliary_block_swap:
+                transformer.switch_block_swap_for_inference()
+            try:
+                with torch.random.fork_rng(devices=cfg_fork_devices), torch.no_grad():
+                    cfg_prompt_probe = self._predict(accelerator, transformer, batch, inputs, conditioning="prompt")
+            finally:
+                if auxiliary_block_swap:
+                    transformer.switch_block_swap_for_training()
+            with torch.random.fork_rng(devices=cfg_fork_devices):
+                cfg_empty_graph = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
+            cfg_empty_partial = cfg_consistency_loss(
+                H3ModelPrediction(
+                    None if cfg_prompt_probe.video is None else cfg_prompt_probe.video.detach(),
+                    None if cfg_prompt_probe.audio is None else cfg_prompt_probe.audio.detach(),
+                ),
+                cfg_empty_graph,
+                cfg_base_prompt,
+                base_sigma,
+                video_scales=self._cfg_consistency_video_scales,
+                audio_scales=self._cfg_consistency_audio_scales,
+                video_mask=effective_video_mask,
+                audio_mask=effective_audio_mask,
+                video_sample_weight=video_sample_weight,
+                audio_sample_weight=audio_sample_weight,
+                balance=args.h3_loss_balance,
+                mask_normalization=args.h3_loss_mask_normalization,
+                video_weight=video_weight,
+                audio_weight=audio_weight,
+            )
+            accelerator.backward(
+                (cfg_consistency_weight / cfg_consistency_prob) * cfg_empty_partial.loss * auxiliary_backward_scale
+            )
+            cfg_adapted_empty = H3ModelPrediction(
+                None if cfg_empty_graph.video is None else cfg_empty_graph.video.detach(),
+                None if cfg_empty_graph.audio is None else cfg_empty_graph.audio.detach(),
+            )
+            del cfg_prompt_probe, cfg_empty_graph
+        elif cfg_consistency_active:
+            with torch.random.fork_rng(devices=[accelerator.device] if accelerator.device.type == "cuda" else []):
+                cfg_adapted_empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
+
         repair_reference_weight = float(getattr(args, "h3_repair_reference_weight", 0.0) or 0.0) if repair_active else 0.0
         repair_null_anchor_weight = float(getattr(args, "h3_repair_null_anchor_weight", 0.0) or 0.0) if repair_active else 0.0
         repair_student_reuses_primary = conditioning == "empty" and (
@@ -11227,6 +11466,27 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 audio_weight=audio_weight,
             )
             field_preservation_term = float(args.h3_field_preservation_weight) * preserved.loss
+
+        cfg_consistency_term = None
+        cfg_consistency_res = None
+        if cfg_consistency_active:
+            cfg_consistency_res = cfg_consistency_loss(
+                raw_prediction,
+                cfg_adapted_empty,
+                cfg_base_prompt,
+                base_sigma,
+                video_scales=self._cfg_consistency_video_scales,
+                audio_scales=self._cfg_consistency_audio_scales,
+                video_mask=effective_video_mask,
+                audio_mask=effective_audio_mask,
+                video_sample_weight=video_sample_weight,
+                audio_sample_weight=audio_sample_weight,
+                balance=args.h3_loss_balance,
+                mask_normalization=args.h3_loss_mask_normalization,
+                video_weight=video_weight,
+                audio_weight=audio_weight,
+            )
+            cfg_consistency_term = (cfg_consistency_weight / cfg_consistency_prob) * cfg_consistency_res.loss
 
         projection_target = None
         if projection_references is not None:
@@ -11766,6 +12026,17 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             metrics["loss/field_preservation"] = field_preservation_term.detach()
         if float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0) > 0:
             metrics.setdefault("loss/field_preservation", 0.0)
+        if cfg_consistency_term is not None:
+            loss = loss + cfg_consistency_term
+            metrics["loss/cfg_consistency"] = cfg_consistency_res.loss.detach()
+            if cfg_consistency_res.video_loss is not None:
+                metrics["loss/cfg_consistency_video"] = cfg_consistency_res.video_loss.detach()
+            if cfg_consistency_res.audio_loss is not None:
+                metrics["loss/cfg_consistency_audio"] = cfg_consistency_res.audio_loss.detach()
+            metrics["h3/cfg_consistency_active"] = 1.0
+        if cfg_consistency_weight > 0:
+            metrics.setdefault("loss/cfg_consistency", 0.0)
+            metrics.setdefault("h3/cfg_consistency_active", 0.0)
         if repair_reference_student is not None and repair_caption_active and repair_reference_weight > 0:
             repair_reference_term = repair_reference_loss(repair_reference_student)
         if repair_reference_student is not None and repair_null_anchor_weight > 0:
@@ -12207,6 +12478,24 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             ),
             "ss_h3_field_preservation_weight": str(float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0)),
             "ss_h3_field_preservation_steps": str(int(getattr(args, "h3_field_preservation_steps", 0) or 0)),
+            **(
+                {
+                    "ss_h3_cfg_consistency_weight": str(float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)),
+                    "ss_h3_cfg_consistency_probability": str(float(getattr(args, "h3_cfg_consistency_probability", 1.0))),
+                    "ss_h3_cfg_consistency_video_scale": str(
+                        getattr(args, "h3_cfg_consistency_video_scale", "1.07,2.09,3.31,3.59")
+                    ),
+                    "ss_h3_cfg_consistency_audio_scale": str(
+                        getattr(args, "h3_cfg_consistency_audio_scale", "1.16,1.69,2.04,2.07")
+                    ),
+                    "ss_h3_cfg_consistency_staged": str(
+                        bool(getattr(args, "h3_cfg_consistency_staged", False))
+                        or (bool(getattr(args, "blocks_to_swap", 0) or 0) and not getattr(args, "block_swap_h2d_only", False))
+                    ),
+                }
+                if float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0) > 0
+                else {}
+            ),
             "ss_h3_projection_scale": str(getattr(args, "h3_projection_scale", None) or "off"),
             "ss_h3_guidance_null_anchor_weight": str(getattr(args, "h3_guidance_null_anchor_weight", 0.0)),
             "ss_h3_guidance_null_anchor_weight_end": str(getattr(args, "h3_guidance_null_anchor_weight_end", None)),
@@ -13425,6 +13714,39 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="apply field preservation for this many optimizer steps; 0 applies it throughout",
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_weight",
+        type=float,
+        default=0.0,
+        help=(
+            "opt-in reverse-distillation CFG-consistency term with a trainable empty branch: "
+            "minimizes ||(A(empty) + s(sigma)*(A(prompt)-A(empty)) - g_base(prompt)) / s(sigma)||^2; "
+            "requires --cache_guidance_empty. 0 disables"
+        ),
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_probability",
+        type=float,
+        default=1.0,
+        help="probability in (0, 1] of evaluating CFG-consistency on a prompted step (loss is divided by probability)",
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_video_scale",
+        type=str,
+        default="1.07,2.09,3.31,3.59",
+        help="comma-separated video CFG scale s_v(base_sigma) across equal-width base-sigma bins",
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_audio_scale",
+        type=str,
+        default="1.16,1.69,2.04,2.07",
+        help="comma-separated audio CFG scale s_a(base_sigma) across equal-width base-sigma bins",
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_staged",
+        action="store_true",
+        help="stage the empty-branch backward before the prompted forward to avoid holding two live autograd graphs in VRAM",
     )
     parser.add_argument(
         "--h3_projection_scale",
