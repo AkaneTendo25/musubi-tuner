@@ -16,7 +16,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_EMPTY_TEXT_TOKEN_TAGS_KEY,
     H3_REFERENCE_MODALITY_PROBABILITIES_KEY,
 )
-from musubi_tuner.minimax_h3.training import H3ModelPrediction, shift_sigma
+from musubi_tuner.minimax_h3.training import H3ModelPrediction, joint_velocity_loss, shift_sigma
 from musubi_tuner.minimax_h3.validation import (
     H3ValidationAccumulator,
     image_flow_shift,
@@ -1071,3 +1071,76 @@ def test_trigger_probe_rejects_a_full_finetune_before_any_validation_work():
     with pytest.raises(ValueError, match="full fine-tune"):
         trainer.validate(_TriggerAccelerator(), args, _ValidationTransformer(), None, 7, None)
     assert trainer.backend.calls == []
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_validation_frozen_null_restores_adapter(monkeypatch, fail):
+    trainer = MiniMaxH3NetworkTrainer()
+    trainer.dit_dtype = torch.float32
+    trainer.backend = _ValidationBackend()
+    args = _validation_args(guidance=True)
+    args.h3_guidance_null_source = "frozen"
+    trainer._validation_dataloader = [
+        (
+            0,
+            {
+                "latents": torch.zeros(1, 24, 2, 2, 2),
+                H3_EMPTY_TEXT_HIDDEN_KEY: [torch.zeros(1, 5120)],
+                H3_EMPTY_TEXT_TOKEN_TAGS_KEY: [torch.ones(1, dtype=torch.long)],
+                "timesteps": None,
+            },
+        )
+    ]
+    accelerator = _ValidationAccelerator()
+    accelerator.unwrap_model = lambda model: model
+    network = nn.Module()
+    network.enabled = True
+    network.set_enabled = lambda enabled: setattr(network, "enabled", enabled)
+    network.is_enabled = lambda: network.enabled
+    calls = []
+
+    def predict(_, transformer, batch, inputs, *, conditioning):
+        calls.append((conditioning, network.enabled))
+        if fail:
+            raise RuntimeError("empty failed")
+        return H3ModelPrediction(inputs.video_target, None)
+
+    monkeypatch.setattr(trainer, "_predict", predict)
+    with pytest.raises(RuntimeError, match="empty failed") if fail else nullcontext():
+        trainer.validate(accelerator, args, _ValidationTransformer(), network, 3, None)
+    assert network.enabled
+    assert calls == ([("empty", False)] if fail else [("empty", False), ("prompt", True)] * 2)
+
+
+@pytest.mark.parametrize("normalization,expected", [("weighted", 1.0), ("active", 1.0), ("full", 0.25)])
+@pytest.mark.parametrize("balance", ["modality", "token"])
+def test_validation_quarter_mask_matches_training(monkeypatch, normalization, expected, balance):
+    trainer = MiniMaxH3NetworkTrainer()
+    trainer.dit_dtype = torch.float32
+    trainer.backend = _ValidationBackend()
+    args = _validation_args()
+    args.h3_loss_mask_normalization = normalization
+    args.h3_loss_balance = balance
+    mask = torch.zeros(1, 2, 2, 2, dtype=torch.bool)
+    mask[:, :, 0, 0] = True
+    trainer._validation_dataloader = [
+        (
+            0,
+            {
+                "latents": torch.zeros(1, 24, 2, 2, 2),
+                "video_loss_mask": mask,
+                "timesteps": None,
+            },
+        )
+    ]
+    accelerator = _ValidationAccelerator()
+
+    def predict(_, transformer, batch, inputs, *, conditioning):
+        prediction = H3ModelPrediction(inputs.video_target + 1, None)
+        loss = joint_velocity_loss(prediction, inputs, video_mask=mask, mask_normalization=normalization, balance=balance)
+        assert float(loss.loss) == pytest.approx(expected)
+        return prediction
+
+    monkeypatch.setattr(trainer, "_predict", predict)
+    trainer.validate(accelerator, args, _ValidationTransformer(), None, 3, None)
+    assert accelerator.logged[-1][0]["val/loss/video"] == pytest.approx(expected)

@@ -102,20 +102,28 @@ LOSS_FOR_AVERAGE_KEY = "_loss_for_average"
 
 
 def reduce_trainable_gradients(accelerator, parameters) -> None:
-    """Average dense gradients across ranks, grouping compatible tensors."""
-    grads_by_key: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+    """Reduce a fixed parameter layout, preserving None for globally unused parameters."""
+    buckets: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
     for parameter in parameters:
-        grad = parameter.grad
-        if grad is None:
+        if not parameter.requires_grad:
             continue
-        if grad.layout != torch.strided:
+        if parameter.grad is not None and parameter.grad.layout != torch.strided:
             raise ValueError("distributed gradient bucketing requires dense gradients")
-        grads_by_key.setdefault((grad.device, grad.dtype), []).append(grad)
-    for grads in grads_by_key.values():
-        flat = torch._utils._flatten_dense_tensors(grads)
+        buckets.setdefault((parameter.device, parameter.dtype), []).append(parameter)
+    for bucket in buckets.values():
+        # Append participation flags to the same mean reduction. A positive mean
+        # means at least one rank used the parameter, even if its gradient is zero.
+        used = bucket[0].new_tensor([p.grad is not None for p in bucket])
+        tensors = [p.grad if p.grad is not None else torch.zeros_like(p) for p in bucket]
+        flat = torch._utils._flatten_dense_tensors([*tensors, used])
         reduced = accelerator.reduce(flat, reduction="mean")
-        for grad, reduced_grad in zip(grads, torch._utils._unflatten_dense_tensors(reduced, grads)):
-            grad.copy_(reduced_grad)
+        grads = torch._utils._unflatten_dense_tensors(reduced[: -len(bucket)], tensors)
+        participation = reduced[-len(bucket) :].tolist() if any(p.grad is None for p in bucket) else None
+        for index, (parameter, grad) in enumerate(zip(bucket, grads, strict=True)):
+            if parameter.grad is not None:
+                parameter.grad.copy_(grad)
+            elif participation[index] > 0:
+                parameter.grad = grad.clone()
 
 
 def check_base_weights_coverage(weight_path: str, weights_sd: dict[str, torch.Tensor], network) -> None:

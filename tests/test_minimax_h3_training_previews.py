@@ -239,3 +239,25 @@ def test_learned_context_actual_multimodal_training_backward(composition):
     assert torch.isfinite(loss) and gradient is not None
     assert torch.isfinite(gradient).all() and gradient.abs().sum() > 0
     assert all(parameter.grad is None for parameter in model.parameters())
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_sampling_restores_transformer_and_unwrapped_adapter_modes(monkeypatch, fail):
+    trainer = training.MiniMaxH3NetworkTrainer()
+    transformer = tiny_model().train()
+    adapter = torch.nn.Sequential(torch.nn.Dropout()).train()
+    adapter[0].eval()
+    trainer._adapter_network = SimpleNamespace(module=adapter)
+    accelerator = SimpleNamespace(unwrap_model=lambda model: getattr(model, "module", model))
+    monkeypatch.setattr(training, "should_sample_images", lambda *_: True)
+
+    def sample(*_):
+        assert not transformer.training and not adapter.training and not adapter[0].training
+        if fail:
+            raise RuntimeError("preview failed")
+        return "sampled"
+
+    monkeypatch.setattr(training.NetworkTrainer, "sample_images", sample)
+    with pytest.raises(RuntimeError, match="preview failed") if fail else nullcontext():
+        assert trainer.sample_images(accelerator, None, None, 1, None, transformer, [], torch.float32) == "sampled"
+    assert transformer.training and adapter.training and not adapter[0].training

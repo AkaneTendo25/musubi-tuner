@@ -154,6 +154,7 @@ from musubi_tuner.minimax_h3.marginal_repair import (
     caption_marginal_reference,
     guidance_recovered_target,
     interpolate_schedule,
+    max_reference_fraction,
     parse_scale_schedule,
     scale_at,
     substituted_caption_batch,
@@ -2616,6 +2617,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
     def _register_rollout_inactive_state_hooks(self, args, accelerator) -> None:
         state_name = f"h3_rollout_inactive_state-rank{accelerator.process_index}.json"
+        if (getattr(args, "num_timestep_buckets", None) or 0) > 1:
+            # An omitted CLI seed can be generated independently by each process.
+            seed = int(getattr(args, "seed", None) or 0)
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                shared_seed = torch.tensor(seed, device=accelerator.device, dtype=torch.int64)
+                torch.distributed.broadcast(shared_seed, src=0)
+                seed = int(shared_seed.item())
+            self._rollout_bucket_generator = torch.Generator().manual_seed(seed)
         mode = str(getattr(args, "h3_rollout_inactive_supervision", "off"))
         identity = {
             "mode": mode,
@@ -2637,10 +2646,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             return None if generator is None else generator.get_state().tolist()
 
         def save_state(_models, _weights, output_dir):
-            if mode == "off":
-                return
             state = {
-                "version": 2,
+                "version": 3,
+                "bucket_pool": self._rollout_bucket_pool,
+                "bucket_generator": encoded(self._rollout_bucket_generator),
                 "process_index": accelerator.process_index,
                 "num_processes": accelerator.num_processes,
                 "identity": identity,
@@ -2657,6 +2666,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             path = Path(input_dir) / state_name
             if not path.is_file():
                 if mode == "off":
+                    # Older plain-rollout checkpoints did not write this file.
+                    logger.warning("Missing rollout state at %s, restarting rollout random streams", path)
                     return
                 raise FileNotFoundError(f"inactive rollout resume state is missing: {path}")
             state = json.loads(path.read_text(encoding="utf-8"))
@@ -2669,6 +2680,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 "inactive_generator",
                 "noise_generator",
             }
+            if isinstance(state, dict) and state.get("version") == 3:
+                keys.update(("bucket_pool", "bucket_generator"))
             if not isinstance(state, dict) or set(state) != keys:
                 raise ValueError("inactive rollout resume state has an incomplete schema")
             version = state.get("version")
@@ -2679,7 +2692,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if any(value != default for _flag, value, default in _teacher_match_settings(args)):
                     raise ValueError("legacy inactive rollout state cannot resume non-default teacher-match settings")
                 expected_identity.pop("teacher_match")
-            elif version != 2:
+            elif version not in (2, 3):
                 raise ValueError("inactive rollout resume state does not match this run")
             expected = {
                 "version": version,
@@ -2703,8 +2716,19 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 return generator
 
             restored = tuple(decoded(state[key]) for key in ("rollout_generator", "inactive_generator", "noise_generator"))
-            if mode == "off":
-                raise ValueError("inactive rollout state cannot be loaded with supervision disabled")
+            pool = state.get("bucket_pool", [])
+            shuffle = decoded(state["bucket_generator"]) if version == 3 else self._rollout_bucket_generator
+            buckets = int(identity["num_timestep_buckets"] or 0)
+            if (
+                not isinstance(pool, list)
+                or (buckets > 1 and shuffle is None)
+                or any(type(index) is not int or not 0 <= index < buckets for index in pool)
+                or len(set(pool)) != len(pool)
+                or (pool and len(pool) >= buckets)
+            ):
+                raise ValueError("invalid rollout bucket state")
+            self._rollout_bucket_pool = pool
+            self._rollout_bucket_generator = shuffle
             self._rollout_probability_generator, self._rollout_inactive_probability_generator, self._rollout_noise_generator = (
                 restored
             )
@@ -2747,7 +2771,15 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         draw = float(torch.rand((), device="cpu", generator=generator))
         buckets = getattr(args, "num_timestep_buckets", None)
         if buckets is not None and buckets > 1:
-            index = int(torch.randint(0, int(buckets), (), device="cpu", generator=generator))
+            if not self._rollout_bucket_pool:
+                # The permutation is shared by draw ordinal, independent of how
+                # much rank-local noise each clip consumes.
+                if self._rollout_bucket_generator is None:
+                    self._rollout_bucket_generator = torch.Generator().manual_seed(int(getattr(args, "seed", None) or 0))
+                self._rollout_bucket_pool = torch.randperm(
+                    int(buckets), generator=self._rollout_bucket_generator, device="cpu"
+                ).tolist()
+            index = self._rollout_bucket_pool.pop()
             draw = (index + draw) / float(buckets)
         # The band lower bound lives on the same coordinate the draw is on, so
         # under --h3_rollout_stop_shifted it is a shifted sigma and otherwise a
@@ -2933,6 +2965,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._dop_probability_generator: torch.Generator | None = None
         self._teacher_network = None
         self._rollout_noise_generator: torch.Generator | None = None
+        self._rollout_bucket_pool: list[int] = []
+        self._rollout_bucket_generator: torch.Generator | None = None
         self._rollout_teacher: H3RolloutTeacherCache | None = None
         self._privileged_teacher_ema_network = None
         self._privileged_teacher_ema_weights: dict[str, torch.Tensor] | None = None
@@ -3975,6 +4009,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             with (
                 torch.random.fork_rng(devices=fork_devices),
                 int8_context(auxiliary=True) if callable(int8_context) else nullcontext(),
+                self._guidance_null_context(args, accelerator, self._validation_network),
             ):
                 empty_prediction = self._predict(
                     accelerator,
@@ -4616,11 +4651,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if callable(getattr(self, "_validate_full_finetune_args", None)):
             raise ValueError("--h3_repair_reference is supported only for LoRA training")
         multipliers = getattr(args, "h3_repair_target_multiplier", None)
-        if multipliers is not None:
-            for sigma, multiplier in zip((0.40, 0.80, 0.95), multipliers):
-                scale = max(1.0, self._repair_schedule[0] + self._repair_schedule[1] * sigma)
-                if multiplier * (1 - 1 / scale) > 1 + 1e-7:
-                    raise ValueError("--h3_repair_target_multiplier extrapolates past the reference branch")
+        if multipliers is not None and max_reference_fraction(self._repair_schedule, multipliers) > 1 + 1e-7:
+            raise ValueError("--h3_repair_target_multiplier extrapolates past the reference branch")
 
     def _validate_reamplify_args(self, args) -> None:
         schedule = parse_reamplify_schedule(getattr(args, "h3_reamplify_scale", None))
@@ -6907,6 +6939,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         accelerator.register_load_state_pre_hook(load_state)
 
     def extra_trainable_params(self, args, accelerator, network, transformer, trainable_params):
+        self._adapter_network = network  # Sampling can precede the first training batch.
         if args is not None and (
             args.h3_base_preservation_loss_weight > 0
             or args.h3_dop_loss_weight > 0
@@ -7236,11 +7269,16 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if not should_sample_images(args, steps, epoch) or sample_parameters is None:
             return
         model = accelerator.unwrap_model(transformer)
-        states = [(module, module.training) for module in model.modules()]
+        adapter = self._adapter_network if self._adapter_network is not None else self._validation_network
+        roots = [model]
+        if adapter is not None:
+            roots.append(accelerator.unwrap_model(adapter))
+        states = [(module, module.training) for root in roots for module in root.modules()]
         rng = torch.get_rng_state()
         cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
         try:
-            model.eval()
+            for root in roots:
+                root.eval()
             return super().sample_images(accelerator, args, epoch, steps, vae, transformer, sample_parameters, dit_dtype)
         finally:
             for module, training in states:
@@ -8173,6 +8211,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         tracked.network = unwrapped_network
 
         return tracked
+
+    def _guidance_null_context(self, args, accelerator, network):
+        if args.h3_guidance_null_source == "frozen":
+            return self._network_enabled(accelerator, network, False, "--h3_guidance_null_source frozen")
+        return nullcontext()
 
     def _inactive_rollout_teachers(self, accelerator, transformer, network, batch, inputs, *, gap: bool, anchor: bool = False):
         presentation = batch if anchor else self._teacher_presentation(batch, include_empty=gap)
@@ -9415,8 +9458,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             return 0.5 * (lower + upper)
         return self._draw_guidance_scale(accelerator, int(inputs.video_sigma.shape[0]))
 
-    def _guidance_loss_inputs(self, args, prediction, empty_prediction, inputs, accelerator=None):
-        configured_scale = self._configured_guidance_scale(args, accelerator, inputs)
+    def _guidance_loss_inputs(self, args, prediction, empty_prediction, inputs, accelerator=None, *, configured_scale=None):
+        if configured_scale is None:
+            configured_scale = self._configured_guidance_scale(args, accelerator, inputs)
         per_sample = isinstance(configured_scale, torch.Tensor)
         video_sigma = inputs.video_frame_sigma if inputs.video_frame_sigma is not None else inputs.video_sigma
         if inputs.video_frame_sigma is not None and per_sample:
@@ -10471,7 +10515,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # presence in the same command is what makes one run possible; they never
         # run in the same step as the routing loss.
         routing_phase = _two_teacher_curriculum(args) and self._teacher_network is not None
-        use_guidance = args.h3_guidance_distillation_scale is not None and conditioning == "prompt" and not routing_phase
+        use_guidance = args.h3_guidance_distillation_scale is not None
         # Sparse guidance skips the empty forward entirely on an inactive step and
         # falls back to the ordinary velocity objective for that step.
         if use_guidance:
@@ -10480,6 +10524,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if guidance_active_override is None
                 else guidance_active_override
             )
+        # Only configuration and shared decisions may gate collectives. Caption
+        # dropout and sigma are local, so draw before applying either filter.
+        null_anchor_probability = _anchor_probability(args)
+        anchor_drawn = float(
+            getattr(args, "h3_guidance_null_anchor_weight", 0.0) or 0.0
+        ) > 0 and self._null_anchor_probability_active(accelerator, null_anchor_probability)
+        guidance_scale = self._configured_guidance_scale(args, accelerator, inputs)
+        use_guidance = use_guidance and conditioning == "prompt" and not routing_phase
         field_preservation_active = _field_preservation_active(args, conditioning, global_step)
         field_base_prompt = field_base_empty = field_adapted_empty = None
         cfg_consistency_weight = float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)
@@ -10522,13 +10574,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # there is no privileged null field to distil into a dropped step's
         # unconditional branch. Such a step keeps the ordinary data objective,
         # exactly as the guidance branch stands down on one.
-        rollout_active = bool(getattr(args, "h3_rollout_supervision", False)) and conditioning == "prompt" and not routing_phase
+        rollout_active = bool(getattr(args, "h3_rollout_supervision", False))
         if rollout_active:
             rollout_active = (
                 self._rollout_supervision_active(accelerator, args.h3_rollout_probability)
                 if rollout_active_override is None
                 else rollout_active_override
             )
+        rollout_active = rollout_active and conditioning == "prompt" and not routing_phase
         inactive_mode = getattr(args, "h3_rollout_inactive_supervision", "off")
         inactive_drawn = (
             self._rollout_inactive_supervision_active(accelerator, args.h3_rollout_inactive_probability)
@@ -10569,12 +10622,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         )
         dop_active = (
             args.h3_dop_loss_weight > 0
-            and conditioning == "prompt"
             and (
                 self._dop_probability_active(accelerator, args.h3_dop_probability)
                 if dop_active_override is None
                 else dop_active_override
             )
+            and conditioning == "prompt"
         )
         dop_reference_prediction = None
         teacher_concept_prediction = None
@@ -10681,13 +10734,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             axis=-1,
         )
 
-        null_anchor_probability = _anchor_probability(args)
-        null_anchor_active = (
-            float(getattr(args, "h3_guidance_null_anchor_weight", 0.0) or 0.0) > 0
-            and conditioning == "prompt"
-            and _null_anchor_sigma_active(args, step_video_sigma)
-            and self._null_anchor_probability_active(accelerator, null_anchor_probability)
-        )
+        null_anchor_active = anchor_drawn and conditioning == "prompt" and _null_anchor_sigma_active(args, step_video_sigma)
         null_anchor_staged = False
 
         def null_anchor_loss():
@@ -10926,33 +10973,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 # for this forward only, so the field the guidance correction
                 # inverts cannot drift along with the adapter that is being
                 # trained against it.
-                null_set_enabled = (
-                    self._runtime_network_toggle(accelerator, network, "--h3_guidance_null_source frozen")
-                    if args.h3_guidance_null_source == "frozen"
-                    else None
-                )
                 with (
                     torch.random.fork_rng(devices=fork_devices),
                     torch.no_grad(),
                     int8_context(auxiliary=True) if callable(int8_context) else nullcontext(),
+                    self._guidance_null_context(args, accelerator, network),
                 ):
-                    if null_set_enabled is not None:
-                        null_set_enabled(False)
-                    try:
-                        # An inner fork so the empty forward's draws are undone before
-                        # the prompted one: both frozen branches, and the student
-                        # forward after them, then see the same stochastic conditioning.
-                        with torch.random.fork_rng(devices=fork_devices):
-                            empty_prediction = self._predict(
-                                accelerator,
-                                transformer,
-                                batch,
-                                inputs,
-                                conditioning="empty",
-                            )
-                    finally:
-                        if null_set_enabled is not None:
-                            null_set_enabled(True)
+                    empty_prediction = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
             null_anchor_weight = float(getattr(args, "h3_guidance_null_anchor_weight", 0.0) or 0.0)
             if null_anchor_active:
                 # Hold the EMPTY-prompt prediction where the checkpoint had it, and
@@ -11617,7 +11644,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         loss_inputs = inputs
         if use_guidance:
             prediction, loss_inputs = self._guidance_loss_inputs(
-                args, prediction, empty_prediction, inputs, accelerator=accelerator
+                args, prediction, empty_prediction, inputs, configured_scale=guidance_scale
             )
 
         field_preservation_term = None

@@ -37,3 +37,21 @@ def test_reduction_rejects_sparse_gradient():
         assert "dense gradients" in str(exc)
     else:
         raise AssertionError("sparse gradient should be rejected")
+
+
+def test_disjoint_rank_gradients_use_identical_slots_and_global_participation():
+    payloads = [torch.tensor([2.0, 4.0, 0.0, 0.0, 1.0, 0.0, 0.0]), torch.tensor([0.0, 0.0, 6.0, 0.0, 0.0, 1.0, 0.0])]
+
+    class PairReducer:
+        def reduce(self, tensor, reduction):
+            assert reduction == "mean"
+            torch.testing.assert_close(tensor, payloads[rank])
+            return (tensor + payloads[1 - rank]) / 2
+
+    for rank in range(2):
+        params = [torch.nn.Parameter(torch.ones(size)) for size in (2, 1, 1)]
+        params[rank].grad = torch.tensor([2.0, 4.0] if rank == 0 else [6.0])
+        reduce_trainable_gradients(PairReducer(), [*params, torch.nn.Parameter(torch.ones(1), requires_grad=False)])
+        torch.testing.assert_close(params[0].grad, torch.tensor([1.0, 2.0]))
+        torch.testing.assert_close(params[1].grad, torch.tensor([3.0]))
+        assert params[2].grad is None

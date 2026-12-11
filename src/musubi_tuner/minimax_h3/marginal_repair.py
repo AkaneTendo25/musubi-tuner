@@ -45,6 +45,30 @@ def interpolate_schedule(values, sigma: torch.Tensor) -> torch.Tensor:
     return torch.where(value <= 0.80, low, high)
 
 
+def max_reference_fraction(schedule: tuple[float, float], multipliers: tuple[float, float, float]) -> float:
+    """Maximum of m(sigma) * (1 - 1 / max(1, scale(sigma))) on [0, 1]."""
+    intercept, slope = schedule
+    first, middle, last = multipliers
+    knots = [(0.0, first), (0.40, first), (0.80, middle), (0.95, last), (1.0, last)]
+    maximum = 0.0
+    for (left, m), (right, end) in zip(knots, knots[1:]):
+        rate = (end - m) / (right - left)
+        scale = intercept + slope * left
+        candidates = [left, right]
+        # The clamped region and its boundary contribute zero. Else the
+        # derivative vanishes at rate * (S**2 - S_left) + m * slope = 0.
+        if slope and rate:
+            square = scale - m * slope / rate
+            if square > 1:
+                critical = left + (math.sqrt(square) - scale) / slope
+                if left < critical < right:
+                    candidates.append(critical)
+        for sigma in candidates:
+            multiplier = end if sigma == right else m + rate * (sigma - left)
+            maximum = max(maximum, multiplier * (1 - 1 / max(1.0, intercept + slope * sigma)))
+    return maximum
+
+
 def align_anchor_hidden(anchor: torch.Tensor, empty_hidden: torch.Tensor) -> torch.Tensor:
     if anchor.ndim != 2 or empty_hidden.ndim != 2:
         raise ValueError(

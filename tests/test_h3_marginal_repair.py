@@ -805,3 +805,17 @@ def test_cpu_native_transformer_real_lora_optimizer_smoke():
     optimizer.step()
     assert any(not torch.equal(parameter, saved) for parameter, saved in zip(trainable, before))
     assert all(torch.equal(parameter, saved) for parameter, saved in original)
+
+
+@pytest.mark.parametrize(
+    "scale,multipliers",
+    [
+        ("1,1", "2.04,2.04,2.04"),  # sigma 1
+        ("2,-1", "2.04,2.04,2.04"),  # sigma 0
+        ("2", "1,2.1,1"),  # knot at .80
+        ("1,1", "3.4,2.2,1"),  # safe knots, but 2.8 * .6 / 1.6 > 1
+    ],
+)
+def test_repair_rejects_extrapolation_over_entire_sigma_interval(scale, multipliers):
+    with pytest.raises(ValueError, match="extrapolates"):
+        configured("--h3_repair_reference", "empty", "--h3_repair_scale", scale, "--h3_repair_target_multiplier", multipliers)

@@ -9149,3 +9149,49 @@ def test_independent_batched_caption_dropout_uses_empty_layout():
     assert backend.invocations == [(2, 2)]
     assert metrics["h3/batched_microbatch"] == 1.0
     assert torch.isfinite(loss)
+
+
+def test_guidance_collectives_ignore_local_caption_dropout_and_sigma(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+
+    def broadcast(tensor, src):
+        assert src == 0
+        calls.append((tensor.dtype, tensor.shape))
+        tensor.fill_(True if tensor.dtype == torch.bool else 3.0)
+
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+    for dropout, timestep in [(0.0, 0.9), (1.0, 0.9), (0.0, 0.001)]:
+        calls = []
+        args = create_parser().parse_args([])
+        args.h3_guidance_distillation_scale = 3.0
+        args.h3_guidance_null_anchor_weight = 0.7
+        args.h3_guidance_null_anchor_probability = 0.5
+        args.h3_guidance_null_anchor_sigma_min = 0.8
+        args.h3_caption_dropout_rate = dropout
+        trainer = MiniMaxH3NetworkTrainer()
+        trainer.dit_dtype = torch.float32
+        trainer._guidance_scale_range = (2.0, 4.0)
+        trainer.backend = _StochasticPreservationBackend()
+        transformer = _ScaleTransformer()
+        video = torch.zeros(1, 24, 2, 2, 2)
+        batch = {
+            "timesteps": [timestep],
+            H3_EMPTY_TEXT_HIDDEN_KEY: [torch.zeros(1, 5120)],
+            H3_EMPTY_TEXT_TOKEN_TAGS_KEY: [torch.ones(1, dtype=torch.long)],
+        }
+        trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            _ToggleNetwork(transformer),
+            batch,
+            video,
+            torch.ones_like(video),
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            0,
+        )
+        assert calls == [(torch.bool, ()), (torch.float32, (1,))]
