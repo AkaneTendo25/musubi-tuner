@@ -2269,6 +2269,69 @@ def test_h3_guidance_schedule_and_modality_specific_targets():
     torch.testing.assert_close(reconstructed.audio, target.audio)
 
 
+@pytest.mark.parametrize("balance", ["token", "modality"])
+@pytest.mark.parametrize("normalization", ["weighted", "full"])
+@pytest.mark.parametrize("video_on,audio_on", [(True, True), (True, False), (False, True), (False, False)])
+def test_joint_loss_keeps_mask_counts_on_device(monkeypatch, balance, normalization, video_on, audio_on):
+    video = torch.tensor([[2.0, 3.0]], requires_grad=True)
+    audio = torch.tensor([[4.0, 5.0, 6.0]], requires_grad=True)
+    video_mask = torch.tensor([[video_on, video_on]])
+    audio_mask = torch.tensor([[audio_on, False, False]])
+    prediction = H3ModelPrediction(video, audio)
+    target = H3ModelPrediction(torch.zeros_like(video), torch.zeros_like(audio))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("joint loss read a device scalar")
+
+    with monkeypatch.context() as patch:
+        for name in ("item", "tolist", "__bool__", "__int__", "__float__"):
+            patch.setattr(torch.Tensor, name, forbidden)
+        result = h3_training._joint_loss(
+            prediction,
+            target,
+            video_mask=video_mask,
+            audio_mask=audio_mask,
+            video_weight=0.7,
+            audio_weight=0.2,
+            balance=balance,
+            mask_normalization=normalization,
+        )
+
+    for count, expected in ((result.video_elements, 2 * video_on), (result.audio_elements, int(audio_on))):
+        assert isinstance(count, torch.Tensor) and not count.requires_grad and count == expected
+    v, a = 0.7 * video_on, 0.2 * audio_on
+    video_total = (video.square() * video_mask).sum()
+    audio_total = (audio.square() * audio_mask).sum()
+    audio_denominator = 3 if normalization == "full" else 1
+    if not (video_on or audio_on):
+        expected = (video.sum() + audio.sum()) * 0.0
+    elif balance == "modality":
+        expected = (v * (video_total / 2) + a * (audio_total / audio_denominator)) / (v + a)
+    else:
+        denominator = v * 2 + a * 3 if normalization == "full" else v * video_mask.float().sum() + a * audio_mask.float().sum()
+        expected = (v * video_total + a * audio_total) / denominator
+    torch.testing.assert_close(result.loss, expected, rtol=0, atol=0)
+    actual_grads = torch.autograd.grad(result.loss, (video, audio))
+    expected_grads = torch.autograd.grad(expected, (video, audio))
+    torch.testing.assert_close(actual_grads, expected_grads, rtol=0, atol=0)
+
+
+def test_joint_loss_reuses_only_matching_mask_statistics():
+    mask = torch.tensor([[True, False]])
+    prediction = H3ModelPrediction(torch.tensor([[2.0, 3.0]]), None)
+    target = H3ModelPrediction(torch.zeros(1, 2), None)
+    cache = {}
+    first = h3_training._joint_loss(prediction, target, video_mask=mask, mask_stats=cache)
+    second = h3_training._joint_loss(target, prediction, video_mask=mask, mask_stats=cache)
+    empty = h3_training._joint_loss(prediction, target, video_mask=torch.zeros_like(mask), mask_stats=cache)
+    assert first.video_elements is second.video_elements
+    assert first.loss == second.loss == 4.0
+    assert empty.loss == 0.0
+    trainer = MiniMaxH3NetworkTrainer()
+    metrics = trainer._average_batch_metrics([h3_train_network._H3StepMetrics(first), h3_train_network._H3StepMetrics(empty)])
+    assert trainer._materialize_metrics(metrics) == {"h3/no_active_target": 1.0}
+
+
 def test_joint_loss_masks_audio_padding_and_supports_both_balances():
     video = torch.zeros(1, 1, 1, 1, 2)
     audio = torch.zeros(1, 1, 1, 3)
@@ -3437,6 +3500,46 @@ def test_h3_trainer_joint_process_batch_routes_optional_guidance(guidance_scale,
     assert transformer.scale.grad is not None and torch.isfinite(transformer.scale.grad)
     assert set(metrics) == {"loss/video", "loss/audio", "h3/sigma_video", "h3/sigma_audio"}
     assert metrics["loss/audio"] == 0.0
+
+
+def test_h3_process_batch_defers_metrics_until_after_backward(monkeypatch):
+    args = create_parser().parse_args([])
+    trainer = MiniMaxH3NetworkTrainer()
+    trainer.dit_dtype = torch.float32
+    trainer.backend = _FakeBackend()
+    transformer = _ScaleTransformer()
+    accelerator = _FakeAccelerator()
+    video = torch.zeros(1, 24, 2, 2, 2)
+    batch = {
+        H3_AUDIO_LATENTS_KEY: torch.zeros(1, 2, 32, 3),
+        H3_AUDIO_LOSS_MASK_KEY: torch.zeros(1, 3, dtype=torch.bool),
+        "video_loss_mask": torch.ones_like(video, dtype=torch.bool),
+        "timesteps": [0.5],
+    }
+    transfers = []
+    tolist = torch.Tensor.tolist
+
+    def read_metrics(tensor):
+        assert transformer.scale.grad is not None
+        transfers.append(tensor.numel())
+        return tolist(tensor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "item", lambda *_: pytest.fail("individual scalar read"))
+        patch.setattr(torch.Tensor, "tolist", read_metrics)
+        loss, metrics = trainer.process_batch(
+            args, accelerator, transformer, None, batch, video, torch.ones_like(video), None, torch.float32, torch.float32, None, 0
+        )
+        assert all(not value.requires_grad for value in metrics.values() if torch.is_tensor(value))
+        assert not transfers
+        trainer.backward_loss(accelerator, loss)
+        assert not transfers
+        current_loss, logs = trainer._resolve_step_metrics(loss, metrics)
+    assert transfers == [7]  # four logged scalars, the average loss and both counts
+    assert current_loss == loss.detach().item()
+    assert logs["loss/video"] == current_loss and logs["loss/audio"] == 0.0
+    assert "h3/no_active_target" not in logs and h3_train_network.LOSS_FOR_AVERAGE_KEY not in logs
+    assert all(isinstance(value, float) for value in logs.values())
 
 
 def test_h3_batch_two_matches_two_independent_items_and_averages_gradients():
@@ -6249,7 +6352,7 @@ def test_h3_random_observed_modality_covers_all_three_tasks():
             0,
         )
         # sigma_video is pinned at the conditioning level exactly when video is observed.
-        seen.add(round(metrics["h3/sigma_video"], 3))
+        seen.add(round(trainer._materialize_metrics(metrics)["h3/sigma_video"], 3))
     assert len(seen) > 1
 
 
@@ -8389,18 +8492,22 @@ def test_h3_two_teacher_curriculum_writes_the_teacher_beside_the_checkpoints(tmp
     assert (tmp_path / "run-teacher-step00000002.safetensors").is_file()
 
 
-def test_h3_two_teacher_curriculum_survives_an_unwritable_teacher_path():
+def test_h3_two_teacher_curriculum_survives_an_unwritable_teacher_path(tmp_path, caplog):
     """The snapshot is what training needs; the file beside it is a convenience."""
+    # A regular file cannot be used as a directory, even with elevated permissions.
+    blocked_dir = tmp_path / "output"
+    blocked_dir.touch()
     args = _two_teacher_args(
         h3_two_teacher_weights=None,
         h3_two_teacher_snapshot_step=2,
-        output_dir="/nonexistent-directory-for-the-h3-curriculum-test",
+        output_dir=str(blocked_dir),
         output_name="run",
     )
     transformer = _ScaleTransformer()
     network = _SnapshotNetwork(transformer)
     trainer, _ = _curriculum_trainer(network, transformer)
     assert trainer.snapshot_teacher(args, _FakeAccelerator(), network, transformer, 1)
+    assert "could not write run-teacher-step00000002.safetensors" in caplog.text
     assert trainer._teacher_network is not None
 
 
@@ -8958,7 +9065,12 @@ def test_batched_microbatch_keeps_one_maskless_group_for_equal_long_texts():
 
 
 def test_batched_microbatch_pads_short_sequences_into_one_group():
-    backend = _RecordingBatchedBackend()
+    class PaddedBackend(_RecordingBatchedBackend):
+        def predict_training_batched(self, *args, **kwargs):
+            assert h3_model._text_padding_counts.get() == (0, 2)
+            return super().predict_training_batched(*args, **kwargs)
+
+    backend = PaddedBackend()
     args, trainer = _grouping_trainer(backend)
     video = torch.randn(2, 4, 2, 4, 4)
     task_id = H3_CONDITIONING_TASK_IDS["t2va"]
@@ -8984,6 +9096,7 @@ def test_batched_microbatch_pads_short_sequences_into_one_group():
         0,
     )
     assert backend.invocations == [(2, 4)]
+    assert h3_model._text_padding_counts.get() is None
     assert torch.isfinite(loss)
 
 

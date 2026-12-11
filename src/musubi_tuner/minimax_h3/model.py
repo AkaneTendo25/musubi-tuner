@@ -27,6 +27,7 @@ import os
 import types
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -312,6 +313,42 @@ class MiniMaxH3TransformerOutput:
     audio: torch.Tensor
 
 
+@dataclass(frozen=True)
+class _VarlenMetadata:
+    flat_index: torch.Tensor
+    cu_seqlens: torch.Tensor
+    max_seqlen: int
+
+
+_text_padding_counts: ContextVar[tuple[int, ...] | None] = ContextVar("h3_text_padding_counts", default=None)
+
+
+@contextmanager
+def batched_text_padding(counts: tuple[int, ...]):
+    """Carry host-known padding through the backend's batched transformer call."""
+    token = _text_padding_counts.set(counts)
+    try:
+        yield
+    finally:
+        _text_padding_counts.reset(token)
+
+
+def _varlen_metadata(key_valid: torch.Tensor, padding: tuple[int, ...] | None = None) -> _VarlenMetadata:
+    if padding is not None and len(padding) == key_valid.shape[0] and hasattr(torch, "nonzero_static"):
+        # Only text is padded. Its rows need not be at the end of the sequence.
+        # The host knows the output size, so compaction never reads a CUDA scalar.
+        lengths = [key_valid.shape[1] - count for count in padding]
+        flat_index = torch.nonzero_static(key_valid.reshape(-1), size=sum(lengths)).flatten()
+        offsets = torch.tensor([0, *lengths], dtype=torch.int32, device="cpu").cumsum(0, dtype=torch.int32)
+        return _VarlenMetadata(flat_index, offsets.to(key_valid.device, non_blocking=True), max(lengths))
+
+    flat_index = key_valid.reshape(-1).nonzero(as_tuple=True)[0]
+    counts = key_valid.sum(dim=1, dtype=torch.int32)
+    cu_seqlens = counts.new_zeros(counts.shape[0] + 1)
+    cu_seqlens[1:] = counts.cumsum(0, dtype=torch.int32)
+    return _VarlenMetadata(flat_index, cu_seqlens, int(counts.max()))
+
+
 @dataclass
 class MiniMaxH3PackedState:
     """One embedded packed sequence, as the block loop reads and rewrites it.
@@ -332,6 +369,7 @@ class MiniMaxH3PackedState:
     audio_indices: torch.Tensor
     reference_sparse_layout: H3ReferenceSparseLayout | None = None
     attention_mask_is_padding: bool = False
+    varlen_metadata: _VarlenMetadata | None = None
 
 
 def _apply_rotary_emb(hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -526,13 +564,14 @@ class MiniMaxH3Attention(nn.Module):
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_mask: torch.Tensor | None = None,
         attention_mask_is_padding: bool = False,
+        varlen_metadata: _VarlenMetadata | None = None,
     ) -> torch.Tensor:
         query, key, value = self.project_qkv(hidden_states, rotary_emb)
         if self.attention_cache_enabled:
             hidden_states = cached_attention(self, query, key, value, attention_mask)
         else:
             core = self._attention_core_opaque if self.opaque_attention else self._attention_core
-            hidden_states = core(query, key, value, attention_mask, attention_mask_is_padding)
+            hidden_states = core(query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata)
         with h3_profile_scope("h3.out"):
             return self.out_proj(hidden_states)
 
@@ -584,6 +623,7 @@ class MiniMaxH3Attention(nn.Module):
         value: torch.Tensor,
         attention_mask: torch.Tensor | None,
         attention_mask_is_padding: bool = False,
+        varlen_metadata: _VarlenMetadata | None = None,
     ) -> torch.Tensor:
         """``[B, S, heads, head_dim]`` Q/K/V to the ``[B, S, heads * head_dim]`` attention output."""
         if self.reference_sparse_config is not None and self.reference_sparse_layout is not None:
@@ -676,12 +716,11 @@ class MiniMaxH3Attention(nn.Module):
             # one flat varlen call instead of paying the O(S^2) masked SDPA.
             # Pad-row outputs are discarded downstream either way.
             batch, seq_len = query.shape[0], query.shape[1]
-            key_valid = attention_mask[:, 0, :].to(query.device)
-            flat_index = key_valid.reshape(-1).nonzero(as_tuple=True)[0]
-            counts = key_valid.sum(dim=1, dtype=torch.int32)
-            cu_seqlens = torch.zeros(batch + 1, dtype=torch.int32, device=query.device)
-            cu_seqlens[1:] = counts.cumsum(0)
-            max_seqlen = int(counts.max())
+            if varlen_metadata is None:
+                varlen_metadata = _varlen_metadata(attention_mask[:, 0, :].to(query.device))
+            flat_index = varlen_metadata.flat_index
+            cu_seqlens = varlen_metadata.cu_seqlens
+            max_seqlen = varlen_metadata.max_seqlen
             flat = lambda t: t.reshape(batch * seq_len, self.heads, self.head_dim).index_select(0, flat_index)
             attended = flash_attn_varlen_func(flat(query), flat(key), flat(value), cu_seqlens, cu_seqlens, max_seqlen, max_seqlen)
             hidden_states = (
@@ -962,6 +1001,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         attention_mask_is_padding: bool = False,
+        varlen_metadata: _VarlenMetadata | None = None,
     ) -> torch.Tensor:
         # Written out in this one frame on purpose: under torch.compile a graph break inside an
         # inlined callee is replayed at every frame level above it (nested graph breaks), so the
@@ -981,11 +1021,13 @@ class MiniMaxH3TransformerBlock(nn.Module):
                     if attn.attention_cache_enabled:
                         attention = cached_attention(attn, query, key, value, attention_mask)
                     else:
-                        attention = attn._attention_core_opaque(query, key, value, attention_mask, attention_mask_is_padding)
+                        attention = attn._attention_core_opaque(
+                            query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata
+                        )
                     with h3_profile_scope("h3.out"):
                         attention = attn.out_proj(attention)
                 else:
-                    attention = attn(norm_hidden_states, rotary_emb, attention_mask, attention_mask_is_padding)
+                    attention = attn(norm_hidden_states, rotary_emb, attention_mask, attention_mask_is_padding, varlen_metadata)
             with h3_profile_scope("h3.gate"):
                 fused_residual_norm = None
                 if _use_native_residual_boundary(self.fused_elementwise, self.fused_indexed_adaln, adaln_indices):
@@ -1567,6 +1609,7 @@ class MiniMaxH3Transformer(nn.Module):
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         attention_mask_is_padding: bool,
+        varlen_metadata: _VarlenMetadata | None,
         reference_sparse_layout: H3ReferenceSparseLayout | None,
         quartet_token: tuple[int, int, int] | None,
     ) -> torch.Tensor:
@@ -1582,7 +1625,9 @@ class MiniMaxH3Transformer(nn.Module):
                 self.offloader.wait_for_block(block_index)
             block.attn.reference_sparse_layout = reference_sparse_layout
             with self._quartet2_block_scope(quartet_token), attention_cache_context(cache):
-                return block(value, timestep_embedding, adaln_indices, rotary_emb, attention_mask, attention_mask_is_padding)
+                return block(
+                    value, timestep_embedding, adaln_indices, rotary_emb, attention_mask, attention_mask_is_padding, varlen_metadata
+                )
 
         if self.activation_cpu_offloading:
             # Let checkpoint keep its saved input on CPU while the live block
@@ -1647,6 +1692,7 @@ class MiniMaxH3Transformer(nn.Module):
                 state.rotary_emb,
                 state.attention_mask,
                 state.attention_mask_is_padding,
+                state.varlen_metadata,
                 state.reference_sparse_layout,
                 quartet_token,
             )
@@ -1659,6 +1705,7 @@ class MiniMaxH3Transformer(nn.Module):
                 state.rotary_emb,
                 state.attention_mask,
                 state.attention_mask_is_padding,
+                state.varlen_metadata,
             )
 
     def _finalize(self, state: MiniMaxH3PackedState) -> MiniMaxH3TransformerOutput:
@@ -1983,6 +2030,18 @@ class MiniMaxH3Transformer(nn.Module):
                 padding_mask = is_padding[None, :] == is_padding[:, None]
             attention_mask = padding_mask if attention_mask is None else attention_mask & padding_mask
 
+        # Only the packer's padding mask permits dropping the same rows from
+        # Q, K and V. Share this compact layout across blocks and their replays.
+        varlen_metadata = None
+        if (
+            attention_mask_is_padding
+            and self.blocks
+            and self.blocks[0].attn.varlen_padding
+            and flash_attn_varlen_func is not None
+            and (_flash_varlen_supported(hidden_states) or torch.is_autocast_enabled("cuda"))
+        ):
+            varlen_metadata = _varlen_metadata(attention_mask[:, 0, :], _text_padding_counts.get())
+
         return MiniMaxH3PackedState(
             hidden_states=hidden_states,
             timestep_embedding=timestep_embedding,
@@ -1990,6 +2049,7 @@ class MiniMaxH3Transformer(nn.Module):
             rotary_emb=rotary_emb,
             attention_mask=attention_mask,
             attention_mask_is_padding=attention_mask_is_padding,
+            varlen_metadata=varlen_metadata,
             timestep_indices=timestep_indices,
             video_indices=video_indices,
             audio_indices=audio_indices,

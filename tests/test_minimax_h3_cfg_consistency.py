@@ -269,6 +269,10 @@ def test_cfg_average_excludes_weighted_auxiliaries(staged, preservation):
         assert metrics["loss/base_preservation"] > 0
     torch.testing.assert_close(total, clean + weighted + metrics.get("loss/base_preservation", 0.0))
     assert metrics[LOSS_FOR_AVERAGE_KEY] == pytest.approx(clean.item())
+    current_loss, logs = MiniMaxH3NetworkTrainer()._resolve_step_metrics(total, metrics)
+    assert current_loss == pytest.approx(clean.item())
+    assert LOSS_FOR_AVERAGE_KEY not in logs
+    assert logs["loss/cfg_consistency_weighted"] == weighted.item()
 
 
 def test_parse_cfg_consistency_scales():

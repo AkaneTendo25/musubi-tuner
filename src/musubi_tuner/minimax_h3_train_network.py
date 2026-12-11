@@ -112,7 +112,7 @@ from musubi_tuner.minimax_h3.masking import (
     video_mask_to_rows,
 )
 from musubi_tuner.minimax_h3.media import MediaAsset, MediaModality
-from musubi_tuner.minimax_h3.model import MiniMaxH3TokenTag, h3_profile_scope
+from musubi_tuner.minimax_h3.model import MiniMaxH3TokenTag, batched_text_padding, h3_profile_scope
 from musubi_tuner.minimax_h3.packing import AUDIO_CHANNELS, MiniMaxH3GuideGeometry
 from musubi_tuner.minimax_h3.references import (
     REFERENCE_IMAGE_SHORT_EDGE,
@@ -1680,6 +1680,14 @@ def _parse_guidance_scale_range(spec: str | None) -> tuple[float, float] | None:
 # shared forward saves (any mask drops SDPA from its flash backend), so the
 # batched path groups items by exact text length instead of padding.
 _BATCHED_MASKLESS_ROW_LIMIT = 8192
+
+
+class _H3StepMetrics(dict[str, float | torch.Tensor]):
+    """Keep per-item counts for the sparse empty-target flag out of public log keys."""
+
+    def __init__(self, result=None):
+        super().__init__()
+        self.element_counts = [] if result is None else [(result.video_elements, result.audio_elements)]
 
 
 class MiniMaxH3NetworkTrainer(NetworkTrainer):
@@ -9817,7 +9825,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         global_step: int,
         *,
         recipe=None,
-    ) -> tuple[torch.Tensor, dict[str, float]] | None:
+    ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]] | None:
         """Run one plain data step for the whole batch through a single forward.
 
         Returns ``None`` whenever anything about the step deviates from the
@@ -9941,7 +9949,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             groups.setdefault((padded_to, modalities[index]), []).append(index)
 
         def run_group(indices: list[int], padded_to: int):
-            with accelerator.autocast(), h3_profile_scope("h3.forward.batched"):
+            padding = tuple(padded_to - token_counts[index] for index in indices)
+            with accelerator.autocast(), h3_profile_scope("h3.forward.batched"), batched_text_padding(padding):
                 selected = [calls[index] for index in indices]
                 if per_item_sigma:
                     return batched(transformer, selected, padded_to, independent_timesteps=True)
@@ -9986,7 +9995,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             return result, inputs, effective_video_mask
 
         losses: list[torch.Tensor] = []
-        item_metrics: list[dict[str, float]] = []
+        item_metrics: list[dict[str, float | torch.Tensor]] = []
         group_plan = sorted(groups.items())
         multi_group = len(group_plan) > 1
         if multi_group:
@@ -10008,7 +10017,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 result, inputs, item_video_mask = item_loss(prediction, index)
                 scaled = result.loss / batch_size
                 losses.append(scaled)
-                item_metrics.append(
+                item = _H3StepMetrics(result)
+                item.update(
                     {
                         "loss/video": result.video_loss.detach(),
                         "loss/audio": result.audio_loss.detach(),
@@ -10023,6 +10033,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         ),
                     }
                 )
+                item_metrics.append(item)
                 group_loss = scaled if group_loss is None else group_loss + scaled
             if multi_group:
                 # One backward per group bounds live-graph memory exactly like
@@ -10040,10 +10051,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             self._batch_backward_performed = True
             mean_loss = torch.stack([term.detach() for term in losses]).sum()
             metrics[LOSS_FOR_AVERAGE_KEY] = mean_loss
-            return mean_loss, self._materialize_metrics(metrics)
+            return mean_loss, metrics
         # A single group returns the live loss for backward_loss to run.
-        metrics[LOSS_FOR_AVERAGE_KEY] = torch.stack(losses).sum().detach()
-        return torch.stack(losses).sum(), self._materialize_metrics(metrics)
+        mean_loss = torch.stack(losses).sum()
+        metrics[LOSS_FOR_AVERAGE_KEY] = mean_loss.detach()
+        return mean_loss, metrics
 
     def process_batch(
         self,
@@ -10059,7 +10071,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         network_dtype: torch.dtype,
         vae,
         global_step: int,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
         self._batch_backward_performed = False
         self._batch_read_only = self.skip_optimizer_step(args, accelerator, network, transformer, global_step)
         self._adapter_network = network
@@ -10150,7 +10162,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 rollout_active_override=rollout_active,
                 rollout_inactive_drawn_override=inactive_drawn,
             )
-            return loss, self._materialize_metrics(metrics)
+            return loss, metrics
 
         # One shared forward for the whole batch when the step is the plain
         # data objective and the items pack onto one layout; anything else
@@ -10175,7 +10187,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # immediately, so padding cannot leak through attention and only one
         # block-swap/checkpoint graph is alive at a time.
         losses: list[torch.Tensor] = []
-        item_metrics: list[dict[str, float]] = []
+        item_metrics: list[dict[str, float | torch.Tensor]] = []
         crepa_alignments: list[float] = []
         for index in range(batch_size):
             # DDP decides whether to synchronize while its forward hooks run,
@@ -10225,7 +10237,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if self._crepa._similarity_ema is not None:
                 averaged_metrics["crepa/alignment_ema"] = self._crepa._similarity_ema
         self._batch_backward_performed = not self._batch_read_only
-        return torch.stack(losses).mean(), self._materialize_metrics(averaged_metrics)
+        return torch.stack(losses).mean(), averaged_metrics
 
     def backward_loss(self, accelerator: Accelerator, loss: torch.Tensor) -> None:
         try:
@@ -10247,20 +10259,32 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
     @staticmethod
     def _materialize_metrics(metrics: dict) -> dict[str, float]:
         """Resolve every deferred tensor metric to a host float in one sync."""
+        counts = metrics.element_counts if isinstance(metrics, _H3StepMetrics) else ()
         tensor_keys = [key for key, value in metrics.items() if torch.is_tensor(value)]
-        if not tensor_keys:
+        tensors = [metrics[key].detach().reshape(()) for key in tensor_keys]
+        tensors.extend(count for pair in counts for count in pair if torch.is_tensor(count))
+        if not tensors and not counts:
             return metrics
-        resolved = torch.stack([metrics[key].detach().reshape(()).float() for key in tensor_keys]).tolist()
+        resolved = iter(torch.stack(tensors).tolist() if tensors else ())
         materialized = dict(metrics)
-        materialized.update(zip(tensor_keys, resolved))
+        for key in tensor_keys:
+            materialized[key] = float(next(resolved))
+        for video, audio in counts:
+            video = next(resolved) if torch.is_tensor(video) else video
+            audio = next(resolved) if torch.is_tensor(audio) else audio
+            if video == 0 and audio == 0:
+                materialized["h3/no_active_target"] = 1.0
         return materialized
 
     @classmethod
-    def _average_batch_metrics(cls, item_metrics: list[dict[str, float]]) -> dict[str, float]:
+    def _average_batch_metrics(cls, item_metrics: list[dict[str, float | torch.Tensor]]) -> dict[str, float | torch.Tensor]:
         # Average deferred tensor metrics on the device and keep them deferred:
         # callers resolve everything in ONE host sync instead of one per item.
         metric_keys = set().union(*(metrics.keys() for metrics in item_metrics))
-        averaged: dict[str, float] = {}
+        averaged = _H3StepMetrics()
+        for item in item_metrics:
+            if isinstance(item, _H3StepMetrics):
+                averaged.element_counts.extend(item.element_counts)
         for key in metric_keys:
             values = [metrics[key] for metrics in item_metrics if key in metrics]
             if any(torch.is_tensor(value) for value in values):
@@ -10338,7 +10362,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         rollout_active_override: bool | None = None,
         rollout_inactive_drawn_override: bool | None = None,
         crepa_update_similarity_threshold: bool = True,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
         del network_dtype, vae
         # EXPERIMENTAL: one presentation per step. A dropped step feeds the
         # control-free twin cached beside the control presentation to every
@@ -10441,6 +10465,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if float(torch.rand((), device="cpu")) < args.h3_caption_dropout_rate:
                 conditioning = "empty"
 
+        mask_stats = {}
         soar_auxiliary_loss = None
         soar_weight = float(getattr(args, "h3_soar_weight", 0.0) or 0.0)
         soar_points = int(getattr(args, "h3_soar_aux_points", 1))
@@ -10492,6 +10517,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         self._sample_weight(args, auxiliary_inputs.audio_sigma, modality="audio") if has_audio else None
                     ),
                     balance=args.h3_loss_balance,
+                    mask_stats=mask_stats,
                     mask_normalization=args.h3_loss_mask_normalization,
                     video_weight=0.0 if spatial_tokens else args.h3_video_loss_weight,
                     audio_weight=args.h3_audio_loss_weight,
@@ -11706,6 +11732,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 video_sample_weight=video_sample_weight,
                 audio_sample_weight=audio_sample_weight,
                 balance=args.h3_loss_balance,
+                mask_stats=mask_stats,
                 mask_normalization=args.h3_loss_mask_normalization,
                 # The observed modality is conditioning, not a target.
                 video_weight=video_weight,
@@ -11791,6 +11818,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     video_sample_weight=repair_weights["video"],
                     audio_sample_weight=repair_weights["audio"],
                     balance=args.h3_loss_balance,
+                    mask_stats=mask_stats,
                     mask_normalization=args.h3_loss_mask_normalization,
                     video_weight=video_weight,
                     audio_weight=audio_weight,
@@ -11815,12 +11843,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # flat 0.0 rather than disappearing: the key stays in every step's metric
         # set so existing dashboards and the per-item averaging below keep a
         # constant schema.
-        metrics = {
-            "loss/video": result.video_loss.detach(),
-            "loss/audio": result.audio_loss.detach(),
-            "h3/sigma_video": inputs.video_sigma.mean().detach(),
-            "h3/sigma_audio": inputs.audio_sigma.mean().detach(),
-        }
+        metrics = _H3StepMetrics(result)
+        metrics["loss/video"] = result.video_loss.detach()
+        metrics["loss/audio"] = result.audio_loss.detach()
+        metrics["h3/sigma_video"] = inputs.video_sigma.mean().detach()
+        metrics["h3/sigma_audio"] = inputs.audio_sigma.mean().detach()
         if repair_active:
             metrics["loss/repair_video"] = repair_report_result.video_loss.detach()
             metrics["loss/repair_audio"] = repair_report_result.audio_loss.detach()
@@ -11855,8 +11882,6 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if args.h3_dop_loss_weight > 0:
             metrics["h3/dop_active"] = float(dop_active)
             metrics["loss/dop"] = 0.0 if dop_term is None else dop_term.detach()
-        if result.video_elements == 0 and result.audio_elements == 0:
-            metrics["h3/no_active_target"] = 1.0
         if args.h3_caption_dropout_rate > 0:
             # Only reported when the feature is on, so an existing run's metric
             # set is unchanged.
@@ -12179,6 +12204,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 video_sample_weight=video_sample_weight,
                 audio_sample_weight=audio_sample_weight,
                 balance=args.h3_loss_balance,
+                mask_stats=mask_stats,
                 mask_normalization=args.h3_loss_mask_normalization,
                 video_weight=video_weight,
                 audio_weight=audio_weight,

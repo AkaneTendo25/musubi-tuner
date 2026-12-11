@@ -20,6 +20,76 @@ def _setup(tmp_path, steps=1, main=True):
     return args, trainer, accelerator
 
 
+def test_dense_cpu_intervals_use_wall_clock(tmp_path, monkeypatch):
+    args, trainer, accelerator = _setup(tmp_path, steps=0)
+    clock = iter([1.0, 1.25, 2.0])
+    monkeypatch.setattr("musubi_tuner.minimax_h3_train.time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    trainer.on_train_start(args, accelerator, None, None, None)
+    trainer.on_post_optimizer_step(args, accelerator, None, None, False, 0)
+    for step, seconds in enumerate([0.25, 0.75]):
+        trainer.on_post_optimizer_step(args, accelerator, None, None, True, step)
+        assert trainer.extra_step_logs(args, {}) == {"dense_step_seconds": seconds}
+
+
+def test_dense_cuda_intervals_drain_without_blocking(tmp_path, monkeypatch):
+    args, trainer, accelerator = _setup(tmp_path, steps=0)
+    accelerator.device = torch.device("cuda:1")
+    stream = object()
+    events = []
+
+    class Event:
+        ready = False
+        queries = 0
+
+        def __init__(self, *, enable_timing):
+            assert enable_timing
+            self.index = len(events)
+            events.append(self)
+
+        def record(self, current):
+            assert current is stream
+
+        def query(self):
+            self.queries += 1
+            return self.ready
+
+        def elapsed_time(self, end):
+            assert end.ready and end.index == self.index + 1
+            return 125 * end.index
+
+        def synchronize(self):
+            assert finalizing
+            self.ready = True
+
+    finalizing = False
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream if device == accelerator.device else None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **kw: pytest.fail("device sync"))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: len(events) * 2**30)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device: 8 * 2**30)
+    trainer.on_train_start(args, accelerator, None, None, None)
+    trainer.on_post_optimizer_step(args, accelerator, None, None, False, 0)
+    assert len(events) == 1
+    trainer.on_post_optimizer_step(args, accelerator, None, None, True, 0)
+    assert events[1].queries == 1
+    assert trainer.extra_step_logs(args, {}) == {}
+    assert events[1].queries
+    events[1].ready = True
+    trainer.on_post_optimizer_step(args, accelerator, None, None, True, 1)
+    assert trainer.extra_step_logs(args, {}) == {
+        "dense_step_seconds": 0.125,
+        "dense_peak_allocated_gib": 2.0,
+        "dense_peak_reserved_gib": 8.0,
+    }
+    for step in range(2, 32):
+        trainer.on_post_optimizer_step(args, accelerator, None, None, True, step)
+    assert len(trainer._dense_pending) == trainer._dense_pending.maxlen
+    finalizing = True
+    trainer._finalize_h3_profiler()
+    assert not trainer._dense_pending
+
+
 def test_dense_profiler_runs_without_reinstalling_fused_hooks_or_adapter_callbacks(tmp_path, monkeypatch, caplog):
     args, trainer, accelerator = _setup(tmp_path)
     transformer = torch.nn.Linear(2, 2, bias=False)

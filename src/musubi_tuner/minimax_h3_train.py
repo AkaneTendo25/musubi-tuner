@@ -4,6 +4,7 @@ import argparse
 import logging
 import re
 import time
+from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -428,14 +429,18 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         # Dense preparation already installed optimizer hooks. Reuse only the
         # profiler lifecycle, not the parent's adapter/teacher startup work.
         self._start_h3_profiler(args, accelerator)
-        self._dense_step_started_at = time.perf_counter()
+        self._dense_pending = deque(maxlen=16)
         self._dense_step_metrics: dict[str, float] = {}
         logger.info(
-            "MiniMax H3 dense telemetry measures optimizer-boundary intervals: wall time and peaks include "
-            "intervening validation, sampling, saves, logging and data waits; the first interval starts at train startup"
+            "MiniMax H3 dense telemetry measures optimizer-boundary intervals on the current CUDA stream "
+            "(wall time on CPU), including intervening validation, sampling, saves, logging and data waits"
         )
         if accelerator.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(accelerator.device)
+            self._dense_start = torch.cuda.Event(enable_timing=True)
+            self._dense_start.record(torch.cuda.current_stream(accelerator.device))
+        else:
+            self._dense_step_started_at = time.perf_counter()
 
     def process_batch(
         self,
@@ -520,32 +525,60 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         if not sync_gradients:
             return
         self._step_h3_profiler(sync_gradients)
-        if accelerator.device.type == "cuda":
-            torch.cuda.synchronize(accelerator.device)
-        elapsed = time.perf_counter() - self._dense_step_started_at
-        metrics = {"dense_step_seconds": elapsed}
-        if accelerator.device.type == "cuda":
-            metrics.update(
-                {
-                    "dense_peak_allocated_gib": torch.cuda.max_memory_allocated(accelerator.device) / (1024**3),
-                    "dense_peak_reserved_gib": torch.cuda.max_memory_reserved(accelerator.device) / (1024**3),
-                }
-            )
-        self._dense_step_metrics = metrics
+        if accelerator.device.type != "cuda":
+            now = time.perf_counter()
+            self._report_dense_interval(global_step + 1, now - self._dense_step_started_at, {})
+            self._dense_step_started_at = now
+            return
+
+        device = accelerator.device
+        end = torch.cuda.Event(enable_timing=True)
+        end.record(torch.cuda.current_stream(device))
+        peaks = {
+            "dense_peak_allocated_gib": torch.cuda.max_memory_allocated(device) / (1024**3),
+            "dense_peak_reserved_gib": torch.cuda.max_memory_reserved(device) / (1024**3),
+        }
+        torch.cuda.reset_peak_memory_stats(device)
+        self._dense_step_metrics = {}
+        # Adjacent intervals share a boundary. If the host outruns the queue,
+        # skip this sample instead of waiting for an in-flight event.
+        if len(self._dense_pending) == self._dense_pending.maxlen:
+            self._drain_dense_intervals()
+        if len(self._dense_pending) < self._dense_pending.maxlen:
+            self._dense_pending.append((global_step + 1, self._dense_start, end, peaks))
+            self._drain_dense_intervals()
+        self._dense_start = end
+
+    def _drain_dense_intervals(self, *, finalize: bool = False) -> None:
+        while self._dense_pending:
+            step, start, end, peaks = self._dense_pending[0]
+            if finalize:
+                end.synchronize()
+            elif not end.query():
+                break
+            self._dense_pending.popleft()
+            self._report_dense_interval(step, start.elapsed_time(end) / 1000, peaks)
+
+    def _report_dense_interval(self, step: int, elapsed: float, metrics: dict[str, float]) -> None:
+        self._dense_step_metrics = {"dense_step_seconds": elapsed, **metrics}
         logger.info(
             "MiniMax H3 dense optimizer-boundary interval %d (includes intervening non-training work): "
             "%.3fs, peak allocated %.3f GiB, peak reserved %.3f GiB",
-            global_step + 1,
+            step,
             elapsed,
             metrics.get("dense_peak_allocated_gib", 0.0),
             metrics.get("dense_peak_reserved_gib", 0.0),
         )
-        self._dense_step_started_at = time.perf_counter()
-        if accelerator.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(accelerator.device)
+
+    def _finalize_h3_profiler(self) -> None:
+        super()._finalize_h3_profiler()
+        if getattr(self, "_dense_pending", None):
+            self._drain_dense_intervals(finalize=True)
 
     def extra_step_logs(self, args: argparse.Namespace, logs: dict) -> dict:
         del args, logs
+        if getattr(self, "_dense_pending", None):
+            self._drain_dense_intervals()
         return getattr(self, "_dense_step_metrics", {})
 
     def _prepare_with_accelerator(

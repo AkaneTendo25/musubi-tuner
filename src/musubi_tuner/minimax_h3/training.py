@@ -71,8 +71,8 @@ class H3JointLoss:
     # Counts of valid elements, for reporting and for telling an inactive
     # modality from an active one. They are not the denominator of the means
     # above whenever sample weighting is active.
-    video_elements: int
-    audio_elements: int
+    video_elements: int | torch.Tensor
+    audio_elements: int | torch.Tensor
 
 
 def _validate_sigma(sigma: torch.Tensor) -> None:
@@ -546,6 +546,11 @@ def _safe_divide(numerator: torch.Tensor, denominator: torch.Tensor | float) -> 
     return numerator / denominator
 
 
+# A single item may evaluate several objectives on the same immutable masks.
+# Keep the cache local to that item, never across steps or optimizer updates.
+_MaskStats = dict[tuple, tuple[torch.Tensor, torch.Tensor | float, torch.Tensor | None]]
+
+
 def _modality_loss(
     prediction: torch.Tensor,
     target: torch.Tensor,
@@ -553,6 +558,7 @@ def _modality_loss(
     sample_weight: torch.Tensor | None,
     mask_normalization: str = "weighted",
     balance: LossBalance = "modality",
+    mask_stats: _MaskStats | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int | torch.Tensor, torch.Tensor | float]:
     """Return mean, timestep-weighted sum, active count and pooled mask denominator.
 
@@ -573,15 +579,22 @@ def _modality_loss(
     item_denominators = None
     if mask is not None:
         mask_weights = _broadcast_mask(mask, target)
-        elements = (mask_weights > 0).sum()  # Resolved once for both modalities in _joint_loss.
+        key = (mask, target.shape, target.device, mask_normalization, balance)
+        cached = mask_stats.get(key) if mask_stats is not None else None
+        if cached is None:
+            elements = (mask_weights > 0).sum()
+            if mask_normalization != "full":
+                if balance == "modality" and target.shape[0] > 1:
+                    axes = tuple(range(1, target.ndim))
+                    item_denominators = mask_weights.sum(dim=axes, dtype=torch.float32) if axes else mask_weights.float()
+                    denominator = item_denominators.sum()
+                else:
+                    denominator = mask_weights.sum(dtype=torch.float32)
+            if mask_stats is not None and not mask.requires_grad:
+                mask_stats[key] = elements, denominator, item_denominators
+        else:
+            elements, denominator, item_denominators = cached
         squared = squared * mask_weights
-        if mask_normalization != "full":
-            if balance == "modality" and target.shape[0] > 1:
-                axes = tuple(range(1, target.ndim))
-                item_denominators = mask_weights.sum(dim=axes, dtype=torch.float32) if axes else mask_weights.float()
-                denominator = item_denominators.sum()
-            else:
-                denominator = mask_weights.sum(dtype=torch.float32)
 
     # Reduce before applying timestep weights to avoid another dense loss buffer.
     if sample_weight is None and item_denominators is None:
@@ -597,6 +610,42 @@ def _modality_loss(
     return mean, total, elements, denominator
 
 
+def _combine_modalities(
+    video: torch.Tensor,
+    audio: torch.Tensor,
+    video_elements: int | torch.Tensor,
+    audio_elements: int | torch.Tensor,
+    video_weight: float,
+    audio_weight: float,
+    video_denominator: float | torch.Tensor,
+    audio_denominator: float | torch.Tensor,
+) -> torch.Tensor:
+    # Unmasked and gated modalities already have host counts. Never ask Python
+    # to branch on a masked count, including when both modalities are empty.
+    video_active = video_elements > 0
+    audio_active = audio_elements > 0
+    active_video_weight = video_active * video_weight
+    active_audio_weight = audio_active * audio_weight
+    numerator = active_video_weight * video + active_audio_weight * audio
+    if isinstance(video_denominator, torch.Tensor) or isinstance(audio_denominator, torch.Tensor):
+        denominator = active_video_weight * video_denominator + active_audio_weight * audio_denominator
+    else:
+        # Modality and full normalization used a Python float sum. Select the
+        # pre-summed value to avoid rounding individual weights before adding.
+        v = video_weight * video_denominator
+        a = audio_weight * audio_denominator
+        if isinstance(video_active, torch.Tensor) and isinstance(audio_active, torch.Tensor):
+            denominator = torch.where(video_active, torch.where(audio_active, v + a, v), torch.where(audio_active, a, 1.0))
+        elif isinstance(video_active, torch.Tensor):
+            denominator = torch.where(video_active, v + (a if audio_active else 0.0), a if audio_active else 1.0)
+        elif isinstance(audio_active, torch.Tensor):
+            denominator = torch.where(audio_active, a + (v if video_active else 0.0), v if video_active else 1.0)
+        else:
+            denominator = (v if video_active else 0.0) + (a if audio_active else 0.0) or 1.0
+        return numerator / denominator
+    return _safe_divide(numerator, denominator)
+
+
 def _joint_loss(
     prediction: H3ModelPrediction,
     target: H3ModelPrediction,
@@ -610,6 +659,7 @@ def _joint_loss(
     video_weight: float = 1.0,
     audio_weight: float = 1.0,
     mask_normalization: str = "weighted",
+    mask_stats: _MaskStats | None = None,
 ) -> H3JointLoss:
     if balance not in {"token", "modality"}:
         raise ValueError(f"unsupported H3 loss balance: {balance}")
@@ -637,7 +687,7 @@ def _joint_loss(
         video_mean, video_total, video_elements, video_denominator = (
             _modality_loss(*loss_args)
             if video_mask is None and mask_normalization == "weighted"
-            else _modality_loss(*loss_args, mask_normalization, balance)
+            else _modality_loss(*loss_args, mask_normalization, balance, mask_stats)
         )
     if prediction.audio is None or target.audio is None or audio_weight == 0:
         if (prediction.audio is None) != (target.audio is None):
@@ -648,39 +698,19 @@ def _joint_loss(
         audio_mean, audio_total, audio_elements, audio_denominator = (
             _modality_loss(*loss_args)
             if audio_mask is None and mask_normalization == "weighted"
-            else _modality_loss(*loss_args, mask_normalization, balance)
+            else _modality_loss(*loss_args, mask_normalization, balance, mask_stats)
         )
 
-    if isinstance(video_elements, torch.Tensor) or isinstance(audio_elements, torch.Tensor):
-        # A masked modality returns its count as a device tensor; both counts
-        # are resolved with one host round-trip here, after every loss kernel of
-        # both modalities is enqueued. The mask-less and gated-out paths return
-        # host ints already and pay nothing.
-        device = video_elements.device if isinstance(video_elements, torch.Tensor) else audio_elements.device
-        pair = torch.stack(
-            (
-                video_elements
-                if isinstance(video_elements, torch.Tensor)
-                else torch.full((), video_elements, device=device, dtype=torch.long),
-                audio_elements
-                if isinstance(audio_elements, torch.Tensor)
-                else torch.full((), audio_elements, device=device, dtype=torch.long),
-            )
-        )
-        video_elements, audio_elements = (int(value) for value in pair.tolist())
-
-    active_video_weight = video_weight if video_elements else 0.0
-    active_audio_weight = audio_weight if audio_elements else 0.0
-    if active_video_weight + active_audio_weight == 0:
-        return H3JointLoss(zero, video_mean, audio_mean, video_elements, audio_elements)
-
-    if balance == "modality":
-        loss = (active_video_weight * video_mean + active_audio_weight * audio_mean) / (active_video_weight + active_audio_weight)
-    else:
-        # Only modality weights scale the pooled mask counts.
-        weighted_denominator = active_video_weight * video_denominator + active_audio_weight * audio_denominator
-        loss = _safe_divide(active_video_weight * video_total + active_audio_weight * audio_total, weighted_denominator)
-
+    loss = _combine_modalities(
+        video_mean if balance == "modality" else video_total,
+        audio_mean if balance == "modality" else audio_total,
+        video_elements,
+        audio_elements,
+        video_weight,
+        audio_weight,
+        1.0 if balance == "modality" else video_denominator,
+        1.0 if balance == "modality" else audio_denominator,
+    )
     return H3JointLoss(loss, video_mean, audio_mean, video_elements, audio_elements)
 
 
@@ -726,6 +756,7 @@ def joint_velocity_loss(
     video_weight: float = 1.0,
     audio_weight: float = 1.0,
     mask_normalization: str = "weighted",
+    mask_stats: _MaskStats | None = None,
 ) -> H3JointLoss:
     """Reduce video and audio velocity errors with explicit modality balancing."""
     return _joint_loss(
@@ -739,6 +770,7 @@ def joint_velocity_loss(
         balance=balance,
         video_weight=video_weight,
         audio_weight=audio_weight,
+        mask_stats=mask_stats,
         mask_normalization=mask_normalization,
     )
 
@@ -793,26 +825,16 @@ def joint_teacher_match_loss(
             mask_normalization,
             balance,
         )
-    if isinstance(video_elements, torch.Tensor) or isinstance(audio_elements, torch.Tensor):
-        device = video_elements.device if isinstance(video_elements, torch.Tensor) else audio_elements.device
-        counts = torch.stack(
-            (
-                video_elements if isinstance(video_elements, torch.Tensor) else torch.tensor(video_elements, device=device),
-                audio_elements if isinstance(audio_elements, torch.Tensor) else torch.tensor(audio_elements, device=device),
-            )
-        )
-        video_elements, audio_elements = (int(value) for value in counts.tolist())
-    active_video = video_weight if video_elements else 0.0
-    active_audio = audio_weight if audio_elements else 0.0
-    if active_video + active_audio == 0:
-        loss = zero
-    elif balance == "modality":
-        loss = (active_video * video_mean + active_audio * audio_mean) / (active_video + active_audio)
-    else:
-        loss = _safe_divide(
-            active_video * video_total + active_audio * audio_total,
-            active_video * video_denominator + active_audio * audio_denominator,
-        )
+    loss = _combine_modalities(
+        video_mean if balance == "modality" else video_total,
+        audio_mean if balance == "modality" else audio_total,
+        video_elements,
+        audio_elements,
+        video_weight,
+        audio_weight,
+        1.0 if balance == "modality" else video_denominator,
+        1.0 if balance == "modality" else audio_denominator,
+    )
     return H3JointLoss(loss, video_mean, audio_mean, video_elements, audio_elements)
 
 
@@ -829,6 +851,7 @@ def joint_prediction_loss(
     video_weight: float = 1.0,
     audio_weight: float = 1.0,
     mask_normalization: str = "weighted",
+    mask_stats: _MaskStats | None = None,
 ) -> H3JointLoss:
     """Measure drift from a detached base-model prediction.
 
@@ -850,5 +873,6 @@ def joint_prediction_loss(
         balance=balance,
         video_weight=video_weight,
         audio_weight=audio_weight,
+        mask_stats=mask_stats,
         mask_normalization=mask_normalization,
     )

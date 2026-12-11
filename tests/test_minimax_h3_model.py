@@ -351,7 +351,8 @@ def test_h3_varlen_padding_is_opt_in():
     assert all(module.varlen_padding for module in attentions)
 
 
-def test_h3_varlen_padding_matches_masked_forward(monkeypatch):
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_h3_varlen_padding_matches_masked_forward(monkeypatch, checkpointed):
     torch.manual_seed(2)
     calls = []
     monkeypatch.setattr(h3_model, "flash_attn_varlen_func", lambda *a: (calls.append(a), _fake_varlen_attention(*a))[1])
@@ -381,10 +382,38 @@ def test_h3_varlen_padding_matches_masked_forward(monkeypatch):
     assert not model._prepare_packed(**batched, attention_mask=caller_mask).attention_mask_is_padding
     masked = model(**batched)
     model.enable_varlen_padding()
-    varlen = model(**batched)
+    assert model._prepare_packed(**batched, attention_mask=caller_mask).varlen_metadata is None
+    with h3_model.batched_text_padding((0, 1)), monkeypatch.context() as patch:
+        if hasattr(torch, "nonzero_static"):
+            patch.setattr(torch.Tensor, "nonzero", lambda *a, **kw: pytest.fail("dynamic compaction with known lengths"))
+            patch.setattr(torch.Tensor, "__int__", lambda *a: pytest.fail("host read with known lengths"))
+        metadata = model._prepare_packed(**batched).varlen_metadata
+    assert metadata.flat_index.tolist() == [index for index in range(18) if index != 11]
+    assert metadata.cu_seqlens.tolist() == [0, 9, 17]
+    assert metadata.max_seqlen == 9
+    if checkpointed:
+        model.enable_gradient_checkpointing()
+    operations = []
+    nonzero, cumsum = torch.Tensor.nonzero, torch.Tensor.cumsum
 
-    assert calls  # every block routed through the varlen call
+    def counted_nonzero(tensor, *args, **kwargs):
+        operations.append("nonzero")
+        return nonzero(tensor, *args, **kwargs)
+
+    def counted_cumsum(tensor, *args, **kwargs):
+        operations.append("cumsum")
+        return cumsum(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "nonzero", counted_nonzero)
+    monkeypatch.setattr(torch.Tensor, "cumsum", counted_cumsum)
+    varlen = model(**batched)
+    (varlen.video.sum() + varlen.audio.sum()).backward()
+
+    assert operations == ["nonzero", "cumsum"]
+    assert len(calls) == len(model.blocks) * (2 if checkpointed else 1)
     cu_q, cu_k = calls[0][3], calls[0][4]
+    assert all(call[3] is cu_q and call[4] is cu_k and call[5:] == (9, 9) for call in calls)
+    assert cu_q.dtype == torch.int32
     assert cu_q.tolist() == [0, 9, 17]  # row B drops its padded tag row
     torch.testing.assert_close(varlen.video, masked.video)
     torch.testing.assert_close(varlen.audio, masked.audio)
@@ -1565,6 +1594,8 @@ def test_h3_varlen_keeps_queries_for_key_only_mask(monkeypatch):
     mask = torch.tensor([[[True, False]]])
     actual = attention._attention_core(q, q, value, mask)
     torch.testing.assert_close(actual, torch.ones(1, 2, 1))
+    padded = attention._attention_core(q, q, value, mask, attention_mask_is_padding=True)
+    torch.testing.assert_close(padded, torch.tensor([[[1.0], [0.0]]]))
 
 
 @pytest.mark.parametrize("offload", [False, True])

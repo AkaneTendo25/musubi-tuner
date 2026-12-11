@@ -1305,6 +1305,17 @@ class NetworkTrainer:
     # Internal extension points — no API stability guarantees.
     # Subclasses live in this repo; if you fork, expect breakage on updates.
 
+    @staticmethod
+    def _materialize_metrics(metrics: dict) -> dict:
+        """Trainers with deferred scalar metrics can batch their host transfer here."""
+        return metrics
+
+    def _resolve_step_metrics(self, loss: torch.Tensor, metrics: dict) -> tuple[float, dict]:
+        if metrics.get(LOSS_FOR_AVERAGE_KEY) is None:
+            metrics[LOSS_FOR_AVERAGE_KEY] = loss.detach()
+        resolved = self._materialize_metrics(metrics)
+        return float(resolved.pop(LOSS_FOR_AVERAGE_KEY)), resolved
+
     def process_batch(
         self,
         args: argparse.Namespace,
@@ -1319,7 +1330,7 @@ class NetworkTrainer:
         network_dtype: torch.dtype,
         vae,
         global_step: int,
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, dict[str, float | torch.Tensor]]:
         """Compute scalar loss for one training batch (pre-backward).
 
         Default implementation: vanilla flow matching, delegating the loss
@@ -1333,6 +1344,8 @@ class NetworkTrainer:
 
         A subclass may provide ``LOSS_FOR_AVERAGE_KEY`` in ``loss_metrics``
         when a regularization term should not affect the reported average.
+        Detached scalars may stay on device until ``_materialize_metrics``
+        runs after the optimizer step.
 
         ``latents`` is already scale-shifted; ``noise`` is already sampled.
         """
@@ -2694,10 +2707,7 @@ class NetworkTrainer:
                                 train_utils.consume_checkpoint_request_file(save_request_file)
                         optimizer_train_fn()
 
-                loss_for_average = loss_metrics.pop(LOSS_FOR_AVERAGE_KEY, None)
-                # With LOSS_FOR_AVERAGE_KEY already materialized as a float the
-                # extra .item() sync disappears; the fallback keeps old behaviour.
-                current_loss = float(loss_for_average) if loss_for_average is not None else loss.detach().item()
+                current_loss, loss_metrics = self._resolve_step_metrics(loss, loss_metrics)
                 loss_recorder.add(epoch=epoch, step=step, loss=current_loss)
                 avr_loss: float = loss_recorder.moving_average
                 logs = {"avr_loss": avr_loss}  # , "lr": lr_scheduler.get_last_lr()[0]}
