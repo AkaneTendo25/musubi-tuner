@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -106,8 +108,66 @@ def test_h3_attention_module_propagates_projection_and_input_gradients():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
-def test_native_backward_fallback_propagates_gradients(monkeypatch):
-    monkeypatch.setattr(int8_attention_module, "_flash_backward_supported", lambda _query: False)
+def test_native_backward_propagates_gradients():
     tensors = tuple(torch.randn(1, 2, 37, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(3))
     int8_attention(*tensors).square().mean().backward()
     assert all(tensor.grad is not None and torch.isfinite(tensor.grad).all() for tensor in tensors)
+
+
+def test_int8_backward_reconstructs_normalized_quantized_scores(monkeypatch):
+    # Emulate only the Triton launches on CPU, exercising the real autograd
+    # save/restore and kernel arguments even on machines without Triton.
+    module = int8_attention_module
+    q = torch.zeros(1, 1, 2, 128, dtype=torch.bfloat16)
+    q[..., 0] = 1
+    q[..., 1] = 0.001
+    k = torch.zeros_like(q)
+    k[..., 0, 1] = 127
+    k[..., 1, 2] = 1
+    v = torch.randn_like(q, requires_grad=True)
+
+    def quantize(x):
+        scale = x.float().abs().amax(-1).clamp_min(1e-8) / 127
+        return (x.float() / scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8), scale
+
+    def scores(q8, k8, qs, ks):
+        assert q8.dtype == k8.dtype == torch.int8
+        return (q8.float() @ k8.float().transpose(-1, -2)) * qs.unsqueeze(-1) * ks.unsqueeze(-2) / math.sqrt(128)
+
+    def forward(query, key, value, ks, out, lse, seq, stride, scale, dim, bm, bn, q8, qs, save, **kwargs):
+        assert save
+        rows, scales = quantize(query)
+        q8.copy_(rows)
+        qs.copy_(scales)
+        logits = scores(q8, key, qs, ks)
+        lse.copy_(logits.logsumexp(-1))
+        out.copy_(logits.softmax(-1) @ value.float())
+
+    def backward(q8, k8, value, qs, ks, grad, lse, delta, dk, dv, *args, **kwargs):
+        probs = (scores(q8, k8, qs, ks) - lse.unsqueeze(-1)).exp()
+        torch.testing.assert_close(probs.sum(-1), torch.ones_like(lse))
+        dv.copy_(probs.transpose(-1, -2) @ grad.float())
+        dk.zero_()
+
+    class Launch:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __getitem__(self, grid):
+            return self.fn
+
+    monkeypatch.setattr(module, "triton", SimpleNamespace(cdiv=lambda a, b: -(-a // b), next_power_of_2=lambda x: x))
+    monkeypatch.setattr(module, "_check_inputs", lambda *args: None)
+    monkeypatch.setattr(module, "_quantize_rows", quantize)
+    monkeypatch.setattr(module, "_flash_backward_supported", lambda _: True, raising=False)
+    monkeypatch.setattr(module, "_int8_attention_fwd_kernel", Launch(forward), raising=False)
+    noop = Launch(lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "_attention_backward_delta_kernel", noop, raising=False)
+    monkeypatch.setattr(module, "_int8_attention_dq_kernel", noop, raising=False)
+    monkeypatch.setattr(module, "_int8_attention_dkdv_kernel", Launch(backward), raising=False)
+
+    # Q's second component rounds to zero, so both logits are exactly zero.
+    mixed = (q.float() @ k.float().transpose(-1, -2) / math.sqrt(128) - math.log(2)).exp()
+    assert (mixed.sum(-1) > 1.005).all()
+    int8_attention(q, k, v)[..., 0, :].sum().backward()
+    torch.testing.assert_close(v.grad, torch.full_like(v, 0.5), rtol=0, atol=0)

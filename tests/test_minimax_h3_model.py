@@ -376,6 +376,9 @@ def test_h3_varlen_padding_matches_masked_forward(monkeypatch):
         "text_indices": template["text_indices"],
     }
 
+    assert model._prepare_packed(**batched).attention_mask_is_padding
+    caller_mask = torch.ones(2, 1, 9, dtype=torch.bool)
+    assert not model._prepare_packed(**batched, attention_mask=caller_mask).attention_mask_is_padding
     masked = model(**batched)
     model.enable_varlen_padding()
     varlen = model(**batched)
@@ -1435,13 +1438,16 @@ def test_native_h3_batched_forward_matches_per_item_with_padded_tags():
 
 def _count_refiner_calls(model: MiniMaxH3Transformer, monkeypatch) -> list:
     calls = []
-    original = model.token_refiner.forward
+    # Count at the class level so this spy does not look like a LoRA patch.
+    refiner_type = type(model.token_refiner)
+    original = refiner_type.forward
 
-    def counted(*args, **kwargs):
-        calls.append(args)
-        return original(*args, **kwargs)
+    def counted(self, *args, **kwargs):
+        if self is model.token_refiner:
+            calls.append(args)
+        return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(model.token_refiner, "forward", counted)
+    monkeypatch.setattr(refiner_type, "forward", counted)
     return calls
 
 
@@ -1547,3 +1553,89 @@ def test_h3_refiner_cache_bypasses_mutable_inference_text(monkeypatch):
     model._refined_text(text)
     model._refined_text(text)
     assert len(calls) == 4
+
+
+def test_h3_varlen_keeps_queries_for_key_only_mask(monkeypatch):
+    monkeypatch.setattr(h3_model, "_flash_varlen_supported", lambda _: True)
+    monkeypatch.setattr(h3_model, "flash_attn_varlen_func", _fake_varlen_attention)
+    attention = h3_model.MiniMaxH3Attention(1, 1, 1, 1e-5)
+    attention.varlen_padding = True
+    value = torch.tensor([1.0, 3.0]).view(1, 2, 1, 1)
+    q = torch.zeros_like(value)
+    mask = torch.tensor([[[True, False]]])
+    actual = attention._attention_core(q, q, value, mask)
+    torch.testing.assert_close(actual, torch.ones(1, 2, 1))
+
+
+@pytest.mark.parametrize("offload", [False, True])
+def test_h3_move_restores_blocks_after_oom(monkeypatch, offload):
+    model = MiniMaxH3Transformer(_tiny_config())
+    blocks = model.blocks
+    original = list(blocks)
+    model.blocks_to_swap = 1
+    model.offloader = SimpleNamespace(offload_to_cpu=lambda blocks: None)
+    model.layer_streaming = True
+
+    def fail_move(device):
+        assert len(model.blocks) == 0
+        raise torch.OutOfMemoryError("test move")
+
+    monkeypatch.setattr(model, "to", fail_move)
+    monkeypatch.setattr(model, "_move_layer_streaming_non_linears", lambda _: pytest.fail("move failed"))
+    with pytest.raises(torch.OutOfMemoryError, match="test move"):
+        if offload:
+            model.offload_block_swap_to_cpu()
+        else:
+            model.move_to_device_except_swap_blocks(torch.device("cpu"))
+    assert model.blocks is blocks and list(model.blocks) == original
+
+
+def test_h3_refiner_cache_tracks_frozen_state():
+    model = MiniMaxH3Transformer(_tiny_config()).requires_grad_(False)
+    model.condition_proj = torch.nn.Linear(1, 1, bias=False).requires_grad_(False)
+
+    class Refiner(torch.nn.Module):
+        def forward(self, x, checkpoint):
+            return x + self.offset
+
+    model.token_refiner = Refiner()
+    model.token_refiner.register_buffer("offset", torch.zeros(1))
+    text = torch.ones(1, 1)
+    with torch.no_grad():
+        model.condition_proj.weight.fill_(1)
+        first = model._refined_text(text)
+        assert first.item() == 1 and model._refined_text(text) is first
+        model.condition_proj.weight.fill_(2)
+        assert model._refined_text(text).item() == 2
+        model.token_refiner.offset.add_(1)
+        updated = model._refined_text(text)
+        assert updated.item() == 3
+        model.token_refiner.eval()
+        assert model._refined_text(text) is not updated
+        model.condition_proj.load_state_dict({"weight": torch.ones(1, 1)})
+        loaded = model._refined_text(text)
+        assert loaded.item() == 2
+    assert model._refined_text(text) is not loaded
+
+
+@pytest.mark.parametrize("hook", [False, True])
+def test_h3_refiner_cache_bypasses_external_adapter(monkeypatch, hook):
+    model = MiniMaxH3Transformer(_tiny_config()).requires_grad_(False)
+    text = _tiny_inputs()["encoder_hidden_states"]
+    adapter = torch.nn.Parameter(torch.tensor(1.0))
+    with torch.no_grad():
+        base = model._refined_text(text)
+    refiner = model.token_refiner
+    original = refiner.forward
+    if hook:
+        refiner.register_forward_hook(lambda module, args, output: output + adapter)
+    else:
+        monkeypatch.setattr(refiner, "forward", lambda *args: original(*args) + adapter)
+    with torch.no_grad():
+        torch.testing.assert_close(model._refined_text(text), base + 1)
+        adapter.fill_(2)
+        torch.testing.assert_close(model._refined_text(text), base + 2)
+    for _ in range(2):
+        result = model._refined_text(text)
+        assert model._refiner_cache is None
+        assert torch.autograd.grad(result.sum(), adapter)[0].item() == result.numel()

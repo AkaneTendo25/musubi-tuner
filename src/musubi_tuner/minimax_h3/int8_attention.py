@@ -2,8 +2,7 @@
 
 The forward kernel quantizes Q/K per row for the score tensor-core product,
 keeps P*V and V in the model dtype, and retains online-softmax state in FP32.
-On Ampere and newer GPUs, training reuses the optimized FlashAttention backward
-without recomputing its forward. A native tiled backward remains the fallback.
+The tiled backward reuses the exact INT8 operands and row scales from forward.
 """
 
 from __future__ import annotations
@@ -53,6 +52,8 @@ if HAS_TRITON:
         head_dim: tl.constexpr,
         block_m: tl.constexpr,
         block_n: tl.constexpr,
+        saved_query,
+        saved_query_scale,
         store_logsumexp: tl.constexpr,
     ):
         query_block = tl.program_id(0)
@@ -70,6 +71,9 @@ if HAS_TRITON:
         q_scale = q_maximum / 127.0
         q = tl.extra.cuda.libdevice.rint(q_values / q_scale[:, None])
         q = tl.maximum(-127.0, tl.minimum(127.0, q)).to(tl.int8)
+        if store_logsumexp:
+            tl.store(saved_query + base + rows_m[:, None] * head_dim + dims[None, :], q, mask=mask_m[:, None])
+            tl.store(saved_query_scale + batch_head * sequence + rows_m, q_scale, mask=mask_m)
         running_max = tl.full((block_m,), -float("inf"), tl.float32)
         running_sum = tl.zeros((block_m,), tl.float32)
         accumulator = tl.zeros((block_m, head_dim), tl.float32)
@@ -245,7 +249,6 @@ def _int8_forward(
     value: torch.Tensor,
     *,
     store_logsumexp: bool = False,
-    save_native_state: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -259,10 +262,8 @@ def _int8_forward(
     query = query.contiguous()
     key = key.contiguous()
     value = value.contiguous()
-    if save_native_state:
-        query_q, query_scale = _quantize_rows(query)
-    else:
-        query_q, query_scale = None, None
+    query_q = torch.empty_like(query, dtype=torch.int8) if store_logsumexp else None
+    query_scale = torch.empty(query.shape[:-1], device=query.device, dtype=torch.float32) if store_logsumexp else None
     key_q, key_scale = _quantize_rows(key)
     output = torch.empty_like(value)
     batch, heads, sequence, head_dim = query.shape
@@ -282,6 +283,8 @@ def _int8_forward(
         head_dim,
         block_m,
         block_n,
+        query_q,
+        query_scale,
         store_logsumexp,
         num_warps=4,
         num_stages=3,
@@ -289,57 +292,19 @@ def _int8_forward(
     return output, query_q, key_q, value, query_scale, key_scale, logsumexp
 
 
-def _flash_backward_supported(query: torch.Tensor) -> bool:
-    return (
-        query.is_cuda
-        and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention_backward")
-        and torch.cuda.get_device_capability(query.device)[0] >= 8
-    )
-
-
 class _Int8Attention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-        query = query.contiguous()
-        key = key.contiguous()
-        value = value.contiguous()
-        ctx.flash_backward = _flash_backward_supported(query)
-        output, query_q, key_q, value, query_scale, key_scale, logsumexp = _int8_forward(
-            query, key, value, store_logsumexp=True, save_native_state=not ctx.flash_backward
-        )
-        assert logsumexp is not None
-        if ctx.flash_backward:
-            ctx.save_for_backward(query, key, value, logsumexp, output)
-        else:
-            assert query_q is not None and query_scale is not None
-            ctx.save_for_backward(query_q, key_q, value, query_scale, key_scale, logsumexp, output)
+        # Flash backward would combine the original floating-point logits with
+        # the INT8 logsumexp, so its reconstructed probabilities would not normalize.
+        output, query_q, key_q, value, query_scale, key_scale, logsumexp = _int8_forward(query, key, value, store_logsumexp=True)
+        assert query_q is not None and query_scale is not None and logsumexp is not None
+        ctx.save_for_backward(query_q, key_q, value, query_scale, key_scale, logsumexp, output)
         return output
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         grad_output = grad_output.contiguous()
-        if ctx.flash_backward:
-            query, key, value, logsumexp, output = ctx.saved_tensors
-            _, _, sequence, head_dim = query.shape
-            philox_seed = torch.empty((), device=grad_output.device, dtype=torch.int64)
-            philox_offset = torch.empty((), device=grad_output.device, dtype=torch.int64)
-            return torch.ops.aten._scaled_dot_product_flash_attention_backward.default(
-                grad_output,
-                query,
-                key,
-                value,
-                output,
-                logsumexp,
-                None,
-                None,
-                sequence,
-                sequence,
-                0.0,
-                False,
-                philox_seed,
-                philox_offset,
-                scale=1.0 / math.sqrt(head_dim),
-            )
         query_q, key_q, value, query_scale, key_scale, logsumexp, output = ctx.saved_tensors
         batch, heads, sequence, head_dim = query_q.shape
         grad_query = torch.empty_like(grad_output)

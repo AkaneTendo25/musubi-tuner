@@ -331,6 +331,7 @@ class MiniMaxH3PackedState:
     video_indices: torch.Tensor
     audio_indices: torch.Tensor
     reference_sparse_layout: H3ReferenceSparseLayout | None = None
+    attention_mask_is_padding: bool = False
 
 
 def _apply_rotary_emb(hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -524,13 +525,14 @@ class MiniMaxH3Attention(nn.Module):
         hidden_states: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_mask: torch.Tensor | None = None,
+        attention_mask_is_padding: bool = False,
     ) -> torch.Tensor:
         query, key, value = self.project_qkv(hidden_states, rotary_emb)
         if self.attention_cache_enabled:
             hidden_states = cached_attention(self, query, key, value, attention_mask)
         else:
             core = self._attention_core_opaque if self.opaque_attention else self._attention_core
-            hidden_states = core(query, key, value, attention_mask)
+            hidden_states = core(query, key, value, attention_mask, attention_mask_is_padding)
         with h3_profile_scope("h3.out"):
             return self.out_proj(hidden_states)
 
@@ -576,7 +578,12 @@ class MiniMaxH3Attention(nn.Module):
         return query, key
 
     def _attention_core(
-        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, attention_mask: torch.Tensor | None
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        attention_mask_is_padding: bool = False,
     ) -> torch.Tensor:
         """``[B, S, heads, head_dim]`` Q/K/V to the ``[B, S, heads * head_dim]`` attention output."""
         if self.reference_sparse_config is not None and self.reference_sparse_layout is not None:
@@ -657,6 +664,7 @@ class MiniMaxH3Attention(nn.Module):
             )
         elif (
             self.varlen_padding
+            and attention_mask_is_padding
             and flash_attn_varlen_func is not None
             and _flash_varlen_supported(query)
             and attention_mask is not None
@@ -682,9 +690,7 @@ class MiniMaxH3Attention(nn.Module):
                 .reshape(batch, seq_len, self.heads * self.head_dim)
             )
         else:
-            # Padding uses a pairwise mask which FlashAttention cannot express.
-            # Keep the exact SDPA path for that rare case instead of changing
-            # the packed-sequence semantics.
+            # Caller masks can exclude keys while retaining every query.
             if (
                 attention_mask is not None
                 and not MiniMaxH3Attention._masked_fallback_warned
@@ -696,7 +702,7 @@ class MiniMaxH3Attention(nn.Module):
             ):
                 MiniMaxH3Attention._masked_fallback_warned = True
                 logger.warning(
-                    "H3 attention: a padding mask bypassed the configured fast attention "
+                    "H3 attention: an attention mask bypassed the configured fast attention "
                     "(mode=%s); this forward runs masked SDPA on every block",
                     self.attention_mode,
                 )
@@ -955,6 +961,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         adaln_indices: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
+        attention_mask_is_padding: bool = False,
     ) -> torch.Tensor:
         # Written out in this one frame on purpose: under torch.compile a graph break inside an
         # inlined callee is replayed at every frame level above it (nested graph breaks), so the
@@ -974,11 +981,11 @@ class MiniMaxH3TransformerBlock(nn.Module):
                     if attn.attention_cache_enabled:
                         attention = cached_attention(attn, query, key, value, attention_mask)
                     else:
-                        attention = attn._attention_core_opaque(query, key, value, attention_mask)
+                        attention = attn._attention_core_opaque(query, key, value, attention_mask, attention_mask_is_padding)
                     with h3_profile_scope("h3.out"):
                         attention = attn.out_proj(attention)
                 else:
-                    attention = attn(norm_hidden_states, rotary_emb, attention_mask)
+                    attention = attn(norm_hidden_states, rotary_emb, attention_mask, attention_mask_is_padding)
             with h3_profile_scope("h3.gate"):
                 fused_residual_norm = None
                 if _use_native_residual_boundary(self.fused_elementwise, self.fused_indexed_adaln, adaln_indices):
@@ -1092,7 +1099,7 @@ class MiniMaxH3Transformer(nn.Module):
         self.int8_attention_mode = "off"
         self.reference_sparse_config: H3ReferenceSparseConfig | None = None
         self.reference_sparse_router: H3UniversalSparseRouter | None = None
-        self._refiner_cache: tuple[torch.Tensor, int, torch.dtype | None, torch.Tensor] | None = None
+        self._refiner_cache: tuple[torch.Tensor, tuple, torch.Tensor] | None = None
         self._quartet2_engine = None
 
     def enable_reference_sparse_attention(
@@ -1488,14 +1495,17 @@ class MiniMaxH3Transformer(nn.Module):
         self._validate_checkpoint_keep()
 
     def move_to_device_except_swap_blocks(self, device: torch.device) -> None:
-        if self.blocks_to_swap:
-            saved_blocks = self.blocks
-            self.blocks = nn.ModuleList()
-        self.to(device)
-        if self.blocks_to_swap:
+        if not self.blocks_to_swap:
+            self.to(device)
+            return
+        saved_blocks = self.blocks
+        self.blocks = nn.ModuleList()
+        try:
+            self.to(device)
+        finally:
             self.blocks = saved_blocks
-            if self.layer_streaming:
-                self._move_layer_streaming_non_linears(device)
+        if self.layer_streaming:
+            self._move_layer_streaming_non_linears(device)
 
     def _move_layer_streaming_non_linears(self, device: torch.device) -> None:
         for block in self.blocks:
@@ -1556,6 +1566,7 @@ class MiniMaxH3Transformer(nn.Module):
         adaln_indices: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
+        attention_mask_is_padding: bool,
         reference_sparse_layout: H3ReferenceSparseLayout | None,
         quartet_token: tuple[int, int, int] | None,
     ) -> torch.Tensor:
@@ -1571,7 +1582,7 @@ class MiniMaxH3Transformer(nn.Module):
                 self.offloader.wait_for_block(block_index)
             block.attn.reference_sparse_layout = reference_sparse_layout
             with self._quartet2_block_scope(quartet_token), attention_cache_context(cache):
-                return block(value, timestep_embedding, adaln_indices, rotary_emb, attention_mask)
+                return block(value, timestep_embedding, adaln_indices, rotary_emb, attention_mask, attention_mask_is_padding)
 
         if self.activation_cpu_offloading:
             # Let checkpoint keep its saved input on CPU while the live block
@@ -1635,6 +1646,7 @@ class MiniMaxH3Transformer(nn.Module):
                 state.adaln_indices,
                 state.rotary_emb,
                 state.attention_mask,
+                state.attention_mask_is_padding,
                 state.reference_sparse_layout,
                 quartet_token,
             )
@@ -1646,6 +1658,7 @@ class MiniMaxH3Transformer(nn.Module):
                 state.adaln_indices,
                 state.rotary_emb,
                 state.attention_mask,
+                state.attention_mask_is_padding,
             )
 
     def _finalize(self, state: MiniMaxH3PackedState) -> MiniMaxH3TransformerOutput:
@@ -1829,32 +1842,49 @@ class MiniMaxH3Transformer(nn.Module):
                 reference_sparse_layout,
             )
 
+    def clear_refiner_cache(self) -> None:
+        self._refiner_cache = None
+
+    def _refiner_cache_key(self, text: torch.Tensor) -> tuple | None:
+        if text.requires_grad or text.is_inference():
+            return None
+        modes = []
+        versions = []
+        for root in (self.condition_proj, self.token_refiner):
+            for module in root.modules():
+                # LoRA replaces forward with an external module's bound method.
+                # Neither its weights nor mutable multipliers belong to this tree.
+                if "forward" in vars(module) or module._forward_hooks or module._forward_pre_hooks:
+                    return None
+                modes.append((id(module), module.training))
+            for tensor in (*root.parameters(), *root.buffers()):
+                if tensor.requires_grad or tensor.is_inference():
+                    return None
+                versions.append((id(tensor), tensor._version, tensor.device, tensor.dtype))
+        device = text.device.type
+        return (
+            text._version,
+            torch.get_autocast_dtype(device) if torch.is_autocast_enabled(device) else None,
+            torch.is_grad_enabled(),
+            torch.is_inference_mode_enabled(),
+            self.training,
+            tuple(modes),
+            tuple(versions),
+        )
+
     def _refined_text(self, encoder_hidden_states: torch.Tensor) -> torch.Tensor:
-        """Reuse the frozen refiner output for unchanged text and autocast state."""
-        autocast_dtype = (
-            torch.get_autocast_dtype(encoder_hidden_states.device.type)
-            if torch.is_autocast_enabled(encoder_hidden_states.device.type)
-            else None
-        )
-        frozen = all(not p.requires_grad for p in self.condition_proj.parameters()) and all(
-            not p.requires_grad for p in self.token_refiner.parameters()
-        )
-        cacheable = frozen and not encoder_hidden_states.requires_grad and not torch.is_inference(encoder_hidden_states)
+        """Reuse only graph-free results of an unchanged frozen refiner."""
+        key = self._refiner_cache_key(encoder_hidden_states)
         cached = self._refiner_cache
-        if not cacheable:
-            self._refiner_cache = None
-        elif (
-            cached is not None
-            and cached[0] is encoder_hidden_states
-            and cached[1] == encoder_hidden_states._version
-            and cached[2] == autocast_dtype
-        ):
-            return cached[3]
+        if key is not None and cached is not None and cached[0] is encoder_hidden_states and cached[1] == key:
+            if not cached[2].requires_grad:
+                return cached[2]
+        self.clear_refiner_cache()
         text = self.condition_proj(encoder_hidden_states.to(self.condition_proj.weight.dtype))
         with h3_profile_scope("h3.refiner"):
             text = self.token_refiner(text, self.gradient_checkpointing)
-        if cacheable:
-            self._refiner_cache = (encoder_hidden_states, encoder_hidden_states._version, autocast_dtype, text)
+        if key is not None and not text.requires_grad:
+            self._refiner_cache = (encoder_hidden_states, key, text)
         return text
 
     def _prepare_packed(
@@ -1942,6 +1972,7 @@ class MiniMaxH3Transformer(nn.Module):
             has_padding = bool((token_tags < 0).any())
         else:
             has_padding = token_tags_have_padding
+        attention_mask_is_padding = has_padding and token_tags.ndim == 2 and attention_mask is None
         if has_padding:
             is_padding = token_tags < 0
             if is_padding.ndim == 2:
@@ -1958,6 +1989,7 @@ class MiniMaxH3Transformer(nn.Module):
             adaln_indices=adaln_indices,
             rotary_emb=rotary_emb,
             attention_mask=attention_mask,
+            attention_mask_is_padding=attention_mask_is_padding,
             timestep_indices=timestep_indices,
             video_indices=video_indices,
             audio_indices=audio_indices,
