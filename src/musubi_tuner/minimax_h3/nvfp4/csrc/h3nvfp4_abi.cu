@@ -17,6 +17,8 @@
 // return = success), so a CUDA failure can never unwind through ctypes.
 
 #include <cstdint>
+#include <climits>
+#include <stdexcept>
 #include <cuda_runtime_api.h>
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
@@ -37,15 +39,55 @@ extern void transform_rht128_eden(__nv_fp4x2_storage_t* y, __nv_fp8_e4m3* scales
                                   nv_bfloat16* scratch_scales, unsigned* max_scale,
                                   const nv_bfloat16* h, const nv_bfloat16* x,
                                   long seed, float fp4_max, float fp8_max, int M, int N,
-                                  bool transpose, cudaStream_t stream);
+                                  bool transpose, int device, cudaStream_t stream);
 extern void rht128_requant(__nv_fp4x2_storage_t* y, __nv_fp8_e4m3* scales_fp8, float* global_scale_ptr,
                            nv_bfloat16* scratch_scales, unsigned* max_scale, const nv_bfloat16* h,
                            const __nv_fp4x2_storage_t* x, const __nv_fp8_e4m3* x_scales,
                            const float* x_global_scale,
-                           long seed, float fp4_max, float fp8_max, int M, int N, cudaStream_t stream);
+                           long seed, float fp4_max, float fp8_max, int M, int N, int device, cudaStream_t stream);
 
 namespace {
 thread_local std::string h3nvfp4_error;
+
+void check_pointer(const void* ptr, unsigned alignment) {
+    if (!ptr || reinterpret_cast<std::uintptr_t>(ptr) % alignment != 0)
+        throw std::invalid_argument("null or misaligned NVFP4 pointer (requires " + std::to_string(alignment) + " bytes)");
+}
+
+int64_t checked_elements(long long rows, long long cols) {
+    if (rows <= 0 || cols <= 0 || rows > INT32_MAX || cols > INT32_MAX || rows % 128 || cols % 128)
+        throw std::invalid_argument("NVFP4 dimensions must be positive int32 multiples of 128");
+    return static_cast<int64_t>(rows) * cols;
+}
+
+void check_quant(long long rows, long long cols, void* y, void* scales, void* global_scale,
+                 const void* x, const void* amax) {
+    if (checked_elements(rows, cols) / (8 * 256) > INT32_MAX)
+        throw std::invalid_argument("NVFP4 quantization exceeds CUDA grid.x limit");
+    check_pointer(y, 4);
+    check_pointer(scales, 1);
+    check_pointer(global_scale, 4);
+    check_pointer(x, 16);
+    check_pointer(amax, 4);
+}
+
+void check_rht(long long rows, long long cols, bool transpose, void* y, void* scales,
+               void* global_scale, void* scratch, void* max_scale, const void* h, const void* x) {
+    const int64_t elements = checked_elements(rows, cols);
+    // The flattened TMA axis uses signed int32 coordinates. The two
+    // transposed maps instead have separate, already checked row/column axes.
+    if (!transpose && elements / 128 > (int64_t{1} << 31))
+        throw std::invalid_argument("RHT128 flattened TMA dimension exceeds signed coordinate range");
+    if ((transpose ? cols : rows) / 64 > 65535)
+        throw std::invalid_argument("RHT128 scale conversion exceeds CUDA grid.y limit");
+    check_pointer(y, 8);
+    check_pointer(scales, 8);
+    check_pointer(global_scale, 4);
+    check_pointer(scratch, 16);
+    check_pointer(max_scale, 4);
+    check_pointer(h, 16);
+    check_pointer(x, 16);
+}
 }
 
 #define H3NVFP4_GUARD(...)                                     \
@@ -66,7 +108,8 @@ extern "C" const char* h3nvfp4_four_six_fp4(
     const void* x, const void* amax,
     double scale_override, long long rows, long long cols,
     std::uintptr_t stream) {
-    H3NVFP4_GUARD(four_six_fp4(
+    H3NVFP4_GUARD(check_quant(rows, cols, y, scales, global_scale, x, amax);
+    four_six_fp4(
         reinterpret_cast<__nv_fp4x4_e2m1*>(y),
         reinterpret_cast<__nv_fp8_e4m3*>(scales),
         reinterpret_cast<float*>(global_scale),
@@ -82,7 +125,8 @@ extern "C" const char* h3nvfp4_rtn_fp4(
     const void* x, const void* amax,
     double scale_override, long long rows, long long cols,
     std::uintptr_t stream) {
-    H3NVFP4_GUARD(rtn_fp4(
+    H3NVFP4_GUARD(check_quant(rows, cols, y, scales, global_scale, x, amax);
+    rtn_fp4(
         reinterpret_cast<__nv_fp4x4_e2m1*>(y),
         reinterpret_cast<__nv_fp8_e4m3*>(scales),
         reinterpret_cast<float*>(global_scale),
@@ -99,7 +143,8 @@ extern "C" const char* h3nvfp4_eden_fp4(
     double scale_override, long long seed,
     long long rows, long long cols,
     std::uintptr_t stream) {
-    H3NVFP4_GUARD(eden_fp4(
+    H3NVFP4_GUARD(check_quant(rows, cols, y, scales, global_scale, x, amax);
+    eden_fp4(
         reinterpret_cast<__nv_fp4x4_e2m1*>(y),
         reinterpret_cast<__nv_fp8_e4m3*>(scales),
         reinterpret_cast<float*>(global_scale),
@@ -115,9 +160,10 @@ extern "C" const char* h3nvfp4_rht128_eden(
     void* scratch_scales, void* max_scale,
     const void* h, const void* x, long long seed,
     long long rows, long long cols,
-    double fp4_max, double fp8_max, int transpose,
+    double fp4_max, double fp8_max, int transpose, int device,
     std::uintptr_t stream) {
-    H3NVFP4_GUARD(transform_rht128_eden(
+    H3NVFP4_GUARD(check_rht(rows, cols, transpose != 0, y, scales, global_scale, scratch_scales, max_scale, h, x);
+    transform_rht128_eden(
         reinterpret_cast<__nv_fp4x2_storage_t*>(y),
         reinterpret_cast<__nv_fp8_e4m3*>(scales),
         reinterpret_cast<float*>(global_scale),
@@ -126,7 +172,7 @@ extern "C" const char* h3nvfp4_rht128_eden(
         reinterpret_cast<const nv_bfloat16*>(h),
         reinterpret_cast<const nv_bfloat16*>(x),
         static_cast<long>(seed), static_cast<float>(fp4_max), static_cast<float>(fp8_max),
-        static_cast<int>(rows), static_cast<int>(cols), transpose != 0,
+        static_cast<int>(rows), static_cast<int>(cols), transpose != 0, device,
         reinterpret_cast<cudaStream_t>(stream)));
 }
 
@@ -136,9 +182,12 @@ extern "C" const char* h3nvfp4_rht128_requant(
     const void* h, const void* x, const void* x_scales, const void* x_global_scale,
     long long seed,
     long long rows, long long cols,
-    double fp4_max, double fp8_max,
+    double fp4_max, double fp8_max, int device,
     std::uintptr_t stream) {
-    H3NVFP4_GUARD(rht128_requant(
+    H3NVFP4_GUARD(check_rht(rows, cols, true, y, scales, global_scale, scratch_scales, max_scale, h, x);
+    check_pointer(x_scales, 4);
+    check_pointer(x_global_scale, 4);
+    rht128_requant(
         reinterpret_cast<__nv_fp4x2_storage_t*>(y),
         reinterpret_cast<__nv_fp8_e4m3*>(scales),
         reinterpret_cast<float*>(global_scale),
@@ -149,6 +198,6 @@ extern "C" const char* h3nvfp4_rht128_requant(
         reinterpret_cast<const __nv_fp8_e4m3*>(x_scales),
         reinterpret_cast<const float*>(x_global_scale),
         static_cast<long>(seed), static_cast<float>(fp4_max), static_cast<float>(fp8_max),
-        static_cast<int>(rows), static_cast<int>(cols),
+        static_cast<int>(rows), static_cast<int>(cols), device,
         reinterpret_cast<cudaStream_t>(stream)));
 }

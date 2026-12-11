@@ -102,8 +102,7 @@ def _isolated_rng(device, cpu_seed: int, cuda_seed: int):
     """Restore CPU and only the selected CUDA generator, including on exceptions."""
     device = _device(device)
     devices = [] if device.type == "cpu" else [device.index]
-    # Native code calls global randint. This lock serializes our own calls; callers
-    # must not concurrently use the same global generators from another thread.
+    # Initialization and backends without explicit seeds may use global randint.
     with _RNG_LOCK, torch.random.fork_rng(devices=devices, enabled=True):
         torch.default_generator.manual_seed(cpu_seed)
         if device.type == "cuda":
@@ -160,7 +159,8 @@ class _NativeProjection(torch.autograd.Function):
         ctx._h3_w_shape = tuple(weight.shape)
         # The native method saves its own quantized X/W and Hadamard using this
         # actual autograd context. No raw weight or ring view is stored on ctx.
-        with _isolated_rng(x.device, seeds[0], seeds[1]):
+        ctx._h3_explicit_rng = backend.mode is not None and backend.mode is getattr(backend.fn, "explicit_rng_mode", None)
+        with contextlib.nullcontext() if ctx._h3_explicit_rng else _isolated_rng(x.device, seeds[0], seeds[1]):
             result = backend.fn.forward(ctx, x, weight, backend.had, backend.mode, False, None, None, None)
         if not isinstance(result, torch.Tensor) or result.shape != (x.shape[0], weight.shape[0]):
             raise RuntimeError("Quartet-II native forward returned an incompatible shape")
@@ -179,7 +179,7 @@ class _NativeProjection(torch.autograd.Function):
         # Slice/expand backward may produce a non-contiguous gradient. This
         # explicit activation copy is required by the native RHT kernels.
         grad_output = grad_output.contiguous()
-        with _isolated_rng(ctx._h3_device, *ctx._h3_backward_seeds):
+        with contextlib.nullcontext() if ctx._h3_explicit_rng else _isolated_rng(ctx._h3_device, *ctx._h3_backward_seeds):
             result = ctx._h3_backend.fn.backward(ctx, grad_output)
         if not isinstance(result, (tuple, list)) or len(result) != 8:
             raise RuntimeError("unsupported Quartet-II native backward return signature")
@@ -376,6 +376,18 @@ class Quartet2Engine:
             raise RuntimeError("Quartet-II projection requires contiguous input and weight")
         if not isinstance(weight, nn.Parameter) or not weight.requires_grad:
             raise RuntimeError("Quartet-II projection requires a trainable original Linear weight")
+        if self.backend.native:
+            # Preflight the forward allocations and both orientations of dY
+            # before saving quantized operands for an impossible backward.
+            from .nvfp4.quant import _check_extent
+
+            m, k = x.shape
+            n = weight.shape[0]
+            _check_extent(m, k, "input")
+            _check_extent(n, k, "weight")
+            _check_extent(m, n, "gradient", transpose=False)
+            _check_extent(m, n, "gradient", transpose=True)
+            _check_extent(m, k, "requant", transpose=True)  # Both X and W transpose to K rows.
         seeds = self.seeds_for(scope[1], projection)
         return _NativeProjection.apply(x, weight, self.backend, seeds)
 

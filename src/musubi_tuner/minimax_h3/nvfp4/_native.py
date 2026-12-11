@@ -35,6 +35,9 @@ def native_call(fn, *args, **kwargs):
     with torch.cuda.device(device):
         stream = torch.cuda.current_stream(device)
         if isinstance(fn, str):
+            if fn in ("rht128_eden", "rht128_requant"):
+                # The device guard and the native launch cache must use the same ordinal.
+                kwargs["device"] = device.index
             fn = getattr(_build.get_lib(device), fn)
 
         def convert(value):

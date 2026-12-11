@@ -32,7 +32,8 @@ __global__ __launch_bounds__(32*8, 2) void rht128_eden_tma_kernel(__nv_fp4x2_sto
     int lane_id = threadIdx.x;
     int warp_id = threadIdx.y;
 
-    int start_i = warp_id + blockIdx.x * W;
+    const int64_t start_i = warp_id + static_cast<int64_t>(blockIdx.x) * W;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * W;
 
     nv_bfloat16 local_scale_max = 0.f;
 
@@ -54,13 +55,15 @@ __global__ __launch_bounds__(32*8, 2) void rht128_eden_tma_kernel(__nv_fp4x2_sto
     }
     __pipeline_commit();
     int phase = 0;
-    const int groups = rows * cols / (G * T);
+    const int64_t groups = static_cast<int64_t>(rows) * cols / (G * T);
 
-    auto ldgsts = [&](int i, int phase) {
+    auto ldgsts = [&](int64_t i, int phase) {
+        // Never narrow a speculative prefetch beyond the signed TMA range.
+        if (i >= groups) return my_barrier[phase].arrive();
         if (threadIdx.x == 0) {
             if constexpr (Transpose) {
-                const int col = (i * T) % cols;
-                const int row = (i * T) / cols * G;
+                const int32_t col = static_cast<int32_t>((i * T) % cols);
+                const int32_t row = static_cast<int32_t>((i * T) / cols * G);
                 // Initiate bulk tensor copy.
                 int32_t tensor_coords[2] = { col, row };
                 ptx::cp_async_bulk_tensor(
@@ -75,7 +78,7 @@ __global__ __launch_bounds__(32*8, 2) void rht128_eden_tma_kernel(__nv_fp4x2_sto
                   );
             } else {
                 // Initiate bulk tensor copy.
-                int32_t tensor_coords[3] = { 0, 16*i,  0};
+                int32_t tensor_coords[3] = {0, static_cast<int32_t>(i * T), 0};
                 ptx::cp_async_bulk_tensor(
     #if defined(__NVCC__) and (__CUDACC_VER_MAJOR__ >= 13 or (__CUDACC_VER_MAJOR__ == 12 and __CUDACC_VER_MINOR__ >= 9))
                   ptx::space_shared,
@@ -97,7 +100,7 @@ __global__ __launch_bounds__(32*8, 2) void rht128_eden_tma_kernel(__nv_fp4x2_sto
     };
 
     auto wait_token = ldgsts(start_i, 0);
-    auto next_token = ldgsts(start_i + W * gridDim.x, 1);
+    auto next_token = ldgsts(start_i + stride, 1);
     __pipeline_wait_prior(0);   //  wait for H to be loaded
     __syncthreads();
 
@@ -108,13 +111,13 @@ __global__ __launch_bounds__(32*8, 2) void rht128_eden_tma_kernel(__nv_fp4x2_sto
         b_frags[k] = load_fragment_b_swizzle(lane_id, h_smem + k * T * T);
     }
 
-    for (int i = start_i; i < groups; i += W * gridDim.x) {
+    for (int64_t i = start_i; i < groups; i += stride) {
         my_barrier[phase].wait(std::move(wait_token));
 
         ldsm_128x16<Transpose>(a_frags, a_smem + phase * T*G*W);
 
         wait_token = std::move(next_token);
-        next_token = ldgsts(i + 2 * W * gridDim.x, phase);
+        next_token = ldgsts(i + 2 * stride, phase);
         phase = (phase + 1) % 2;
 
         // now generate all tile-wise products
@@ -142,29 +145,25 @@ template<bool Transpose>
 void rht128_eden_launcher(
     __nv_fp4x2_storage_t* y, __nv_fp8_e4m3* scales_fp8, float* global_scale_ptr,
     nv_bfloat16* scratch_scales, unsigned* max_scale, const nv_bfloat16* h, const nv_bfloat16* x,
-    long seed, float fp4_max, float fp8_max, int M, int N, cudaStream_t stream)
+    long seed, float fp4_max, float fp8_max, int M, int N, int device, cudaStream_t stream)
 {
     if (N % 128 != 0) throw std::runtime_error("rht128_tma: N must be divisible by 128");
     if (M % 128 != 0) throw std::runtime_error("rht128_tma: M must be divisible by 128");
 
-    int blocks, device;
-    int smem = 8 * 16 * 128 * 2 * sizeof(nv_bfloat16);
-    CUDA_CHECK(cudaGetDevice(&device));
-    CUDA_CHECK(cudaFuncSetAttribute(rht128_eden_tma_kernel<Transpose>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, rht128_eden_tma_kernel<Transpose>, 32*8, smem));
-    int sms;
-    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    static RhtLaunchCache cache;
+    constexpr int smem = 8 * 16 * 128 * 2 * sizeof(nv_bfloat16);
+    const int blocks = cache.grid_size(device, rht128_eden_tma_kernel<Transpose>, 32*8, smem);
     CUDA_CHECK(cudaMemsetAsync(max_scale, 0, sizeof(unsigned), stream));
     auto tmap = Transpose ? create_xT_tensor_map(x, M, N) : create_x_tensor_map(x, M, N);
-    rht128_eden_tma_kernel<Transpose><<<sms * blocks, dim3(32, 8), smem, stream>>>(y, scratch_scales, max_scale, h, tmap, M, N, 1.f / fp4_max);
+    rht128_eden_tma_kernel<Transpose><<<blocks, dim3(32, 8), smem, stream>>>(y, scratch_scales, max_scale, h, tmap, M, N, 1.f / fp4_max);
     CUDA_CHECK(cudaGetLastError());
     launch_eden_convert_scales_kernel(scales_fp8, global_scale_ptr, scratch_scales, max_scale, seed, 1.f / fp8_max, Transpose ? N : M, Transpose ? M / 16 : N / 16, stream);
 }
 
 void transform_rht128_eden(__nv_fp4x2_storage_t* y, __nv_fp8_e4m3* scales_fp8, float* global_scale_ptr,
     nv_bfloat16* scratch_scales, unsigned* max_scale, const nv_bfloat16* h, const nv_bfloat16* x,
-    long seed, float fp4_max, float fp8_max, int M, int N, bool transpose, cudaStream_t stream)
+    long seed, float fp4_max, float fp8_max, int M, int N, bool transpose, int device, cudaStream_t stream)
 {
-    if (transpose) rht128_eden_launcher<true>(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, seed, fp4_max, fp8_max, M, N, stream);
-    else rht128_eden_launcher<false>(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, seed, fp4_max, fp8_max, M, N, stream);
+    if (transpose) rht128_eden_launcher<true>(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, seed, fp4_max, fp8_max, M, N, device, stream);
+    else rht128_eden_launcher<false>(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, seed, fp4_max, fp8_max, M, N, device, stream);
 }

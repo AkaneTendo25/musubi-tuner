@@ -38,7 +38,23 @@ def _bad(op: str, detail: str) -> RuntimeError:
     return RuntimeError(f"h3 nvfp4 {op}: {detail}")
 
 
-def _check_meta(value, name, op, *, dtype=None, dims=None, esize=None):
+def _check_alignment(value, alignment, name, op):
+    if value.data_ptr() % alignment:
+        raise ValueError(f"h3 nvfp4 {op}: {name} must be {alignment}-byte aligned")
+
+
+def _aligned_input(value, alignment, name, op):
+    """Keep contiguous aligned inputs zero-copy. contiguous() alone preserves sliced storage offsets."""
+    if value.data_ptr() % alignment == 0:
+        return value
+    aligned = torch.empty_like(value, memory_format=torch.contiguous_format)
+    _check_alignment(aligned, alignment, name, op)
+    if value.is_cuda:
+        value.record_stream(torch.cuda.current_stream(value.device))
+    return aligned.copy_(value)
+
+
+def _check_meta(value, name, op, *, dtype=None, dims=None, esize=None, alignment=None):
     if not isinstance(value, torch.Tensor):
         raise TypeError(f"h3 nvfp4 {op}: {name} must be a torch.Tensor")
     if dtype is not None and value.dtype != dtype:
@@ -49,6 +65,21 @@ def _check_meta(value, name, op, *, dtype=None, dims=None, esize=None):
         raise _bad(op, f"{name} must be an 8-bit type, got {value.dtype}")
     if not value.is_contiguous():
         raise _bad(op, f"{name} must be contiguous")
+    if alignment is not None:
+        _check_alignment(value, alignment, name, op)
+
+
+def _check_extent(rows, cols, op, *, transpose=None):
+    if not (0 < rows < 2**31 and 0 < cols < 2**31):
+        raise _bad(op, "dimensions must be positive int32 values")
+    if transpose is None:
+        if rows * cols // (8 * 256) >= 2**31:
+            raise _bad(op, "quantization exceeds CUDA grid.x limit")
+    else:
+        if not transpose and rows * cols // 128 > 2**31:
+            raise _bad(op, "flattened TMA dimension exceeds signed coordinate range")
+        if (cols if transpose else rows) // 64 > 65535:
+            raise _bad(op, "scale conversion exceeds CUDA grid.y limit")
 
 
 def _check_cuda(pairs, op):
@@ -60,14 +91,15 @@ def _check_cuda(pairs, op):
 def _check_quant_layout(op, o, s, t, x, amax):
     """Validation of four_six_fp4_binding / rtn_fp4_binding / eden_fp4_binding."""
     _check_meta(x, "x", op, dtype=torch.bfloat16, dims=2)
-    _check_meta(o, "o", op, dims=2, esize=1)
+    _check_meta(o, "o", op, dims=2, esize=1, alignment=4)
     _check_meta(s, "s", op, esize=1)
-    _check_meta(t, "t", op, dtype=torch.float32, dims=0)
+    _check_meta(t, "t", op, dtype=torch.float32, dims=0, alignment=4)
     _check_meta(amax, "amax", op, dtype=torch.float32)
     if amax.numel() == 0:
         raise _bad(op, "amax must contain at least one value")
     if x.shape[0] % 128 != 0 or x.shape[1] % 128 != 0:
         raise _bad(op, "x rows and cols must be divisible by 128")
+    _check_extent(*x.shape, op)
     if o.shape[0] != x.shape[0] or o.numel() * 2 != x.numel():
         raise _bad(op, f"o must pack ({x.shape[0]}, {x.shape[1] // 2}) fp4 values, got {tuple(o.shape)}")
     if s.numel() * 16 != x.numel():
@@ -75,6 +107,16 @@ def _check_quant_layout(op, o, s, t, x, amax):
     if t.data_ptr() == amax.data_ptr():
         raise _bad(op, "t must not alias amax")
     _check_cuda((("x", x), ("o", o), ("s", s), ("t", t), ("amax", amax)), op)
+    return _aligned_input(x, 16, "x", op), _aligned_input(amax, 4, "amax", op)
+
+
+def _check_rht_outputs(o, s, t, scratch, max_scale, op):
+    """Caller-owned buffers cannot be copied. FP4/FP8 stores use int2, scratch loads int4."""
+    _check_meta(o, "o", op, dtype=torch.uint8, dims=2, alignment=8)
+    _check_meta(s, "s", op, dims=2, esize=1, alignment=8)
+    _check_meta(t, "t", op, dtype=torch.float32, dims=0, alignment=4)
+    _check_meta(scratch, "scratch_scales", op, dtype=torch.bfloat16, dims=1, alignment=16)
+    _check_meta(max_scale, "scratch_max", op, dtype=torch.uint32, dims=0, alignment=4)
 
 
 def _check_rht_eden_layout(o, s, t, scratch, max_scale, h, x, transpose):
@@ -82,13 +124,10 @@ def _check_rht_eden_layout(o, s, t, scratch, max_scale, h, x, transpose):
     op = "rht128_eden"
     _check_meta(x, "x", op, dtype=torch.bfloat16, dims=2)
     _check_meta(h, "h", op, dtype=torch.bfloat16)
-    _check_meta(o, "o", op, dtype=torch.uint8, dims=2)
-    _check_meta(s, "s", op, dims=2, esize=1)
-    _check_meta(t, "t", op, dtype=torch.float32, dims=0)
-    _check_meta(scratch, "scratch_scales", op, dtype=torch.bfloat16, dims=1)
-    _check_meta(max_scale, "scratch_max", op, dtype=torch.uint32, dims=0)
+    _check_rht_outputs(o, s, t, scratch, max_scale, op)
     if x.shape[0] % 128 != 0 or x.shape[1] % 128 != 0:
         raise _bad(op, "x rows and cols must be divisible by 128")
+    _check_extent(*x.shape, op, transpose=transpose)
     if h.numel() != 16 * 16 * 8:
         raise _bad(op, f"h must hold the 16x128 hadamard slice, got {h.numel()} elements")
     if transpose:
@@ -102,6 +141,7 @@ def _check_rht_eden_layout(o, s, t, scratch, max_scale, h, x, transpose):
     if scratch.numel() != x.numel() // 16:
         raise _bad(op, f"scratch_scales must hold {x.numel() // 16} elements, got {scratch.numel()}")
     _check_cuda((("x", x), ("h", h), ("o", o), ("s", s), ("t", t), ("scratch_scales", scratch), ("scratch_max", max_scale)), op)
+    return _aligned_input(h, 16, "h", op), _aligned_input(x, 16, "x", op)
 
 
 def _check_rht_requant_layout(o, s, t, scratch, max_scale, h, x, x_scales, x_tensor_scale):
@@ -109,15 +149,12 @@ def _check_rht_requant_layout(o, s, t, scratch, max_scale, h, x, x_scales, x_ten
     op = "rht128_requant"
     _check_meta(x, "x", op, dtype=torch.uint8, dims=2)
     _check_meta(h, "h", op, dtype=torch.bfloat16)
-    _check_meta(o, "o", op, dtype=torch.uint8, dims=2)
-    _check_meta(s, "s", op, dims=2, esize=1)
-    _check_meta(t, "t", op, dtype=torch.float32, dims=0)
+    _check_rht_outputs(o, s, t, scratch, max_scale, op)
     _check_meta(x_scales, "x_group_scales", op, dims=2, esize=1)
     _check_meta(x_tensor_scale, "x_tensor_scale", op, dtype=torch.float32, dims=0)
-    _check_meta(scratch, "scratch_scales", op, dtype=torch.bfloat16, dims=1)
-    _check_meta(max_scale, "scratch_max", op, dtype=torch.uint32, dims=0)
     if x.shape[0] % 128 != 0 or x.shape[1] % 64 != 0:
         raise _bad(op, "x rows must be divisible by 128 and packed cols by 64")
+    _check_extent(x.shape[0], x.shape[1] * 2, op, transpose=True)
     if h.numel() != 16 * 16 * 8:
         raise _bad(op, f"h must hold the 16x128 hadamard slice, got {h.numel()} elements")
     if tuple(o.shape) != (x.shape[1] * 2, x.shape[0] // 2):
@@ -141,6 +178,12 @@ def _check_rht_requant_layout(o, s, t, scratch, max_scale, h, x, x_scales, x_ten
             ("scratch_max", max_scale),
         ),
         op,
+    )
+    return (
+        _aligned_input(h, 16, "h", op),
+        _aligned_input(x, 16, "x", op),
+        _aligned_input(x_scales, 4, "x_group_scales", op),
+        _aligned_input(x_tensor_scale, 4, "x_tensor_scale", op),
     )
 
 
@@ -173,7 +216,7 @@ def _resolve_seed(seed, op):
 def _four_six_fp4_op(
     o: torch.Tensor, s: torch.Tensor, t: torch.Tensor, x: torch.Tensor, amax: torch.Tensor, scale_override: float
 ) -> None:
-    _check_quant_layout("four_six", o, s, t, x, amax)
+    x, amax = _check_quant_layout("four_six", o, s, t, x, amax)
     native_call("four_six_fp4", o, s.view(torch.uint8), t, x.detach(), amax, scale_override, x.shape[0], x.shape[1])
 
 
@@ -181,7 +224,7 @@ def _four_six_fp4_op(
 def _rtn_fp4_op(
     o: torch.Tensor, s: torch.Tensor, t: torch.Tensor, x: torch.Tensor, amax: torch.Tensor, scale_override: float
 ) -> None:
-    _check_quant_layout("rtn", o, s, t, x, amax)
+    x, amax = _check_quant_layout("rtn", o, s, t, x, amax)
     native_call("rtn_fp4", o, s.view(torch.uint8), t, x.detach(), amax, scale_override, x.shape[0], x.shape[1])
 
 
@@ -189,7 +232,7 @@ def _rtn_fp4_op(
 def _eden_fp4_op(
     o: torch.Tensor, s: torch.Tensor, t: torch.Tensor, x: torch.Tensor, amax: torch.Tensor, scale_override: float, seed: int
 ) -> None:
-    _check_quant_layout("eden", o, s, t, x, amax)
+    x, amax = _check_quant_layout("eden", o, s, t, x, amax)
     native_call("eden_fp4", o, s.view(torch.uint8), t, x.detach(), amax, scale_override, seed, x.shape[0], x.shape[1])
 
 
@@ -207,7 +250,7 @@ def _transform_rht128_eden(
     fp8_max: float,
     transpose: bool,
 ) -> None:
-    _check_rht_eden_layout(o, s, t, scratch_scales, scratch_max, h, x, transpose)
+    h, x = _check_rht_eden_layout(o, s, t, scratch_scales, scratch_max, h, x, transpose)
     native_call(
         "rht128_eden",
         o,
@@ -241,7 +284,9 @@ def _rht128_requant(
     fp4_max: float,
     fp8_max: float,
 ) -> None:
-    _check_rht_requant_layout(o, s, t, scratch_scales, scratch_max, h, x, x_group_scales, x_tensor_scale)
+    h, x, x_group_scales, x_tensor_scale = _check_rht_requant_layout(
+        o, s, t, scratch_scales, scratch_max, h, x, x_group_scales, x_tensor_scale
+    )
     native_call(
         "rht128_requant",
         o,
@@ -271,6 +316,7 @@ class NVFP4QuantMode(Enum):
 
 
 def quant_fp4(x, *, scale_override: float, amax: torch.Tensor = None, mode=NVFP4QuantMode.RNE, seed=None) -> NVFP4Quant:
+    """Copy misaligned read-only inputs (16-byte x, 4-byte amax) before vector loads."""
     q = torch.empty((x.shape[0], x.shape[1] // 2), device=x.device, dtype=torch.uint8)
     s = torch.empty((x.shape[0], x.shape[1] // 16), device=x.device, dtype=torch.float8_e4m3fn)
     assert x.dtype == torch.bfloat16
@@ -313,6 +359,9 @@ def rht128_quant_eden(
     """
     Transforms tensor `x` using `h` as `x h^t`, and converts the result to nvfp4.
 
+    Misaligned x/h inputs are copied to 16-byte boundaries. Preallocated out and
+    group_scales require 8-byte alignment, scratch_scales 16 bytes, and scalars 4 bytes.
+
     :param out: Target tensor to place the fp4 values. Will be allocated if not provided
     :param group_scales: Target tensor to place the fp8 group scales. Will be allocated if not provided
     :param tensor_scale: Target scalar to place the fp32 tensor scale. Will be allocated if not provided
@@ -346,12 +395,12 @@ def rht128_quant_eden(
     if out is None:
         out = torch.empty((rows, cols // 2), dtype=torch.uint8, device=x.device)
     else:
-        out = out.reshape(-1, out.shape[-1])
+        out = out.view(-1, out.shape[-1])
 
     if group_scales is None:
         group_scales = torch.empty((rows, cols // 16), device=x.device, dtype=torch.float8_e4m3fn)
     else:
-        group_scales = group_scales.reshape(-1, group_scales.shape[-1])
+        group_scales = group_scales.view(-1, group_scales.shape[-1])
 
     if tensor_scale is None:
         tensor_scale = torch.empty((), device=x.device, dtype=torch.float32)
@@ -411,6 +460,10 @@ def rht128_requant(
     :param seed: seed to use for deterministic stochastic rounding (int or CPU int64 scalar tensor).
     :param scale_override: Modulate the scaling factor to use when converting to fp4.
     :return: (out, group_scales, tensor_scale)
+
+    Misaligned inputs are copied (16 bytes for x/h, 4 for input scales).
+    Preallocated out and group_scales require 8-byte alignment, scratch_scales
+    16 bytes, and scalars 4 bytes.
     """
     seed = _resolve_seed(seed, "rht128_requant")
 
@@ -439,12 +492,12 @@ def rht128_requant(
     if out is None:
         out = torch.empty((rows, cols // 2), dtype=torch.uint8, device=x.device)
     else:
-        out = out.reshape(-1, out.shape[-1])
+        out = out.view(-1, out.shape[-1])
 
     if group_scales is None:
         group_scales = torch.empty((rows, cols // 16), device=x.device, dtype=torch.float8_e4m3fn)
     else:
-        group_scales = group_scales.reshape(-1, group_scales.shape[-1])
+        group_scales = group_scales.view(-1, group_scales.shape[-1])
 
     if tensor_scale is None:
         tensor_scale = torch.empty((), device=x.device, dtype=torch.float32)

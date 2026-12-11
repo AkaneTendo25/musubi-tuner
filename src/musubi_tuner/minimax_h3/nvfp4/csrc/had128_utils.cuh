@@ -7,6 +7,9 @@
 
 
 #include <cmath>
+#include <cstdint>
+#include <mutex>
+#include <vector>
 
 #include <cuda_fp4.h>
 #include <cuda_bf16.h>
@@ -15,12 +18,43 @@
 #include "vec.cuh"
 #include "utils.cuh"
 
+// Each launcher specialization owns a separate instance. Only cache invariant
+// launch properties; the tensor map embeds the current input address.
+class RhtLaunchCache {
+    struct Config {
+        std::once_flag initialized;
+        int sm_count = 0;
+        int max_blocks_per_sm = 0;
+    };
+    static int device_count() {
+        int count;
+        CUDA_CHECK(cudaGetDeviceCount(&count));
+        return count;
+    }
+    std::vector<Config> devices;
+
+public:
+    RhtLaunchCache() : devices(device_count()) {}
+
+    template<typename Kernel>
+    int grid_size(int device, Kernel kernel, int threads, int smem) {
+        auto& config = devices.at(device);
+        std::call_once(config.initialized, [&] {
+            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&config.max_blocks_per_sm, kernel, threads, smem));
+            CUDA_CHECK(cudaDeviceGetAttribute(&config.sm_count, cudaDevAttrMultiProcessorCount, device));
+            if (config.max_blocks_per_sm <= 0) throw std::runtime_error("RHT128 kernel has zero occupancy");
+        });
+        return config.sm_count * config.max_blocks_per_sm;
+    }
+};
 
 inline CUtensorMap create_x_tensor_map(const nv_bfloat16* src, int M, int N) {
     CUtensorMap tensor_map{};
     // rank is the number of dimensions of the array.
     constexpr uint32_t rank = 3;
-    uint64_t size[rank] = {64, M*N/128u, 2};
+    // The ABI bounds the flattened dimension for signed TMA coordinates.
+    uint64_t size[rank] = {64, static_cast<uint64_t>(M) * N / 128, 2};
     // The stride is the number of bytes to traverse from the first element of one
     // row to the next. It must be a multiple of 16.
     uint64_t stride[rank - 1] = {128 * sizeof(nv_bfloat16), 64 * sizeof(nv_bfloat16)};
@@ -65,10 +99,10 @@ inline CUtensorMap create_xT_tensor_map(const nv_bfloat16* src, int M, int N) {
     CUtensorMap tensor_map{};
     // rank is the number of dimensions of the array.
     constexpr uint32_t rank = 2;
-    uint64_t size[rank] = {(unsigned)N, (unsigned)M};
+    uint64_t size[rank] = {static_cast<uint64_t>(N), static_cast<uint64_t>(M)};
     // The stride is the number of bytes to traverse from the first element of one
     // row to the next. It must be a multiple of 16.
-    uint64_t stride[rank - 1] = {N * sizeof(nv_bfloat16)};
+    uint64_t stride[rank - 1] = {static_cast<uint64_t>(N) * sizeof(nv_bfloat16)};
     // The box_size is the size of the shared memory buffer that is used as the
     // destination of a TMA transfer.
     uint32_t box_size[rank] = {16, 128};
@@ -111,10 +145,10 @@ inline CUtensorMap create_xT_fp4_tensor_map(const __nv_fp4x2_storage_t* src, int
     CUtensorMap tensor_map{};
     // rank is the number of dimensions of the array.
     constexpr uint32_t rank = 2;
-    uint64_t size[rank] = {(unsigned)N / 2, (unsigned)M};
+    uint64_t size[rank] = {static_cast<uint64_t>(N) / 2, static_cast<uint64_t>(M)};
     // The stride is the number of bytes to traverse from the first element of one
     // row to the next. It must be a multiple of 16.
-    uint64_t stride[rank - 1] = {N / 2u};
+    uint64_t stride[rank - 1] = {static_cast<uint64_t>(N) / 2};
     // The box_size is the size of the shared memory buffer that is used as the
     // destination of a TMA transfer.
     uint32_t box_size[rank] = {32, 128};
@@ -156,7 +190,7 @@ template<bool Transpose>
 __device__ __forceinline__ void eden_rounding(
     __nv_fp4x2_storage_t* y, nv_bfloat16* scales, nv_bfloat16& local_scale_max,
     const m16_n16_k32_c_fragment<float> (&tile_prods)[8],
-    int i, int rows, int cols, float inv_fp4_max)
+    int64_t i, int rows, int cols, float inv_fp4_max)
 {
     constexpr int T = 16;
     constexpr int G = 128;
@@ -215,17 +249,16 @@ __device__ __forceinline__ void eden_rounding(
 
             int t4 = lane_id % 4;
             int r4 = lane_id / 4;
+            int64_t offset;
             if constexpr (Transpose) {
-                const int col = (i * T) % cols;
-                const int row = (i * T) / cols * G;
-                __nv_fp4x2_storage_t* y_base = y + (col + r4  + 8 * k) * rows/2 + row/2;
-                converted.store(y_base + 8 * t4 + 32 * g);
-                scales[(col + r4 + k * 8) * rows / 16 + row / 16 + t4 + 4 * g] = static_cast<nv_bfloat16>(fixed_scale);
+                const int64_t col = (i * T) % cols;
+                const int64_t row = (i * T) / cols * G;
+                offset = (col + r4 + 8 * k) * rows + row;
             } else {
-                __nv_fp4x2_storage_t* y_base = y + (i * T + 8*k + r4) * G / 2;
-                converted.store(y_base + 8 * t4 + 32 * g);
-                scales[(i * T + r4 + k * 8) * G / 16 + t4 + 4 * g] = static_cast<nv_bfloat16>(fixed_scale);
+                offset = (i * T + 8 * k + r4) * G;
             }
+            converted.store(y + offset / 2 + 8 * t4 + 32 * g);
+            scales[offset / 16 + t4 + 4 * g] = static_cast<nv_bfloat16>(fixed_scale);
             local_scale_max = fmaxf(local_scale_max, fixed_scale);
         }
     }

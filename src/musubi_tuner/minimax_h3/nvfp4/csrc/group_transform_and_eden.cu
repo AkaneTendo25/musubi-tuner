@@ -224,8 +224,8 @@ __global__ void eden_convert_scales_kernel(__nv_fp8_e4m3* scales_fp8, float* glo
     }
     float factor = global_scale != 0 ? reciprocal_approximate_ftz(global_scale) : 0.f;
     bf16x8 src_scales[2];
-    src_scales[0] = bf16x8::load(scales_bf16 + col + row * cols);
-    src_scales[1] = bf16x8::load(scales_bf16 + col + (row+32) * cols);
+    src_scales[0] = bf16x8::load(scales_bf16 + col + static_cast<int64_t>(row) * cols);
+    src_scales[1] = bf16x8::load(scales_bf16 + col + static_cast<int64_t>(row + 32) * cols);
     fp8x8 dst_scales;
     fp32x8 pre_sr[2];
     for (int g = 0; g < 2; ++g) {

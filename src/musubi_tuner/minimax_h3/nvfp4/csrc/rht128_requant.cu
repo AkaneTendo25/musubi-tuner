@@ -68,9 +68,9 @@ __device__ __forceinline__ void eden_rounding_tp(
 
             int t4 = lane_id % 4;
             int r4 = lane_id / 4;
-            __nv_fp4x2_storage_t* y_base = y + (col + r4  + 8 * k) * rows/2 + row/2;
-            converted.store(y_base + 8 * t4 + 32 * g);
-            scales[(col + r4 + k * 8) * rows / 16 + row / 16 + t4 + 4 * g] = static_cast<nv_bfloat16>(fixed_scale);
+            const int64_t offset = static_cast<int64_t>(col + r4 + 8 * k) * rows + row;
+            converted.store(y + offset / 2 + 8 * t4 + 32 * g);
+            scales[offset / 16 + t4 + 4 * g] = static_cast<nv_bfloat16>(fixed_scale);
             local_scale_max = fmaxf(local_scale_max, fixed_scale);
         }
     }
@@ -94,8 +94,8 @@ __global__ __launch_bounds__(NUM_WARPS*32, 1) void rht128_requant_kernel(
     int lane_id = threadIdx.x;
     int warp_id = threadIdx.y;
 
-    int start_i = 4*(warp_id + blockIdx.x * W);
-    StridedIterator<int> iter(start_i * T, 4*W * gridDim.x * T, cols);
+    const int64_t start_i = (static_cast<int64_t>(blockIdx.x) * W + warp_id) * 4;
+    StridedIterator<int64_t> iter(start_i * T, static_cast<int64_t>(gridDim.x) * 4 * W * T, cols);
 
     __shared__ nv_bfloat16 h_smem[G * T];
     extern __shared__ AlignedSmem dynamic_smem[];
@@ -121,13 +121,13 @@ __global__ __launch_bounds__(NUM_WARPS*32, 1) void rht128_requant_kernel(
     float global_scale = *x_global_scale;
 
     auto ldgsts = [&]() {
-        const int col = iter.get<1>();
-        const int row = iter.get<0>() * G;
+        const int col = static_cast<int>(iter.get<1>());
+        const int64_t row = iter.get<0>() * G;
 
         barrier::arrival_token token;
-        if (threadIdx.x == 0) {
+        if (threadIdx.x == 0 && row < rows) {
             // Initiate bulk tensor copy.
-            int32_t tensor_coords[2] = { col / 2, row };
+            int32_t tensor_coords[2] = {col / 2, static_cast<int32_t>(row)};
             ptx::cp_async_bulk_tensor(
 #if defined(__NVCC__) and (__CUDACC_VER_MAJOR__ >= 13 or (__CUDACC_VER_MAJOR__ == 12 and __CUDACC_VER_MINOR__ >= 9))
               ptx::space_shared,
@@ -157,7 +157,7 @@ __global__ __launch_bounds__(NUM_WARPS*32, 1) void rht128_requant_kernel(
 
             #pragma unroll
             for (int k = threadIdx.x % 2; k < T_PER_G; k += 2) {
-                int scale_idx = calc_idx(k);
+                const int64_t scale_idx = calc_idx(k);
                 __pipeline_memcpy_async(scales_fp8 + 4*(s_row + k * T), x_scales + scale_idx, 4);
             }
         }
@@ -209,8 +209,8 @@ __global__ __launch_bounds__(NUM_WARPS*32, 1) void rht128_requant_kernel(
         }
 
         __syncwarp();  // everyone has finished loading the data and we can reuse smem
-        int row = iter.get<0>() * G;
-        int col = iter.get<1>();
+        const int row = static_cast<int>(iter.get<0>() * G);
+        const int col = static_cast<int>(iter.get<1>());
         iter.advance();
         wait_token = ldgsts();
 
@@ -266,26 +266,19 @@ void rht128_requant_launcher(
     __nv_fp4x2_storage_t* y, __nv_fp8_e4m3* scales_fp8, float* global_scale_ptr,
     nv_bfloat16* scratch_scales, unsigned* max_scale, const nv_bfloat16* h,
     const __nv_fp4x2_storage_t* x, const __nv_fp8_e4m3* x_scales, const float* x_global_scale,
-    long seed, float fp4_max, float fp8_max, int M, int N, cudaStream_t stream)
+    long seed, float fp4_max, float fp8_max, int M, int N, int device, cudaStream_t stream)
 {
     if (N % 128 != 0) throw std::runtime_error("rht128_requant: N must be divisible by 128");
     if (M % 128 != 0) throw std::runtime_error("rht128_requant: M must be divisible by 128");
 
-    int blocks, device;
-    int smem = NUM_WARPS * 16 * 128 * 2;
-    smem += NUM_WARPS * 16 * 128 * 2;
-    smem += NUM_WARPS * 128 * 4;
-    CUDA_CHECK(cudaGetDevice(&device));
-
-    CUDA_CHECK(cudaFuncSetAttribute(rht128_requant_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, rht128_requant_kernel, 32*NUM_WARPS, smem));
-    int sms;
-    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    static RhtLaunchCache cache;
+    constexpr int smem = NUM_WARPS * 16 * 128 * 4 + NUM_WARPS * 128 * 4;
+    const int blocks = cache.grid_size(device, rht128_requant_kernel, 32*NUM_WARPS, smem);
     CUDA_CHECK(cudaMemsetAsync(max_scale, 0, sizeof(unsigned), stream));
 
     auto tmap = create_xT_fp4_tensor_map(x, M, N);
 
-    rht128_requant_kernel<<<sms * blocks, dim3(32, NUM_WARPS), smem, stream>>>(
+    rht128_requant_kernel<<<blocks, dim3(32, NUM_WARPS), smem, stream>>>(
         y, scratch_scales, max_scale, h, tmap, x_scales, x_global_scale, M, N, 1.f / fp4_max);
     CUDA_CHECK(cudaGetLastError());
     launch_eden_convert_scales_kernel(scales_fp8, global_scale_ptr, scratch_scales, max_scale, seed, 1.f / fp8_max, N, M/16, stream);
@@ -295,8 +288,8 @@ void rht128_requant(
     __nv_fp4x2_storage_t* y, __nv_fp8_e4m3* scales_fp8, float* global_scale_ptr,
     nv_bfloat16* scratch_scales, unsigned* max_scale, const nv_bfloat16* h,
     const __nv_fp4x2_storage_t* x, const __nv_fp8_e4m3* x_scales, const float* x_global_scale,
-    long seed, float fp4_max, float fp8_max, int M, int N, cudaStream_t stream)
+    long seed, float fp4_max, float fp8_max, int M, int N, int device, cudaStream_t stream)
 {
-    rht128_requant_launcher(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, x_scales, x_global_scale, seed, fp4_max, fp8_max, M, N, stream);
+    rht128_requant_launcher(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, x_scales, x_global_scale, seed, fp4_max, fp8_max, M, N, device, stream);
 }
 

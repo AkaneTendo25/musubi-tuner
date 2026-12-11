@@ -7,6 +7,7 @@
 #include <cuda_fp4.h>
 #include <stdexcept>
 #include <cstdint>
+#include <cmath>
 
 #include "vec.cuh"
 #include "utils.cuh"
@@ -17,14 +18,21 @@ using fp4x8 = GenericVector<unsigned char, 4>;
 
 struct QuantResult {
     fp4x8 bits;
-    float scale;
     __nv_fp8_e4m3 fp8s;
 };
+
+__device__ __forceinline__ QuantResult invalid_quant() {
+    __nv_fp8_e4m3 marker;
+    marker.__x = 0x7f;  // E4M3FN NaN, even when conversion would saturate infinity.
+    return QuantResult{fp4x8::zeros(), marker};
+}
 
 __device__ __forceinline__ QuantResult quantize(float abs_max, float inv_val_max, float scale, bf16x8& x) {
     float s_group = abs_max * inv_val_max;
     float inv_scale = reciprocal_approximate_ftz(scale);
-    __nv_fp8_e4m3 s_as_fp8 = static_cast<__nv_fp8_e4m3>(s_group * inv_scale);
+    const float candidate_scale = s_group * inv_scale;
+    if (!isfinite(candidate_scale)) return invalid_quant();
+    __nv_fp8_e4m3 s_as_fp8 = static_cast<__nv_fp8_e4m3>(candidate_scale);
     float s_round_fp8 = static_cast<float>(s_as_fp8);
     if (s_round_fp8 == 0) s_round_fp8 = 1.f;
 
@@ -38,7 +46,7 @@ __device__ __forceinline__ QuantResult quantize(float abs_max, float inv_val_max
         result[k/2] = bits;
     }
 
-    return QuantResult{result, s_round_fp8, s_as_fp8};
+    return QuantResult{result, s_as_fp8};
 }
 
 __forceinline__ __device__ float quant_error(bf16x8 x, const QuantResult& q, float scale) {
@@ -77,13 +85,13 @@ struct get_candidate_helper<> {
 };
 
 template<float... Candidates>
-__global__ void four_six_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, int nvecs, int cols) {
+__global__ void four_six_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, int64_t nvecs, int cols) {
     constexpr int NumCandidates = sizeof...(Candidates);
     float global_abs_max = *amax_ptr;
-    int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    const int64_t idx = threadIdx.x + static_cast<int64_t>(blockIdx.x) * blockDim.x;
     if(idx >= nvecs) return;
 
-    bf16x8 x = bf16x8::load(x_ptr + 8 * idx);
+    bf16x8 x = bf16x8::load(x_ptr + idx * 8);
 
     constexpr float inv_scales_max = NumCandidates > 1 ? 1.f / 256.f : 1.f / 448.f;
     constexpr float one_over_six = 1.f / 6.f;
@@ -99,21 +107,26 @@ __global__ void four_six_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale
     nv_bfloat16 other_abs_max = __shfl_xor_sync(0xffffffff, local_abs_max, 1);
     float full_abs_max = static_cast<float>(__hmax(local_abs_max, other_abs_max));
 
-    // six
+    // Both lanes must participate in every error shuffle. A non-finite
+    // input (including NaN ignored by max) poisons the paired squared error.
     QuantResult results[NumCandidates];
     float scores[NumCandidates];
-    float best = INFINITY;
-    QuantResult res;
     for (int i = 0; i < NumCandidates; ++i) {
         float inv_val = get_candidate_helper<Candidates...>::get_inv(i);
         results[i] = quantize(full_abs_max, inv_val * scale_override, scale, x);
         scores[i] = quant_error(x, results[i], scale);
-        if (scores[i] < best) {
+    }
+    QuantResult res = results[0];
+    float best = scores[0];
+    for (int i = 1; i < NumCandidates; ++i) {
+        if (isfinite(scores[i]) && (!isfinite(best) || scores[i] < best)) {
             best = scores[i];
             res = results[i];
         }
     }
-    res.bits.store(reinterpret_cast<unsigned char*>(y_ptr) + 4 * idx);
+    if (!isfinite(global_abs_max) || !isfinite(scale) || !isfinite(full_abs_max) || !isfinite(best))
+        res = invalid_quant();
+    res.bits.store(reinterpret_cast<unsigned char*>(y_ptr) + idx * 4);
     if (idx % 2 == 0) {
         int col = (idx / 2) % cols;
         int row = (idx / 2) / cols;
@@ -124,7 +137,7 @@ __global__ void four_six_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale
 
 void four_six_fp4(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, long rows, long cols, cudaStream_t stream) {
     if (cols % 128 != 0) throw std::runtime_error("four_six_fp4: cols must be divisible by 128");
-    int n_vecs = rows * cols / 8;
+    const int64_t n_vecs = static_cast<int64_t>(rows) * cols / 8;
     int block_size = 256;
     int n_blocks = (n_vecs + block_size - 1) / block_size;
     four_six_fp4_kernel<6.f, 4.f><<<n_blocks, block_size, 0, stream>>>(y_ptr, scale_ptr, global_scale_ptr, x_ptr, amax_ptr, scale_override, n_vecs, cols / 16);
@@ -133,7 +146,7 @@ void four_six_fp4(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* globa
 
 void rtn_fp4(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, long rows, long cols, cudaStream_t stream) {
     if (cols % 128 != 0) throw std::runtime_error("rtn_fp4: cols must be divisible by 128");
-    int n_vecs = (rows * cols) / 8;
+    const int64_t n_vecs = static_cast<int64_t>(rows) * cols / 8;
     int block_size = 256;
     int n_blocks = (n_vecs + block_size - 1) / block_size;
     four_six_fp4_kernel<6.f><<<n_blocks, block_size, 0, stream>>>(y_ptr, scale_ptr, global_scale_ptr, x_ptr, amax_ptr, scale_override, n_vecs, cols / 16);

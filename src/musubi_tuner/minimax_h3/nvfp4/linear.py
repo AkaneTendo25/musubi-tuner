@@ -37,8 +37,11 @@ def nvtx_annotate(name: str, color: str = "green"):
     return contextlib.nullcontext()
 
 
-def rerotate_hadamard(hadamard_matrix):
-    signs = torch.randint(0, 2, (hadamard_matrix.size(0),), device=hadamard_matrix.device, dtype=hadamard_matrix.dtype) * 2 - 1
+def rerotate_hadamard(hadamard_matrix, *, generator=None):
+    bits = torch.randint(
+        0, 2, (hadamard_matrix.size(0),), device=hadamard_matrix.device, dtype=hadamard_matrix.dtype, generator=generator
+    )
+    signs = bits * 2 - 1
     return hadamard_matrix * signs[None, :]  # NOTE: rerotate along last dim, inner dim for TN GEMM
 
 
@@ -154,6 +157,9 @@ def abs_max(x):
 
 class Quartet_II_fn(torch.autograd.Function):
     group_size = 16
+    # H3 can skip global RNG isolation for this deterministic forward and
+    # provide its backward CPU/CUDA seed pair on the shared autograd context.
+    explicit_rng_mode = NVFP4QuantMode.FOUR_SIX
 
     # @torch.compile(dynamic=False)
     @staticmethod
@@ -229,8 +235,19 @@ class Quartet_II_fn(torch.autograd.Function):
         if autocast_enabled:
             grad_output = grad_output.to(torch.bfloat16)
 
-        # Re-randomize the rotation
-        had = rerotate_hadamard(had)
+        # Preserve the standalone API's global draws when called without H3.
+        seeds = getattr(ctx, "_h3_backward_seeds", None)
+        rotation = None
+        e_seed = wt_seed = et_seed = xt_seed = None
+        if seeds is not None:
+            cpu_seed, cuda_seed = seeds
+            rotation = torch.Generator(device=had.device).manual_seed(cuda_seed)
+            cpu = torch.Generator(device="cpu").manual_seed(cpu_seed)
+            # Same four uint32 draws, in EW then EtX order, as _resolve_seed(None).
+            e_seed, wt_seed, et_seed, xt_seed = torch.randint(
+                0, 2**32, (4,), dtype=torch.int64, device="cpu", generator=cpu
+            ).tolist()
+        had = rerotate_hadamard(had, generator=rotation)
         flat_grad_output = grad_output.reshape(-1, grad_output.shape[-1])
 
         if ctx.disable_backward_quant:
@@ -243,10 +260,15 @@ class Quartet_II_fn(torch.autograd.Function):
         # EW
         with nvtx_annotate("Quant", color="yellow"):
             e_ht_fp4, e_ht_ms, e_ht_ts = rht128_quant_eden(
-                x=flat_grad_output, h=had[:16, :], scale_override=backward_scale_override, scratch_amax=ctx.scratch_amax
+                x=flat_grad_output,
+                h=had[:16, :],
+                scale_override=backward_scale_override,
+                scratch_amax=ctx.scratch_amax,
+                seed=e_seed,
             )
             wt_ht_fp4, wt_ht_ms, wt_ht_ts = rht128_requant(
                 x=wfp4,
+                seed=wt_seed,
                 x_group_scales=ws,
                 x_tensor_scale=wm,
                 h=had[:16, :],
@@ -260,6 +282,7 @@ class Quartet_II_fn(torch.autograd.Function):
         with nvtx_annotate("Quant", color="yellow"):
             et_ht_fp4, et_ht_ms, et_ht_ts = rht128_quant_eden(
                 x=flat_grad_output,
+                seed=et_seed,
                 h=had[:16, :],
                 scale_override=backward_scale_override,
                 transpose=True,
@@ -267,6 +290,7 @@ class Quartet_II_fn(torch.autograd.Function):
             )
             xt_ht_fp4, xt_ht_ms, xt_ht_ts = rht128_requant(
                 x=xfp4,
+                seed=xt_seed,
                 x_group_scales=xs,
                 x_tensor_scale=xm,
                 h=had[:16, :],

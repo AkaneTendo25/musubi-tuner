@@ -11,14 +11,14 @@
 #include "vec.cuh"
 #include "utils.cuh"
 
-__global__ void eden_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, std::uint64_t seed, int nvecs, int cols) {
+__global__ void eden_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, std::uint64_t seed, int64_t nvecs, int cols) {
     constexpr int HADAMARD_DIM = 128;
 
     using bf16x8 = GenericVector<nv_bfloat16, 8>;
     using fp32x8 = GenericVector<float, 8>;
     using fp4x8 = GenericVector<unsigned char, 4>;
     float global_abs_max = *amax_ptr;
-    int idx = threadIdx.x + blockIdx.x * blockDim.x;
+    const int64_t idx = threadIdx.x + static_cast<int64_t>(blockIdx.x) * blockDim.x;
     if(idx >= nvecs) return;
 
     float scales_max = 255.99f;
@@ -29,7 +29,7 @@ __global__ void eden_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr
     }
 
     // per-group abs-maxes
-    bf16x8 x = bf16x8::load(x_ptr + 8 * idx);
+    bf16x8 x = bf16x8::load(x_ptr + idx * 8);
     nv_bfloat16 local_abs_max = vecReduceAbsMax(x);
     // shuffle with neighbour. Can't use __reduce_max_sync because that doesn't allow partial reductions
     nv_bfloat16 other_abs_max = __shfl_xor_sync(0xffffffff, local_abs_max, 1);
@@ -84,13 +84,13 @@ __global__ void eden_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr
         scale_ptr[tgt] = sr;
     }
 
-    result.store(reinterpret_cast<unsigned char*>(y_ptr) + 4 * idx);
+    result.store(reinterpret_cast<unsigned char*>(y_ptr) + idx * 4);
 }
 
 void eden_fp4(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, long seed, long rows, long cols, cudaStream_t stream) {
     if (cols % 128 != 0) throw std::runtime_error("eden_fp4: cols must be divisible by 128");
     if (rows % 128 != 0) throw std::runtime_error("eden_fp4: rows must be divisible by 128");
-    int n_vecs = (rows * cols) / 8;
+    const int64_t n_vecs = static_cast<int64_t>(rows) * cols / 8;
     int block_size = 256;
     int n_blocks = (n_vecs + block_size - 1) / block_size;
     eden_fp4_kernel<<<n_blocks, block_size, 0, stream>>>(y_ptr, scale_ptr, global_scale_ptr, x_ptr, amax_ptr, scale_override, seed, n_vecs, cols / 16);
