@@ -23,11 +23,26 @@ except ImportError:  # pragma: no cover - depends on the runtime
 _LOGGED = False
 
 
+def _needs_int64_index(*tensors: torch.Tensor) -> bool:
+    """Cover both dense results and the furthest reachable element of each input view."""
+    for tensor in tensors:
+        if tensor.numel() >= 2**31:
+            return True
+        if not tensor.is_contiguous():
+            # The pointer already includes storage_offset. Multiple strides can add up to overflow.
+            if sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())) >= 2**31:
+                return True
+    return False
+
+
 if HAS_TRITON:
 
     @triton.jit
-    def _swiglu_fwd(projected, output, elements, width: tl.constexpr, block: tl.constexpr):
-        offsets = tl.program_id(0) * block + tl.arange(0, block)
+    def _swiglu_fwd(projected, output, elements, width: tl.constexpr, block: tl.constexpr, USE_INT64_INDEX: tl.constexpr):
+        pid = tl.program_id(0)
+        if USE_INT64_INDEX:
+            pid = pid.to(tl.int64)
+        offsets = pid * block + tl.arange(0, block)
         mask = offsets < elements
         rows = offsets // width
         columns = offsets - rows * width
@@ -38,8 +53,13 @@ if HAS_TRITON:
         tl.store(output + offsets, gate * sigmoid * value, mask=mask)
 
     @triton.jit
-    def _swiglu_bwd(grad_output, projected, grad_projected, elements, width: tl.constexpr, block: tl.constexpr):
-        offsets = tl.program_id(0) * block + tl.arange(0, block)
+    def _swiglu_bwd(
+        grad_output, projected, grad_projected, elements, width: tl.constexpr, block: tl.constexpr, USE_INT64_INDEX: tl.constexpr
+    ):
+        pid = tl.program_id(0)
+        if USE_INT64_INDEX:
+            pid = pid.to(tl.int64)
+        offsets = pid * block + tl.arange(0, block)
         mask = offsets < elements
         rows = offsets // width
         columns = offsets - rows * width
@@ -457,18 +477,24 @@ if HAS_TRITON:
         stride_xd,
         stride_cs,
         stride_cd,
+        stride_ss,
+        stride_sd,
         sequence,
         heads: tl.constexpr,
         dim: tl.constexpr,
         rotary_dim: tl.constexpr,
         eps: tl.constexpr,
         block: tl.constexpr,
+        USE_INT64_INDEX: tl.constexpr,
     ):
         row = tl.program_id(0)
+        offsets = tl.arange(0, block)
+        if USE_INT64_INDEX:
+            row = row.to(tl.int64)
+            offsets = offsets.to(tl.int64)
         h = row % heads
         s = (row // heads) % sequence
-        b = row // (heads * sequence)
-        offsets = tl.arange(0, block)
+        b = (row // heads) // sequence
         mask = offsets < dim
         x_base = x + b * stride_xb + s * stride_xs + h * stride_xh
         values = tl.load(x_base + offsets * stride_xd, mask=mask, other=0.0).to(tl.float32)
@@ -482,7 +508,7 @@ if HAS_TRITON:
         partner_weights = tl.load(weight + partner_offsets, mask=offsets < rotary_dim, other=0.0).to(tl.float32)
         partner = partner_values * inverse * partner_weights
         cos_values = tl.load(cos + s * stride_cs + offsets * stride_cd, mask=offsets < rotary_dim, other=1.0)
-        sin_values = tl.load(sin + s * stride_cs + offsets * stride_cd, mask=offsets < rotary_dim, other=0.0)
+        sin_values = tl.load(sin + s * stride_ss + offsets * stride_sd, mask=offsets < rotary_dim, other=0.0)
         rotated = tl.where(offsets < half, -partner, partner)
         result = tl.where(offsets < rotary_dim, normalized * cos_values + rotated * sin_values, normalized)
         tl.store(output + row * dim + offsets, result, mask=mask)
@@ -503,17 +529,23 @@ if HAS_TRITON:
         stride_xd,
         stride_cs,
         stride_cd,
+        stride_ss,
+        stride_sd,
         sequence,
         heads: tl.constexpr,
         dim: tl.constexpr,
         rotary_dim: tl.constexpr,
         block: tl.constexpr,
+        USE_INT64_INDEX: tl.constexpr,
     ):
         row = tl.program_id(0)
+        offsets = tl.arange(0, block)
+        if USE_INT64_INDEX:
+            row = row.to(tl.int64)
+            offsets = offsets.to(tl.int64)
         h = row % heads
         s = (row // heads) % sequence
-        b = row // (heads * sequence)
-        offsets = tl.arange(0, block)
+        b = (row // heads) // sequence
         mask = offsets < dim
         half = rotary_dim // 2
         partner_offsets = tl.where(offsets < half, offsets + half, offsets - half)
@@ -526,7 +558,7 @@ if HAS_TRITON:
         ).to(tl.float32)
         cos_values = tl.load(cos + s * stride_cs + offsets * stride_cd, mask=offsets < rotary_dim, other=1.0)
         partner_sin = tl.load(
-            sin + s * stride_cs + partner_offsets * stride_cd,
+            sin + s * stride_ss + partner_offsets * stride_sd,
             mask=offsets < rotary_dim,
             other=0.0,
         )
@@ -564,18 +596,24 @@ if HAS_TRITON:
         stride_d,
         stride_cs,
         stride_cd,
+        stride_ss,
+        stride_sd,
         sequence,
         heads: tl.constexpr,
         dim: tl.constexpr,
         rotary_dim: tl.constexpr,
         eps: tl.constexpr,
         block: tl.constexpr,
+        USE_INT64_INDEX: tl.constexpr,
     ):
         row = tl.program_id(0)
+        offsets = tl.arange(0, block)
+        if USE_INT64_INDEX:
+            row = row.to(tl.int64)
+            offsets = offsets.to(tl.int64)
         h = row % heads
         s = (row // heads) % sequence
-        b = row // (heads * sequence)
-        offsets = tl.arange(0, block)
+        b = (row // heads) // sequence
         mask = offsets < dim
         base = b * stride_b + s * stride_s + h * stride_h
         qv = tl.load(q + base + offsets * stride_d, mask=mask, other=0.0).to(tl.float32)
@@ -595,7 +633,7 @@ if HAS_TRITON:
         qp = qp * qi * qpw
         kp = kp * ki * kpw
         cv = tl.load(cos + s * stride_cs + offsets * stride_cd, mask=offsets < rotary_dim, other=1.0)
-        sv = tl.load(sin + s * stride_cs + offsets * stride_cd, mask=offsets < rotary_dim, other=0.0)
+        sv = tl.load(sin + s * stride_ss + offsets * stride_sd, mask=offsets < rotary_dim, other=0.0)
         qr = tl.where(offsets < half, -qp, qp)
         kr = tl.where(offsets < half, -kp, kp)
         tl.store(qo + row * dim + offsets, tl.where(offsets < rotary_dim, qn * cv + qr * sv, qn), mask=mask)
@@ -623,17 +661,23 @@ if HAS_TRITON:
         stride_d,
         stride_cs,
         stride_cd,
+        stride_ss,
+        stride_sd,
         sequence,
         heads: tl.constexpr,
         dim: tl.constexpr,
         rotary_dim: tl.constexpr,
         block: tl.constexpr,
+        USE_INT64_INDEX: tl.constexpr,
     ):
         row = tl.program_id(0)
+        offsets = tl.arange(0, block)
+        if USE_INT64_INDEX:
+            row = row.to(tl.int64)
+            offsets = offsets.to(tl.int64)
         h = row % heads
         s = (row // heads) % sequence
-        b = row // (heads * sequence)
-        offsets = tl.arange(0, block)
+        b = (row // heads) // sequence
         mask = offsets < dim
         half = rotary_dim // 2
         partner_offsets = tl.where(offsets < half, offsets + half, offsets - half)
@@ -642,7 +686,7 @@ if HAS_TRITON:
         qpg = tl.load(qgo + row * dim + partner_offsets, mask=offsets < rotary_dim, other=0.0).to(tl.float32)
         kpg = tl.load(kgo + row * dim + partner_offsets, mask=offsets < rotary_dim, other=0.0).to(tl.float32)
         cv = tl.load(cos + s * stride_cs + offsets * stride_cd, mask=offsets < rotary_dim, other=1.0)
-        psv = tl.load(sin + s * stride_cs + partner_offsets * stride_cd, mask=offsets < rotary_dim, other=0.0)
+        psv = tl.load(sin + s * stride_ss + partner_offsets * stride_sd, mask=offsets < rotary_dim, other=0.0)
         qrg = tl.where(offsets < half, qg * cv + qpg * psv, qg * cv - qpg * psv)
         krg = tl.where(offsets < half, kg * cv + kpg * psv, kg * cv - kpg * psv)
         qrg = tl.where(offsets < rotary_dim, qrg, qg)
@@ -670,7 +714,10 @@ class _FusedSwiGLU(torch.autograd.Function):
         output = torch.empty(output_shape, device=projected.device, dtype=projected.dtype)
         elements = output.numel()
         block = 256
-        _swiglu_fwd[(triton.cdiv(elements, block),)](projected, output, elements, width=width, block=block, num_warps=4)
+        ctx.use_int64_index = _needs_int64_index(projected, output)
+        _swiglu_fwd[(triton.cdiv(elements, block),)](
+            projected, output, elements, width=width, block=block, USE_INT64_INDEX=ctx.use_int64_index, num_warps=4
+        )
         ctx.save_for_backward(projected)
         return output
 
@@ -688,6 +735,7 @@ class _FusedSwiGLU(torch.autograd.Function):
             elements,
             width=width,
             block=block,
+            USE_INT64_INDEX=ctx.use_int64_index,
             num_warps=4,
         )
         return grad_projected
@@ -751,6 +799,8 @@ class _FusedRMSNormSplitRoPE(torch.autograd.Function):
         output = torch.empty(x.shape, device=x.device, dtype=x.dtype)
         inv_rms = torch.empty(batch * sequence * heads, device=x.device, dtype=torch.float32)
         block = triton.next_power_of_2(dim)
+        # Backward uses the same views and dense gradients bounded by the forward output.
+        ctx.use_int64_index = _needs_int64_index(x, cos, sin, output, inv_rms)
         _rmsnorm_split_rope_fwd[(batch * sequence * heads,)](
             x,
             weight,
@@ -760,6 +810,8 @@ class _FusedRMSNormSplitRoPE(torch.autograd.Function):
             inv_rms,
             *x.stride(),
             *cos.stride(),
+            *sin.stride(),
+            USE_INT64_INDEX=ctx.use_int64_index,
             sequence=sequence,
             heads=heads,
             dim=dim,
@@ -786,6 +838,8 @@ class _FusedRMSNormSplitRoPE(torch.autograd.Function):
             grad_x,
             *x.stride(),
             *cos.stride(),
+            *sin.stride(),
+            USE_INT64_INDEX=ctx.use_int64_index,
             sequence=sequence,
             heads=heads,
             dim=dim,
@@ -800,11 +854,13 @@ class _CombinedFusedQKRMSNormSplitRoPE(torch.autograd.Function):
     def forward(ctx, query, key, q_weight, k_weight, cos, sin, eps):
         batch, sequence, heads, dim = query.shape
         rows = batch * sequence * heads
-        query_output = torch.empty_like(query)
-        key_output = torch.empty_like(key)
+        # The kernels address outputs and gradients as row * dim, even for permuted inputs.
+        query_output = torch.empty_like(query, memory_format=torch.contiguous_format)
+        key_output = torch.empty_like(key, memory_format=torch.contiguous_format)
         query_inv_rms = torch.empty(rows, device=query.device, dtype=torch.float32)
         key_inv_rms = torch.empty_like(query_inv_rms)
         block = triton.next_power_of_2(dim)
+        ctx.use_int64_index = _needs_int64_index(query, key, cos, sin, query_output, key_output, query_inv_rms, key_inv_rms)
         _combined_qk_fwd[(rows,)](
             query,
             key,
@@ -818,6 +874,8 @@ class _CombinedFusedQKRMSNormSplitRoPE(torch.autograd.Function):
             key_inv_rms,
             *query.stride(),
             *cos.stride(),
+            *sin.stride(),
+            USE_INT64_INDEX=ctx.use_int64_index,
             sequence=sequence,
             heads=heads,
             dim=dim,
@@ -833,8 +891,8 @@ class _CombinedFusedQKRMSNormSplitRoPE(torch.autograd.Function):
     def backward(ctx, query_grad_output, key_grad_output):
         query, key, q_weight, k_weight, cos, sin, query_inv_rms, key_inv_rms = ctx.saved_tensors
         batch, sequence, heads, dim = query.shape
-        query_grad = torch.empty_like(query)
-        key_grad = torch.empty_like(key)
+        query_grad = torch.empty_like(query, memory_format=torch.contiguous_format)
+        key_grad = torch.empty_like(key, memory_format=torch.contiguous_format)
         _combined_qk_bwd[(batch * sequence * heads,)](
             query_grad_output.contiguous(),
             key_grad_output.contiguous(),
@@ -850,6 +908,8 @@ class _CombinedFusedQKRMSNormSplitRoPE(torch.autograd.Function):
             key_grad,
             *query.stride(),
             *cos.stride(),
+            *sin.stride(),
+            USE_INT64_INDEX=ctx.use_int64_index,
             sequence=sequence,
             heads=heads,
             dim=dim,
@@ -1009,6 +1069,18 @@ def _invert_block_routes(block_indices: torch.Tensor, block_weights: torch.Tenso
     )
 
 
+def _check_sparse_layout(logsumexp_log2, *tensors):
+    # LSE is indexed as a flat array. Only the outer two strides are passed for head tensors.
+    if not logsumexp_log2.is_contiguous():
+        raise ValueError("H3 block-sparse logsumexp must be contiguous")
+    if any(tensor.stride(-1) != 1 for tensor in tensors):
+        raise ValueError("H3 block-sparse head dimensions must be contiguous")
+
+
+def _sparse_grad_output(grad_output):
+    return grad_output if grad_output.stride(-1) == 1 else grad_output.contiguous()
+
+
 def _launch_reference_block_sparse_dkv(
     query,
     key,
@@ -1035,6 +1107,8 @@ def _launch_reference_block_sparse_dkv(
     num_warps,
     num_stages,
 ):
+    _check_sparse_layout(logsumexp_log2, query, key, value, output, grad_key, grad_value)
+    grad_output = _sparse_grad_output(grad_output)
     mapped_kv_rows = kv_row_indices is not None
     if kv_row_indices is None:
         kv_row_indices = kv_valid_mask
@@ -1115,6 +1189,7 @@ def _launch_reference_block_sparse_fwd(
     num_warps,
     num_stages,
 ):
+    _check_sparse_layout(logsumexp_log2, query, key, value, output)
     heads, query_sequence, head_dim = query.shape
     kv_sequence = key.shape[1]
     mapped_kv_rows = kv_row_indices is not None
@@ -1207,6 +1282,8 @@ def _launch_reference_block_sparse_dq(
     bucket_queries,
     num_warps,
 ):
+    _check_sparse_layout(logsumexp_log2, query, key, value, output, grad_query)
+    grad_output = _sparse_grad_output(grad_output)
     heads, query_sequence, head_dim = query.shape
     kv_sequence = key.shape[1]
     mapped_kv_rows = kv_row_indices is not None
@@ -1371,6 +1448,8 @@ class _ReferenceBlockSparseAttention(torch.autograd.Function):
             output,
             logsumexp_log2,
         ) = ctx.saved_tensors
+        # A sum reduction supplies an expanded scalar. Materialize it once for dQ and all dKV buckets.
+        grad_output = _sparse_grad_output(grad_output)
         _, query_sequence, head_dim = query.shape
         mapped_kv_rows = kv_row_indices if kv_row_indices.numel() else None
         kv_sequence = kv_row_indices.numel() if mapped_kv_rows is not None else key.shape[1]
