@@ -576,6 +576,49 @@ def test_cfg_consistency_fails_fast_on_missing_empty_cache_even_when_prob_skips(
         )
 
 
+@pytest.mark.parametrize("flags", [["--h3_cfg_consistency_staged"], ["--blocks_to_swap", "1"]])
+def test_fused_lora_staged_cfg_defers_updates_until_primary_backward(flags):
+    from transformers import Adafactor
+
+    transformer, network = _build_tiny_model()
+    args = create_parser().parse_args(
+        [
+            "--sdpa",
+            "--h3_cfg_consistency_weight",
+            "0.3",
+            "--fused_backward_pass",
+            "--optimizer_type",
+            "Adafactor",
+            "--max_grad_norm",
+            "0",
+            *flags,
+        ]
+    )
+    trainer = _make_trainer(args, transformer)
+    if args.blocks_to_swap:
+        trainer.blocks_to_swap = 1
+        transformer.switch_block_swap_for_inference = lambda: None
+        transformer.switch_block_swap_for_training = lambda: None
+    accelerator = _FakeAccelerator()
+    accelerator.sync_gradients = True
+    optimizer = Adafactor(network.parameters(), lr=0.01, relative_step=False, scale_parameter=False)
+    trainer._install_fused_optimizer(args, accelerator, optimizer)
+    batch, video, noise = _av_packed_batch(batch_size=1)
+    original = [p.detach().clone() for p in network.parameters()]
+    loss, metrics = trainer.process_batch(
+        args, accelerator, transformer, network, batch, video, noise, None, torch.float32, torch.float32, None, 0
+    )
+    assert metrics["h3/cfg_consistency_active"] == 1.0
+    assert any(p.grad is not None and p.grad.abs().max() > 0 for p in network.parameters())
+    assert not optimizer.state
+    for p, before in zip(network.parameters(), original, strict=True):
+        torch.testing.assert_close(p, before, rtol=0, atol=0)
+    trainer.backward_loss(accelerator, loss)
+    assert optimizer.state
+    optimizer.step()
+    assert all(state["step"] == 1 for state in optimizer.state.values())
+
+
 def test_cfg_consistency_cli_defaults_validation_and_metadata(tmp_path):
     parser = create_parser()
     args = parser.parse_args([])
@@ -596,33 +639,6 @@ def test_cfg_consistency_cli_defaults_validation_and_metadata(tmp_path):
                 "--h3_reusable_activation_offload",
             ],
             "h3_reusable_activation_offload",
-        ),
-        (
-            [
-                "--h3_cfg_consistency_weight",
-                "0.3",
-                "--h3_cfg_consistency_staged",
-                "--fused_backward_pass",
-                "--optimizer_type",
-                "Adafactor",
-                "--max_grad_norm",
-                "0",
-            ],
-            "fused_backward_pass",
-        ),
-        (
-            [
-                "--h3_cfg_consistency_weight",
-                "0.3",
-                "--blocks_to_swap",
-                "1",
-                "--fused_backward_pass",
-                "--optimizer_type",
-                "Adafactor",
-                "--max_grad_norm",
-                "0",
-            ],
-            "fused_backward_pass",
         ),
         (
             ["--h3_cfg_consistency_weight", "0.3", "--base_weights", "dummy.safetensors"],

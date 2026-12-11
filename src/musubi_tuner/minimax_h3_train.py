@@ -177,6 +177,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         return not getattr(args, "skip_final_save", False)
 
     def _validate_full_finetune_args(self, args: argparse.Namespace) -> None:
+        self._validate_fused_precision(args)
         if getattr(args, "h3_immiscible", False) and getattr(args, "h3_multi_timestep_per_clip", False):
             raise ValueError("--h3_immiscible cannot be combined with --h3_multi_timestep_per_clip")
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
@@ -603,17 +604,15 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         return super()._register_hooks_and_resume(args, accelerator, network)
 
     @staticmethod
-    def _install_fused_optimizer(args, accelerator, optimizer) -> None:
-        if not args.fused_backward_pass:
-            return
-        if accelerator.num_processes != 1:
-            raise ValueError("--fused_backward_pass requires a single process; hooks step before distributed gradient reduction")
-        # ``accelerator.prepare`` wraps the optimizer. Patching that wrapper's
-        # ``step`` bypasses AcceleratedOptimizer's gradient-accumulation guard:
-        # trainer_base calls optimizer.step() on every microstep, and the fused
-        # replacement would update early. Patch only the underlying optimizer so
-        # the wrapper retains its step/zero_grad semantics.
-        raw_optimizer = getattr(optimizer, "optimizer", optimizer)
+    def _check_multi_backward(args, route: str) -> None:
+        if getattr(args, "fused_backward_pass", False):
+            raise ValueError(
+                f"Dense H3 --fused_backward_pass requires a single backward per batch. {route} requires multiple backwards. "
+                "Use batch_size=1 without staged objectives, a single batched group, or disable fused backward."
+            )
+
+    @staticmethod
+    def _patch_fused_optimizer(args, raw_optimizer) -> None:
         if getattr(args, "h3_apollo_mini", False):
             from musubi_tuner.modules.apollo_mini import patch_apollo_mini
 
@@ -629,28 +628,6 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
 
             patch_adafactor_fused(raw_optimizer)
             logger.info("MiniMax H3 dense Adafactor uses fused per-parameter backward updates")
-
-        # Keep a dynamic proxy on the prepared wrapper. Besides making the hook
-        # agnostic to wrapping, this is the supported observation point used by
-        # diagnose_gradients.py; replacing it after installation must affect the
-        # already-registered hooks.
-        optimizer.step_param = raw_optimizer.step_param
-
-        def make_hook(parameter: torch.nn.Parameter, group_index: int):
-            def grad_hook(_tensor: torch.Tensor) -> None:
-                if not accelerator.sync_gradients:
-                    return
-                # load_state_dict replaces group dictionaries; scheduler writes
-                # must reach the group actually used for this update.
-                optimizer.step_param(parameter, raw_optimizer.param_groups[group_index])
-                parameter.grad = None
-
-            return grad_hook
-
-        for group_index, param_group in enumerate(raw_optimizer.param_groups):
-            for parameter in param_group["params"]:
-                if parameter.requires_grad:
-                    parameter.register_post_accumulate_grad_hook(make_hook(parameter, group_index))
 
     def extra_metadata(self, args: argparse.Namespace) -> dict:
         metadata = super().extra_metadata(args)

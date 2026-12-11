@@ -4663,6 +4663,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError("--h3_reamplify_scale is supported only for stock LoRA training")
 
     def handle_model_specific_args(self, args: argparse.Namespace):
+        self._validate_fused_precision(args)
         if getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4":
             raise ValueError("--h3_quartet2_backward supports nvfp4 only")
         if getattr(args, "h3_quartet2_bf16_tail", 0) != 0 and not getattr(args, "h3_quartet2_ffn", False):
@@ -5063,11 +5064,6 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     "--h3_cfg_consistency_weight cannot be combined with --h3_reusable_activation_offload: "
                     "the reusable activation offloader is not safe across multi-branch CFG-consistency forwards"
                 )
-            cfg_stages = bool(getattr(args, "h3_cfg_consistency_staged", False)) or (
-                bool(args.blocks_to_swap or 0) and not getattr(args, "block_swap_h2d_only", False)
-            )
-            if cfg_stages and getattr(args, "fused_backward_pass", False):
-                raise ValueError("--h3_cfg_consistency_weight in staged mode cannot use --fused_backward_pass")
         projection_scale = getattr(args, "h3_projection_scale", None)
         if projection_scale is not None:
             if not math.isfinite(projection_scale) or projection_scale <= 0:
@@ -5720,35 +5716,76 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._h3_profiler.start()
 
     @staticmethod
-    def _install_fused_optimizer(args, accelerator, optimizer) -> None:
-        if not getattr(args, "fused_backward_pass", False):
-            return
-        if accelerator.num_processes != 1:
-            raise ValueError("--fused_backward_pass requires a single process; hooks step before distributed gradient reduction")
+    def _validate_fused_precision(args, accelerator=None) -> None:
+        if getattr(args, "fused_backward_pass", False) and (
+            getattr(args, "mixed_precision", None) == "fp16" or getattr(accelerator, "scaler", None) is not None
+        ):
+            raise ValueError(
+                "--fused_backward_pass cannot use FP16 GradScaler because hooks run before unscaling and overflow checks. "
+                "Use --mixed_precision bf16 or disable fused backward."
+            )
+
+    @staticmethod
+    def _patch_fused_optimizer(args, raw_optimizer) -> None:
         if getattr(args, "adafactor_triton", False):
             from musubi_tuner.modules.adafactor_triton import patch_adafactor_triton
 
-            patch_adafactor_triton(optimizer)
+            patch_adafactor_triton(raw_optimizer)
             logger.info("MiniMax H3 LoRA Adafactor uses the Triton 2D BF16 fast path")
         else:
             from musubi_tuner.modules.adafactor_fused import patch_adafactor_fused
 
-            patch_adafactor_fused(optimizer)
+            patch_adafactor_fused(raw_optimizer)
             logger.info("MiniMax H3 LoRA Adafactor uses fused per-parameter backward updates")
 
-        def make_hook(parameter: torch.nn.Parameter, param_group: dict):
+    @classmethod
+    def _install_fused_optimizer(cls, args, accelerator, optimizer) -> None:
+        if not getattr(args, "fused_backward_pass", False):
+            return
+        cls._validate_fused_precision(args, accelerator)
+        if accelerator.num_processes != 1:
+            raise ValueError("--fused_backward_pass requires a single process; hooks step before distributed gradient reduction")
+        # trainer_base calls step on every microstep. Keep Accelerate's step and
+        # zero_grad gates intact, including for gradients left by earlier backwards.
+        raw_optimizer = getattr(optimizer, "optimizer", optimizer)
+        cls._patch_fused_optimizer(args, raw_optimizer)
+        accelerator._h3_final_backward = True
+        # diagnose_gradients.py replaces this proxy after hook installation.
+        optimizer.step_param = raw_optimizer.step_param
+
+        def make_hook(parameter: torch.nn.Parameter, group_index: int):
             def grad_hook(_tensor: torch.Tensor) -> None:
-                if not accelerator.sync_gradients:
+                if not accelerator.sync_gradients or not accelerator._h3_final_backward:
                     return
-                optimizer.step_param(parameter, param_group)
+                # Resume replaces group dictionaries. Resolve the live LR here.
+                optimizer.step_param(parameter, raw_optimizer.param_groups[group_index])
+                # The raw step skips cleared grads and picks up parameters that
+                # participated only in earlier backwards of this update.
                 parameter.grad = None
 
             return grad_hook
 
-        for param_group in optimizer.param_groups:
+        for group_index, param_group in enumerate(raw_optimizer.param_groups):
             for parameter in param_group["params"]:
                 if parameter.requires_grad:
-                    parameter.register_post_accumulate_grad_hook(make_hook(parameter, param_group))
+                    parameter.register_post_accumulate_grad_hook(make_hook(parameter, group_index))
+
+    @staticmethod
+    def _internal_backward(accelerator, loss, *, final=False) -> None:
+        # The hook and trainer share this accelerator, including on autograd
+        # worker threads. A live loss returned to backward_loss is always final.
+        if final or not getattr(accelerator, "_h3_final_backward", False):
+            accelerator.backward(loss)
+            return
+        accelerator._h3_final_backward = False
+        try:
+            accelerator.backward(loss)
+        finally:
+            accelerator._h3_final_backward = True
+
+    @staticmethod
+    def _check_multi_backward(args, route: str) -> None:
+        """LoRA can retain gradients until the final backward. Dense training overrides this check."""
 
     def on_post_optimizer_step(self, args, accelerator, network, transformer, sync_gradients, global_step) -> None:
         super().on_post_optimizer_step(args, accelerator, network, transformer, sync_gradients, global_step)
@@ -9134,7 +9171,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         audio_weight,
                     )
                     anchor = anchor_terms["null_anchor_term"] / window
-                    accelerator.backward(anchor * auxiliary_backward_scale)
+                    self._internal_backward(accelerator, anchor * auxiliary_backward_scale)
                     anchor_total = anchor_total + anchor.detach()
 
             with torch.random.fork_rng(devices=devices):
@@ -9199,7 +9236,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     prompt_loss = prompt_loss + floor
                     floor_numerator += (ratios.detach() * valid).sum()
                     floor_count += valid.sum()
-                accelerator.backward(prompt_loss * auxiliary_backward_scale)
+                self._internal_backward(accelerator, prompt_loss * auxiliary_backward_scale)
                 teacher_total = teacher_total + teacher_loss.detach()
                 teacher_video_total = teacher_video_total + terms["teacher_result"].video_loss.detach() / window
                 if magnitude is not None:
@@ -9863,6 +9900,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         item_metrics: list[dict[str, float]] = []
         group_plan = sorted(groups.items())
         multi_group = len(group_plan) > 1
+        if multi_group:
+            self._check_multi_backward(args, "Splitting the batch by text length")
         for group_position, (padded_to, indices) in enumerate(group_plan):
             try:
                 group_predictions = run_group(indices, padded_to)
@@ -9899,11 +9938,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if multi_group:
                 # One backward per group bounds live-graph memory exactly like
                 # the per-item loop; non-final groups skip the DDP reduction.
-                if group_position + 1 < len(group_plan) and getattr(accelerator, "num_processes", 1) > 1:
+                final_group = group_position + 1 == len(group_plan)
+                if not final_group and getattr(accelerator, "num_processes", 1) > 1:
                     with accelerator.no_sync(network if network is not None else transformer):
-                        accelerator.backward(group_loss)
+                        self._internal_backward(accelerator, group_loss)
                 else:
-                    accelerator.backward(group_loss)
+                    self._internal_backward(accelerator, group_loss, final=final_group)
         metrics = self._average_batch_metrics(item_metrics)
         metrics["h3/batched_microbatch"] = 1.0
         if multi_group:
@@ -10038,6 +10078,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if getattr(args, "h3_multi_timestep_per_clip", False):
             raise ValueError("--h3_multi_timestep_per_clip requires the native plain batched objective")
 
+        self._check_multi_backward(args, f"Serial batch_size={batch_size}")
         # The released H3 transformer accepts one shared packed layout, while
         # prompts, references and task presentations are variable-length. Run
         # each packed item independently and backpropagate its scaled loss
@@ -10080,7 +10121,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     rollout_inactive_drawn_override=inactive_drawn,
                     crepa_update_similarity_threshold=False,
                 )
-                accelerator.backward(item_loss / batch_size)
+                self._internal_backward(accelerator, item_loss / batch_size, final=index + 1 == batch_size)
             if "crepa/alignment" in metrics:
                 crepa_alignments.append(metrics["crepa/alignment"])
             losses.append(item_loss.detach())
@@ -10347,6 +10388,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         soar_points = int(getattr(args, "h3_soar_aux_points", 1))
         soar_normalizer = 1.0 + soar_weight * soar_points
         if soar_weight > 0:
+            self._check_multi_backward(args, "SOAR auxiliary supervision")
             # SOAR deliberately uses the raw prompted adapted field.  It corrects
             # toward the original clean data and does not preserve a distilled
             # guidance field, hence the plain-objective compatibility gate.
@@ -10397,7 +10439,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     audio_weight=args.h3_audio_loss_weight,
                 )
                 auxiliary_term = (soar_weight / soar_normalizer) * auxiliary_result.loss
-                accelerator.backward(auxiliary_term * auxiliary_backward_scale)
+                self._internal_backward(accelerator, auxiliary_term * auxiliary_backward_scale)
                 auxiliary_losses.append(auxiliary_result.loss.detach())
                 del auxiliary_prediction
             soar_auxiliary_loss = torch.stack(auxiliary_losses).sum()
@@ -10553,6 +10595,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             and conditioning == "prompt"
             and _two_teacher_sigma_active(args, step_video_sigma)
         )
+        dop_backward = dop_active and _dop_sigma_active(args, step_video_sigma)
+        if dop_backward or two_teacher_active:
+            self._check_multi_backward(args, "DOP" if dop_backward else "Two-teacher supervision")
         sparse_teacher_weight = float(getattr(args, "h3_sparse_teacher_loss_weight", 0.0) or 0.0)
         sparse_config = getattr(transformer, "reference_sparse_config", None)
         if sparse_teacher_weight > 0:
@@ -10643,24 +10688,41 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 ).loss
             )
 
-        auxiliary_block_swap = (
-            bool(self.blocks_to_swap)
-            and not getattr(self, "_block_swap_h2d_only", False)
-            and (
-                use_guidance
-                or repair_active
-                or repair_preservation_active
-                or preservation_active
-                or dop_active
-                or null_anchor_active
-                or two_teacher_active
-                or sparse_teacher_weight > 0
-                or field_preservation_active
-                or cfg_consistency_active
-                or projection_active
-                or getattr(args, "h3_teacher_matching", False)
-            )
+        classic_swap = bool(self.blocks_to_swap) and not getattr(self, "_block_swap_h2d_only", False)
+        auxiliary_block_swap = classic_swap and (
+            use_guidance
+            or repair_active
+            or repair_preservation_active
+            or preservation_active
+            or dop_active
+            or null_anchor_active
+            or two_teacher_active
+            or sparse_teacher_weight > 0
+            or field_preservation_active
+            or cfg_consistency_active
+            or projection_active
+            or getattr(args, "h3_teacher_matching", False)
         )
+        repair_reference_weight = float(getattr(args, "h3_repair_reference_weight", 0.0) or 0.0) if repair_active else 0.0
+        repair_null_anchor_weight = float(getattr(args, "h3_repair_null_anchor_weight", 0.0) or 0.0) if repair_active else 0.0
+        repair_student_reuses_primary = conditioning == "empty" and (
+            (repair_caption_active and repair_reference_weight > 0) or repair_null_anchor_weight > 0
+        )
+
+        # Resolve staged routes before even the first teacher forward. Retaining
+        # dense gradients between backwards would defeat fused training's memory bound.
+        staged_cfg = cfg_consistency_active and (classic_swap or bool(getattr(args, "h3_cfg_consistency_staged", False)))
+        classic_staged_rollout = rollout_active and classic_swap
+        inactive_fused = rollout_inactive and bool(getattr(args, "h3_rollout_fused_teacher", False))
+        staged_gap = rollout_inactive and not inactive_fused and inactive_mode == "teacher_gap" and classic_swap
+        if staged_cfg:
+            self._check_multi_backward(args, "Staged CFG consistency")
+        if auxiliary_block_swap and (field_preservation_active or null_anchor_active):
+            self._check_multi_backward(args, "Staged field preservation or null anchor")
+        if auxiliary_block_swap and repair_caption_active and repair_reference_weight > 0 and not repair_student_reuses_primary:
+            self._check_multi_backward(args, "Staged caption repair")
+        if classic_staged_rollout or staged_gap:
+            self._check_multi_backward(args, "Staged rollout")
         if auxiliary_block_swap:
             # Teacher branches have no backward pass. Classic block swap in
             # training mode leaves the forward prefix on CPU for its backward
@@ -10951,7 +11013,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         with self._trainable_block_swap(transformer, auxiliary_block_swap):
                             null_anchor_student = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
                             null_anchor = null_anchor_loss()
-                            accelerator.backward(null_anchor * auxiliary_backward_scale)
+                            self._internal_backward(accelerator, null_anchor * auxiliary_backward_scale)
                     null_anchor = null_anchor.detach()
                     null_anchor_student = null_anchor_reference = None
                     null_anchor_staged = True
@@ -11021,8 +11083,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 # student is asked to hold at the same state.
                 teacher_concept_prediction = teacher_forward(conditioning, True)
                 teacher_bare_prediction = teacher_forward("dop", False)
-            if dop_active and not _dop_sigma_active(args, step_video_sigma):
-                dop_active = False
+            dop_active = dop_backward
             if dop_active:
                 set_enabled = self._runtime_network_toggle(accelerator, network, "--h3_dop_loss_weight")
                 fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
@@ -11075,7 +11136,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 audio_weight=0.0 if observed == "audio" else args.h3_audio_loss_weight,
             )
             dop_term = (args.h3_dop_loss_weight / args.h3_dop_probability) * dop_preservation.loss
-            accelerator.backward(dop_term * auxiliary_backward_scale)
+            self._internal_backward(accelerator, dop_term * auxiliary_backward_scale)
             del dop_prediction
 
         if two_teacher_active:
@@ -11116,7 +11177,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 audio_weight=0.0 if observed == "audio" else args.h3_audio_loss_weight,
             ).loss
             bare_term = float(args.h3_two_teacher_loss_weight) * float(args.h3_two_teacher_bare_weight) * two_teacher_bare_loss
-            accelerator.backward(bare_term * auxiliary_backward_scale)
+            self._internal_backward(accelerator, bare_term * auxiliary_backward_scale)
             del two_teacher_bare_prediction, teacher_bare_prediction
 
         if field_preservation_active and auxiliary_block_swap:
@@ -11154,7 +11215,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 video_weight=video_weight,
                 audio_weight=audio_weight,
             )
-            accelerator.backward(float(args.h3_field_preservation_weight) * empty_partial.loss * auxiliary_backward_scale)
+            self._internal_backward(
+                accelerator, float(args.h3_field_preservation_weight) * empty_partial.loss * auxiliary_backward_scale
+            )
             field_adapted_empty = H3ModelPrediction(
                 None if field_empty_graph.video is None else field_empty_graph.video.detach(),
                 None if field_empty_graph.audio is None else field_empty_graph.audio.detach(),
@@ -11166,8 +11229,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             with torch.random.fork_rng(devices=[accelerator.device] if accelerator.device.type == "cuda" else []):
                 field_adapted_empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
 
-        cfg_use_staged = auxiliary_block_swap or bool(getattr(args, "h3_cfg_consistency_staged", False))
-        if cfg_consistency_active and cfg_use_staged:
+        if staged_cfg:
             cfg_fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
             if auxiliary_block_swap:
                 transformer.switch_block_swap_for_inference()
@@ -11198,8 +11260,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 video_weight=video_weight,
                 audio_weight=audio_weight,
             )
-            accelerator.backward(
-                (cfg_consistency_weight / cfg_consistency_prob) * cfg_empty_partial.loss * auxiliary_backward_scale
+            self._internal_backward(
+                accelerator,
+                (cfg_consistency_weight / cfg_consistency_prob) * cfg_empty_partial.loss * auxiliary_backward_scale,
             )
             cfg_adapted_empty = H3ModelPrediction(
                 None if cfg_empty_graph.video is None else cfg_empty_graph.video.detach(),
@@ -11209,12 +11272,6 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         elif cfg_consistency_active:
             with torch.random.fork_rng(devices=[accelerator.device] if accelerator.device.type == "cuda" else []):
                 cfg_adapted_empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
-
-        repair_reference_weight = float(getattr(args, "h3_repair_reference_weight", 0.0) or 0.0) if repair_active else 0.0
-        repair_null_anchor_weight = float(getattr(args, "h3_repair_null_anchor_weight", 0.0) or 0.0) if repair_active else 0.0
-        repair_student_reuses_primary = conditioning == "empty" and (
-            (repair_caption_active and repair_reference_weight > 0) or repair_null_anchor_weight > 0
-        )
 
         def repair_null_anchor_loss(student):
             return (
@@ -11271,7 +11328,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     staged_term = repair_reference_term
                     if repair_null_anchor_term is not None:
                         staged_term = staged_term + repair_null_anchor_term
-                    accelerator.backward(staged_term * auxiliary_backward_scale)
+                    self._internal_backward(accelerator, staged_term * auxiliary_backward_scale)
                 repair_reference_term = repair_reference_term.detach()
                 if repair_null_anchor_term is not None:
                     repair_null_anchor_term = repair_null_anchor_term.detach()
@@ -11351,7 +11408,6 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             )
 
         inactive_weight = float(getattr(args, "h3_rollout_inactive_weight", _ROLLOUT_INACTIVE_WEIGHT_DEFAULT))
-        inactive_block_swap = bool(self.blocks_to_swap) and not getattr(self, "_block_swap_h2d_only", False)
         inactive_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
 
         def inactive_gap_loss(prompt_prediction, empty_prediction):
@@ -11377,7 +11433,6 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 ).loss
             )
 
-        inactive_fused = rollout_inactive and bool(getattr(args, "h3_rollout_fused_teacher", False))
         fused_primary_prediction = None
         if inactive_fused:
             fused_depth_zero = self._fused_depth_zero_arms(
@@ -11394,7 +11449,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             else:
                 fused_primary_prediction, inactive_teacher = fused_depth_zero
         elif rollout_inactive:
-            if inactive_mode == "teacher_gap" and inactive_block_swap:
+            if staged_gap:
                 # Classic block swap cannot retain two live graphs while frozen
                 # forwards move the streamed blocks. Replay the primary entry for
                 # each branch, apply the empty derivative immediately, and leave
@@ -11407,7 +11462,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 with torch.random.fork_rng(devices=inactive_devices):
                     inactive_empty_graph = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
                     inactive_staged_term = inactive_gap_loss(inactive_prompt_probe, inactive_empty_graph)
-                    accelerator.backward(inactive_staged_term * auxiliary_backward_scale)
+                    self._internal_backward(accelerator, inactive_staged_term * auxiliary_backward_scale)
                 inactive_student_empty = H3ModelPrediction(
                     None if inactive_empty_graph.video is None else inactive_empty_graph.video.detach(),
                     None if inactive_empty_graph.audio is None else inactive_empty_graph.audio.detach(),
@@ -11427,7 +11482,6 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     with torch.random.fork_rng(devices=inactive_devices):
                         inactive_student_empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
 
-        classic_staged_rollout = rollout_active and inactive_block_swap
         staged_rollout = None
         primary_replay_rng = None
         if classic_staged_rollout:
