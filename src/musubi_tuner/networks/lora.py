@@ -205,7 +205,7 @@ class LoRAModule(torch.nn.Module):
             alpha = alpha.detach().float().numpy()  # without casting, bf16 causes error
         alpha = self.lora_dim if alpha is None or alpha == 0 else alpha
         self.scale = alpha / self.lora_dim
-        self.register_buffer("alpha", torch.tensor(alpha))  # for save/load
+        self.register_buffer("alpha", torch.tensor(float(alpha)))  # for save/load
 
         # same as microsoft's
         self.multiplier = multiplier
@@ -221,6 +221,12 @@ class LoRAModule(torch.nn.Module):
         self.lora_fused_bf16 = False
         # H3-only opt-in: make the unit-scale up projection an owned 2-D output.
         self.lora_owned_2d = False
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        # SDS validates its fixed alpha / sqrt(rank) scale in its own loader.
+        if prefix + "alpha" in state_dict and not hasattr(self, "sds_scale"):
+            self.scale = self.alpha.item() / self.lora_dim
 
     def _down_modules(self):
         return [self.lora_down] if self.split_dims is None else list(self.lora_down)
@@ -835,14 +841,8 @@ def create_network(
         network.sds_completed_steps = 0
         network._sds_total_steps_cached = 0
 
-    loraplus_lr_ratio = kwargs.get("loraplus_lr_ratio", None)
-    # loraplus_unet_lr_ratio = kwargs.get("loraplus_unet_lr_ratio", None)
-    # loraplus_text_encoder_lr_ratio = kwargs.get("loraplus_text_encoder_lr_ratio", None)
-    loraplus_lr_ratio = float(loraplus_lr_ratio) if loraplus_lr_ratio is not None else None
-    # loraplus_unet_lr_ratio = float(loraplus_unet_lr_ratio) if loraplus_unet_lr_ratio is not None else None
-    # loraplus_text_encoder_lr_ratio = float(loraplus_text_encoder_lr_ratio) if loraplus_text_encoder_lr_ratio is not None else None
-    if loraplus_lr_ratio is not None:  # or loraplus_unet_lr_ratio is not None or loraplus_text_encoder_lr_ratio is not None:
-        network.set_loraplus_lr_ratio(loraplus_lr_ratio)  # , loraplus_unet_lr_ratio, loraplus_text_encoder_lr_ratio)
+    if kwargs.get("loraplus_lr_ratio") is not None:
+        network.set_loraplus_lr_ratio(kwargs["loraplus_lr_ratio"])
 
     return network
 
@@ -1259,13 +1259,21 @@ class LoRANetwork(torch.nn.Module):
 
         logger.info("weights are merged")
 
-    def set_loraplus_lr_ratio(self, loraplus_lr_ratio):  # , loraplus_unet_lr_ratio, loraplus_text_encoder_lr_ratio):
-        self.loraplus_lr_ratio = loraplus_lr_ratio
+    @staticmethod
+    def _validate_loraplus_lr_ratio(value) -> float | None:
+        if value is None:
+            return None
+        ratio = float(value)
+        if not math.isfinite(ratio) or ratio <= 0:
+            raise ValueError("loraplus_lr_ratio must be finite and greater than zero")
+        return ratio
 
+    def set_loraplus_lr_ratio(self, loraplus_lr_ratio):
+        self.loraplus_lr_ratio = self._validate_loraplus_lr_ratio(loraplus_lr_ratio)
         logger.info(f"LoRA+ UNet LR Ratio: {self.loraplus_lr_ratio}")
-        # logger.info(f"LoRA+ Text Encoder LR Ratio: {self.loraplus_text_encoder_lr_ratio or self.loraplus_lr_ratio}")
 
     def prepare_optimizer_params(self, unet_lr: float = 1e-4, **kwargs):
+        ratio = self._validate_loraplus_lr_ratio(kwargs.get("loraplus_lr_ratio", self.loraplus_lr_ratio))
         self.requires_grad_(True)
 
         all_params = []
@@ -1307,7 +1315,7 @@ class LoRANetwork(torch.nn.Module):
             return params, descriptions
 
         if self.unet_loras:
-            params, descriptions = assemble_params(self.unet_loras, unet_lr, self.loraplus_lr_ratio)
+            params, descriptions = assemble_params(self.unet_loras, unet_lr, ratio)
             all_params.extend(params)
             lr_descriptions.extend(["unet" + (" " + d if d else "") for d in descriptions])
 

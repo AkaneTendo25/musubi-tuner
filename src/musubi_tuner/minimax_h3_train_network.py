@@ -2957,7 +2957,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             net_kwargs = dict(arg.split("=", 1) for arg in (args.network_args or []))
             ratio = net_kwargs.get("loraplus_lr_ratio")
             if ratio is not None:
-                network.set_loraplus_lr_ratio(float(ratio))
+                network.set_loraplus_lr_ratio(ratio)
         return network
 
     def load_trained_network_weights(self, network, path: str, network_module):
@@ -5773,8 +5773,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if parameter.requires_grad:
                     parameter.register_post_accumulate_grad_hook(make_hook(parameter, group_index))
 
-    @staticmethod
-    def _internal_backward(accelerator, loss, *, final=False) -> None:
+    def _internal_backward(self, accelerator, loss, *, final=False) -> None:
+        # Apply the same correction after auxiliary, item or group weighting.
+        loss = self._scale_backward_loss(loss)
         # The hook and trainer share this accelerator, including on autograd
         # worker threads. A live loss returned to backward_loss is always final.
         if final or not getattr(accelerator, "_h3_final_backward", False):
@@ -5796,7 +5797,6 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if successful:
             self._update_privileged_teacher_ema(args, accelerator, network, global_step)
             self._update_adapter_ema(args, accelerator, network, global_step)
-        if sync_gradients:
             self.snapshot_teacher(args, accelerator, network, transformer, global_step)
         self._step_h3_profiler(sync_gradients)
 

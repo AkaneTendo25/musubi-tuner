@@ -166,6 +166,8 @@ class DiTOutput:
 
 class NetworkTrainer:
     supports_validation = False
+    _accumulation_tail_scale = 1.0
+    skipped_optimizer_steps = 0
 
     def __init__(self):
         self.blocks_to_swap = None
@@ -1333,9 +1335,19 @@ class NetworkTrainer:
         output = self.call_dit(args, accelerator, transformer, latents, batch, noise, noisy_model_input, timesteps, network_dtype)
         return self.compute_loss(args, output, timesteps, noise_scheduler, dit_dtype, network_dtype, global_step)
 
+    @staticmethod
+    def _accumulation_scale(step: int, epoch_size: int, accumulation_steps: int) -> float:
+        # Accelerate syncs at epoch end but still divides each backward by the full count.
+        window_start = step - step % accumulation_steps
+        window_size = min(accumulation_steps, epoch_size - window_start)
+        return accumulation_steps / window_size
+
+    def _scale_backward_loss(self, loss: torch.Tensor) -> torch.Tensor:
+        return loss if self._accumulation_tail_scale == 1.0 else loss * self._accumulation_tail_scale
+
     def backward_loss(self, accelerator: Accelerator, loss: torch.Tensor) -> None:
         """Backpropagate a loss returned by :meth:`process_batch`."""
-        accelerator.backward(loss)
+        accelerator.backward(self._scale_backward_loss(loss))
 
     def skip_optimizer_step(self, args, accelerator, network, transformer, global_step: int) -> bool:
         """Return true for a measurement step that must not mutate training state."""
@@ -1354,17 +1366,30 @@ class NetworkTrainer:
         global_step: int,
         *,
         skip: bool,
-    ) -> None:
-        """Apply one optimizer update, or clear gradients for a read-only measurement step."""
+    ) -> tuple | None:
+        """Return max-norm statistics only when regularization actually ran."""
         if skip:
             optimizer.zero_grad(set_to_none=True)
-            return
-        optimizer.step()
+            return None
+        if accelerator.sync_gradients:
+            optimizer.step()
+        # AcceleratedScheduler handles accumulation bookkeeping and overflow skips.
         lr_scheduler.step()
+        if not accelerator.sync_gradients:
+            return None
         optimizer.zero_grad(set_to_none=True)
-        if sds_optimizer_step is not None and accelerator.sync_gradients and not accelerator.optimizer_step_was_skipped:
+        if accelerator.optimizer_step_was_skipped:
+            self.skipped_optimizer_steps += 1
+            return None
+        if sds_optimizer_step is not None:
             sds_optimizer_step(optimizer)
-        self.on_post_optimizer_step(args, accelerator, network, transformer, accelerator.sync_gradients, global_step)
+        norm_stats = None
+        if getattr(args, "scale_weight_norms", None):
+            norm_stats = accelerator.unwrap_model(network).apply_max_norm_regularization(
+                args.scale_weight_norms, accelerator.device
+            )
+        self.on_post_optimizer_step(args, accelerator, network, transformer, True, global_step)
+        return norm_stats
 
     def get_primary_latents(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
         """Return the tensor used by the common loop for noise/schedule setup."""
@@ -1438,10 +1463,8 @@ class NetworkTrainer:
         sync_gradients: bool,
         global_step: int,
     ) -> None:
-        """Called after optimizer.step / lr_scheduler.step / zero_grad each inner step.
+        """Called after a successful synchronized update and any max-norm regularization.
 
-        ``sync_gradients`` mirrors ``accelerator.sync_gradients`` and is True only
-        on steps where an actual optimizer update occurred (gradient accumulation aware).
         ``transformer`` is the accelerator-wrapped DiT — passed so subclasses doing
         non-network (full fine-tuning) bookkeeping or EMA on transformer weights can
         reach it without stashing a reference in ``on_train_start``.
@@ -2490,6 +2513,7 @@ class NetworkTrainer:
                 resume_rng_state = None
                 self._resume_rng_state = None
 
+            epoch_size = len(train_dataloader)
             for step, batch in enumerate(train_dataloader):
                 if steps_to_skip_in_epoch > 0:
                     steps_to_skip_in_epoch -= 1
@@ -2516,6 +2540,7 @@ class NetworkTrainer:
                 latents = self.get_primary_latents(batch)
 
                 with accelerator.accumulate(training_model):
+                    self._accumulation_tail_scale = self._accumulation_scale(step, epoch_size, args.gradient_accumulation_steps)
                     accelerator.unwrap_model(network).on_step_start()
 
                     latents = self.scale_shift_latents(latents)
@@ -2558,7 +2583,7 @@ class NetworkTrainer:
                             ]
                             accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
 
-                    self._run_optimizer_step(
+                    norm_stats = self._run_optimizer_step(
                         args,
                         accelerator,
                         network,
@@ -2570,14 +2595,7 @@ class NetworkTrainer:
                         skip=skip_optimizer_step,
                     )
 
-                if args.scale_weight_norms and not skip_optimizer_step:
-                    keys_scaled, mean_norm, maximum_norm = accelerator.unwrap_model(network).apply_max_norm_regularization(
-                        args.scale_weight_norms, accelerator.device
-                    )
-                    max_mean_logs = {"Keys Scaled": keys_scaled, "Average key norm": mean_norm}
-                else:
-                    keys_scaled, mean_norm, maximum_norm = None, None, None
-                    max_mean_logs = {}
+                keys_scaled, mean_norm, maximum_norm = norm_stats or (None, None, None)
 
                 # Checks if the accelerator has performed an optimization step behind the scenes
                 if accelerator.sync_gradients:
@@ -2703,8 +2721,8 @@ class NetworkTrainer:
                         max_epochs=num_train_epochs,
                     )
 
-                if args.scale_weight_norms and not skip_optimizer_step:
-                    progress_bar.set_postfix(**{**max_mean_logs, **logs})
+                if norm_stats is not None:
+                    progress_bar.set_postfix(**{"Keys Scaled": keys_scaled, "Average key norm": mean_norm, **logs})
 
                 if len(accelerator.trackers) > 0:
                     logs = self.generate_step_logs(

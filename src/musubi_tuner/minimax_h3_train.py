@@ -177,6 +177,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         return not getattr(args, "skip_final_save", False)
 
     def _validate_full_finetune_args(self, args: argparse.Namespace) -> None:
+        if getattr(args, "h3_adapter_ema_decay", 0.0) > 0 or getattr(args, "h3_validate_ema", False):
+            raise ValueError("--h3_adapter_ema_decay and --h3_validate_ema require LoRA adapters, unavailable in dense FFT")
         self._validate_fused_precision(args)
         if getattr(args, "h3_immiscible", False) and getattr(args, "h3_multi_timestep_per_clip", False):
             raise ValueError("--h3_immiscible cannot be combined with --h3_multi_timestep_per_clip")
