@@ -2976,6 +2976,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._rollout_bucket_pool: list[int] = []
         self._rollout_bucket_generator: torch.Generator | None = None
         self._rollout_teacher: H3RolloutTeacherCache | None = None
+        self._privileged_teacher_ema_groups = None
         self._privileged_teacher_ema_network = None
         self._privileged_teacher_ema_weights: dict[str, torch.Tensor] | None = None
         self._privileged_teacher_ema_trainable_keys: tuple[str, ...] = ()
@@ -5726,6 +5727,23 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if profiler is not None:
             profiler.abort()
 
+    @staticmethod
+    def _enable_lora_fused_bf16(network):
+        modules = [module for module in network.modules() if hasattr(module, "lora_fused_bf16")]
+        for module in modules:
+            module.lora_fused_bf16 = True
+        eligible = sum(module.fused_bf16_eligible() for module in modules if hasattr(module, "fused_bf16_eligible"))
+        logger.info("--h3_lora_fused_bf16 eligible_modules=%d total_flagged_modules=%d", eligible, len(modules))
+        if not eligible:
+            logger.warning(
+                "--h3_lora_fused_bf16 has 0%% coverage (0/%d). Requires bias-free BF16 Linear base and adapters "
+                "without dropout, splits or forward NoRA. FP32 LoRA master weights remain unchanged.",
+                len(modules),
+            )
+        if not modules:
+            raise RuntimeError("--h3_lora_fused_bf16 found no LoRA modules to fuse")
+        return eligible, len(modules)
+
     def on_train_start(self, args, accelerator, network, transformer, optimizer) -> None:
         super().on_train_start(args, accelerator, network, transformer, optimizer)
         if getattr(args, "block_swap_h2d_only", False):
@@ -5741,14 +5759,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if hasattr(module, "fused_scale_add"):
                     module.fused_scale_add = True
         if getattr(args, "h3_lora_fused_bf16", False) and isinstance(network, torch.nn.Module):
-            enabled = 0
-            for module in network.modules():
-                if hasattr(module, "lora_fused_bf16"):
-                    module.lora_fused_bf16 = True
-                    enabled += 1
-            if enabled == 0:
-                raise RuntimeError("--h3_lora_fused_bf16 found no LoRA modules to fuse")
-            logger.info("--h3_lora_fused_bf16: addmm-epilogue LoRA path enabled on %d modules", enabled)
+            self._enable_lora_fused_bf16(network)
         if getattr(args, "h3_lora_owned_2d", False):
             unwrapped_network = accelerator.unwrap_model(network)
             if getattr(unwrapped_network, "sds_enabled", False):
@@ -5874,6 +5885,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
     @staticmethod
     def _adapter_snapshot(accelerator, network) -> dict[str, torch.Tensor]:
         unwrapped = accelerator.unwrap_model(network)
+        export = getattr(unwrapped, "export_state_dict", None)
+        if callable(export):
+            # Installation and post-prepare refresh only need transient views.
+            return {key: value.detach().float() for key, value in export().items()}
         snapshot = getattr(unwrapped, "snapshot_weights", None)
         if not callable(snapshot):
             raise TypeError("--h3_teacher_ema_decay requires a stock H3 LoRA network with snapshot_weights()")
@@ -5957,11 +5972,43 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             )
         teacher.set_enabled(False)
         self._privileged_teacher_ema_network = teacher
-        self._privileged_teacher_ema_weights = weights
+        self._bind_privileged_teacher_state(weights)
         self._privileged_teacher_ema_trainable_keys = trainable_keys
         self._privileged_teacher_ema_updates = 0
         self._privileged_teacher_ema_last_step = None
 
+    def _bind_privileged_teacher_state(self, weights):
+        # state_dict returns detached views into the live FP32 teacher. Rebind
+        # after prepare/load so no cached pair points at pre-prepare storage.
+        teacher = self._privileged_teacher_ema_network
+        state = teacher.state_dict() if isinstance(teacher, torch.nn.Module) else weights
+        if self._adapter_snapshot_schema(state) != self._adapter_snapshot_schema(weights):
+            raise RuntimeError("privileged teacher EMA adapter topology changed")
+        self._privileged_teacher_ema_weights = state
+        self._privileged_teacher_ema_groups = None
+
+    def _pair_privileged_teacher(self, accelerator, network):
+        student = accelerator.unwrap_model(network)
+        groups = {}
+        paired = set()
+        for module in list(student.text_encoder_loras) + list(student.unet_loras):
+            for name, parameter in module.named_parameters():
+                if not parameter.requires_grad:
+                    continue
+                key = f"{module.lora_name}.{name}"
+                target = self._privileged_teacher_ema_weights.get(key)
+                if target is None or target.shape != parameter.shape or target.dtype != torch.float32 or key in paired:
+                    raise RuntimeError("privileged teacher EMA adapter topology changed during training")
+                paired.add(key)
+                normalize = getattr(module, "nora", "off") == "forward" and name.startswith("lora_down.")
+                targets, sources = groups.setdefault((target.device, parameter.device, parameter.dtype, normalize), ([], []))
+                targets.append(target)
+                sources.append(parameter)
+        if paired != set(self._privileged_teacher_ema_trainable_keys):
+            raise RuntimeError("privileged teacher EMA trainable tensors changed during preparation")
+        return groups
+
+    @torch.no_grad()
     def _update_privileged_teacher_ema(self, args, accelerator, network, global_step: int) -> None:
         decay = float(getattr(args, "h3_teacher_ema_decay", 0.0) or 0.0)
         if decay == 0:
@@ -5971,24 +6018,17 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         completed_step = int(global_step) + 1
         if self._privileged_teacher_ema_last_step is not None and completed_step <= self._privileged_teacher_ema_last_step:
             raise RuntimeError("privileged teacher EMA received a duplicate or non-monotonic optimizer step")
-        current = self._adapter_snapshot(accelerator, network)
-        if self._adapter_snapshot_schema(current) != self._adapter_snapshot_schema(self._privileged_teacher_ema_weights):
-            raise RuntimeError("privileged teacher EMA adapter topology changed during training")
-        trainable = set(self._privileged_teacher_ema_trainable_keys)
-        updated = {
-            key: (
-                self._privileged_teacher_ema_weights[key].mul(decay).add(current[key], alpha=1.0 - decay)
-                if key in trainable
-                else self._privileged_teacher_ema_weights[key].clone()
-            )
-            for key in current
-        }
-        info = self._privileged_teacher_ema_network.load_state_dict(updated, strict=False)
-        if info.missing_keys or info.unexpected_keys:
-            raise RuntimeError(
-                f"privileged teacher EMA topology changed: missing={info.missing_keys}, unexpected={info.unexpected_keys}"
-            )
-        self._privileged_teacher_ema_weights = updated
+        if self._privileged_teacher_ema_groups is None:
+            self._privileged_teacher_ema_groups = self._pair_privileged_teacher(accelerator, network)
+        for (device, source_device, dtype, normalize), (targets, sources) in self._privileged_teacher_ema_groups.items():
+            if normalize:
+                from musubi_tuner.networks.lora import normalize_lora_down
+
+                sources = [normalize_lora_down(source) for source in sources]
+            if dtype != torch.float32 or device != source_device:
+                sources = [source.to(device=device, dtype=torch.float32) for source in sources]
+            torch._foreach_mul_(targets, decay)
+            torch._foreach_add_(targets, sources, alpha=1.0 - decay)
         self._privileged_teacher_ema_updates += 1
         self._privileged_teacher_ema_last_step = completed_step
 
@@ -6003,7 +6043,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         info = self._privileged_teacher_ema_network.load_state_dict(current, strict=False)
         if info.missing_keys or info.unexpected_keys:
             raise RuntimeError("privileged teacher EMA cannot refresh from the prepared adapter")
-        self._privileged_teacher_ema_weights = current
+        self._bind_privileged_teacher_state(current)
         self._privileged_teacher_ema_trainable_keys = trainable_keys
         self._privileged_teacher_ema_updates = 0
         self._privileged_teacher_ema_last_step = None
@@ -6072,7 +6112,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if self._adapter_snapshot_schema(restored) != self._adapter_snapshot_schema(current):
                 raise ValueError("privileged teacher EMA shadow topology does not match the trainable adapter")
             trainable = set(self._privileged_teacher_ema_trainable_keys)
-            if any(not torch.equal(restored[key], current[key]) for key in current if key not in trainable):
+            if any(not torch.equal(restored[key], current[key].cpu()) for key in current if key not in trainable):
                 raise ValueError("privileged teacher EMA fixed adapter buffers do not match the trainable adapter")
             updates = state["successful_updates"]
             last_step = state["last_successful_step"]
@@ -6091,7 +6131,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             info = self._privileged_teacher_ema_network.load_state_dict(restored, strict=False)
             if info.missing_keys or info.unexpected_keys:
                 raise ValueError("privileged teacher EMA shadow tensors do not match the installed teacher")
-            self._privileged_teacher_ema_weights = restored
+            self._bind_privileged_teacher_state(restored)
             self._privileged_teacher_ema_updates = updates
             self._privileged_teacher_ema_last_step = last_step
             self._privileged_teacher_ema_state_loaded = True
@@ -12506,14 +12546,19 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         """Norm of the adapter's weight delta and its distance from the EMA."""
         unwrapped = accelerator.unwrap_model(network)
         modules = list(getattr(unwrapped, "unet_loras", ())) + list(getattr(unwrapped, "text_encoder_loras", ()))
+        from musubi_tuner.networks.lora import linear_lora_norm_sq
+
         metrics: dict[str, float] = {}
-        total = 0.0
+
+        if any(getattr(module, "lora_fused_bf16", False) for module in modules):
+            metrics["h3/adapter/fused_bf16_hits"] = sum(getattr(module, "lora_fused_bf16_hits", 0) for module in modules)
+        totals = torch.zeros(3, device=accelerator.device, dtype=torch.float32)
         contributed = 0
         with torch.no_grad():
             for module in modules:
                 delta_norm_sq = getattr(module, "delta_norm_sq", None)
                 if callable(delta_norm_sq):
-                    total += float(delta_norm_sq())
+                    totals[0] += delta_norm_sq()
                     contributed += 1
                     continue
                 # Unsplit Linear adapters only: the delta is up @ down (NoRA's
@@ -12522,28 +12567,28 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 # covers and is reported only when something contributed.
                 down_module = getattr(module, "lora_down", None)
                 effective = getattr(module, "effective_down_weight", None)
-                if down_module is None:
+                if down_module is None or isinstance(down_module, torch.nn.ModuleList):
                     continue
                 down = effective(down_module) if callable(effective) else getattr(down_module, "weight", None)
                 up = getattr(getattr(module, "lora_up", None), "weight", None)
                 if down is None or up is None or down.dim() != 2 or up.dim() != 2:
                     continue
-                factor = float(getattr(module, "scale", 1.0)) * float(getattr(module, "multiplier", 1.0))
-                total += float((up.float() @ down.float()).pow(2).sum()) * factor * factor
+                factor = getattr(module, "scale", 1.0) * getattr(module, "multiplier", 1.0)
+                totals[0] += linear_lora_norm_sq(up, down) * (factor * factor)
                 contributed += 1
-            if contributed:
-                metrics["h3/adapter/delta_norm"] = total**0.5
             if self._adapter_ema is not None:
-                live_sq, dist_sq = 0.0, 0.0
                 for name, parameter in self._adapter_parameters(accelerator, network):
                     shadow = self._adapter_ema.get(name)
                     if shadow is None:
                         continue
                     live = parameter.detach().float()
-                    live_sq += float(live.pow(2).sum())
-                    dist_sq += float((live - shadow).pow(2).sum())
-                if live_sq > 0:
-                    metrics["h3/adapter/ema_rel_dist"] = (dist_sq / live_sq) ** 0.5
+                    totals[1] += live.square().sum()
+                    totals[2] += (live - shadow).square().sum()
+        total, live_sq, dist_sq = totals.tolist()
+        if contributed:
+            metrics["h3/adapter/delta_norm"] = total**0.5
+        if live_sq > 0:
+            metrics["h3/adapter/ema_rel_dist"] = (dist_sq / live_sq) ** 0.5
         return metrics
 
     def call_dit(self, *args, **kwargs):

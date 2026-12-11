@@ -114,6 +114,13 @@ class _FusedLoraLinearBF16(torch.autograd.Function):
         return dx.view(ctx.x_shape), None, d_down, d_up, None
 
 
+def linear_lora_norm_sq(up: torch.Tensor, down: torch.Tensor) -> torch.Tensor:
+    """Frobenius norm squared via rank-sized Gram matrices, even under autocast."""
+    with torch.autocast(device_type=up.device.type, enabled=False):
+        up, down = up.float(), down.float()
+        return ((up.T @ up) * (down @ down.T)).sum().clamp_min(0)
+
+
 class LoRAModule(torch.nn.Module):
     """
     replaces forward method of the original Linear, instead of replacing the original Linear module.
@@ -202,7 +209,7 @@ class LoRAModule(torch.nn.Module):
                     down.weight.copy_(normalize_lora_down(down.weight))
 
         if type(alpha) == torch.Tensor:
-            alpha = alpha.detach().float().numpy()  # without casting, bf16 causes error
+            alpha = alpha.detach().float().cpu().numpy()  # without casting, bf16 causes error
         alpha = self.lora_dim if alpha is None or alpha == 0 else alpha
         self.scale = alpha / self.lora_dim
         self.register_buffer("alpha", torch.tensor(float(alpha)))  # for save/load
@@ -219,6 +226,7 @@ class LoRAModule(torch.nn.Module):
         self.fused_scale_add = False
         # Opt in to the addmm-epilogue fused bf16 path (--h3_lora_fused_bf16).
         self.lora_fused_bf16 = False
+        self.lora_fused_bf16_hits = 0
         # H3-only opt-in: make the unit-scale up projection an owned 2-D output.
         self.lora_owned_2d = False
 
@@ -362,6 +370,29 @@ class LoRAModule(torch.nn.Module):
         with _profile_scope("h3.lora"):
             return self._lora_forward(x)
 
+    def fused_bf16_eligible(self):
+        """Static storage and layout checks. Input and execution mode are checked at dispatch."""
+        base_module = getattr(getattr(self, "org_forward", None), "__self__", None)
+        return (
+            not getattr(base_module, "_convrot_lora_fused", False)
+            and self.split_dims is None
+            and self.dropout is None
+            and self.rank_dropout is None
+            and self.module_dropout is None
+            and self.nora != "forward"
+            and isinstance(base_module, torch.nn.Linear)
+            and base_module.bias is None
+            and self.lora_down.bias is None
+            and self.lora_up.bias is None
+            and base_module.weight.dtype == torch.bfloat16
+            and self.lora_down.weight.dtype == torch.bfloat16
+            and self.lora_up.weight.dtype == torch.bfloat16
+            and all(
+                layer.weight.layout == torch.strided and layer.weight.ndim == 2
+                for layer in (base_module, self.lora_down, self.lora_up)
+            )
+        )
+
     def _lora_forward(self, x):
         base_module = getattr(self.org_forward, "__self__", None)
         if (
@@ -384,26 +415,17 @@ class LoRAModule(torch.nn.Module):
                 )
         if (
             self.lora_fused_bf16
-            and self.split_dims is None
-            and self.dropout is None
-            and self.rank_dropout is None
-            and self.module_dropout is None
-            and self.nora != "forward"
-            and isinstance(base_module, torch.nn.Linear)
-            and base_module.bias is None
-            and self.lora_down.bias is None
-            and self.lora_up.bias is None
+            and not torch.compiler.is_compiling()
             and x.is_cuda
             and x.dtype == torch.bfloat16
-            and base_module.weight.dtype == torch.bfloat16
-            and self.lora_down.weight.dtype == torch.bfloat16
-            and self.lora_up.weight.dtype == torch.bfloat16
-            and not torch.compiler.is_compiling()
+            and self.fused_bf16_eligible()
         ):
             with _profile_scope("h3.lora.fused"):
-                return _FusedLoraLinearBF16.apply(
+                result = _FusedLoraLinearBF16.apply(
                     x, base_module, self.lora_down.weight, self.lora_up.weight, self.multiplier * self.scale
                 )
+                self.lora_fused_bf16_hits += 1
+                return result
         with _profile_scope("h3.lora.base"):
             org_forwarded = self.org_forward(x)
 
@@ -1399,7 +1421,7 @@ class LoRANetwork(torch.nn.Module):
         upkeys = []
         alphakeys = []
         norms = []
-        keys_scaled = 0
+        clipped = []
 
         state_dict = self.state_dict()
 
@@ -1429,37 +1451,37 @@ class LoRANetwork(torch.nn.Module):
         for i in range(len(downkeys)):
             down = state_dict[downkeys[i]].to(device)
             up = state_dict[upkeys[i]].to(device)
-            alpha = state_dict[alphakeys[i]].to(device)
+            alpha = state_dict[alphakeys[i]].to(device).reshape(())
             dim = down.shape[0]
-            scale = alpha / dim
+            scale = alpha.float() / dim
             normalised = lora_names[i] in nora_forward
             if normalised:
                 down = normalize_lora_down(down)
 
-            if up.shape[2:] == (1, 1) and down.shape[2:] == (1, 1):
-                updown = (up.squeeze(2).squeeze(2) @ down.squeeze(2).squeeze(2)).unsqueeze(2).unsqueeze(3)
-            elif up.shape[2:] == (3, 3) or down.shape[2:] == (3, 3):
-                updown = torch.nn.functional.conv2d(down.permute(1, 0, 2, 3), up).permute(1, 0, 2, 3)
+            if up.ndim == down.ndim == 2 and downkeys[i].endswith(".lora_down.weight"):
+                raw_norm = linear_lora_norm_sq(up, down).sqrt() * scale.abs()
             else:
-                updown = up @ down
-
-            updown *= scale
-
-            norm = updown.norm().clamp(min=max_norm_value / 2)
-            desired = torch.clamp(norm, max=max_norm_value)
-            ratio = desired.cpu() / norm.cpu()
-            sqrt_ratio = ratio**0.5
-            if ratio != 1:
-                keys_scaled += 1
-                if normalised:
-                    state_dict[upkeys[i]] *= ratio
+                if up.shape[2:] == (1, 1) and down.shape[2:] == (1, 1):
+                    updown = up.squeeze(2).squeeze(2) @ down.squeeze(2).squeeze(2)
+                elif up.shape[2:] == (3, 3) or down.shape[2:] == (3, 3):
+                    updown = torch.nn.functional.conv2d(down.permute(1, 0, 2, 3), up).permute(1, 0, 2, 3)
                 else:
-                    state_dict[upkeys[i]] *= sqrt_ratio
-                    state_dict[downkeys[i]] *= sqrt_ratio
-            scalednorm = updown.norm() * ratio
-            norms.append(scalednorm.item())
+                    updown = up @ down
+                updown *= scale
+                raw_norm = updown.norm()
 
-        return keys_scaled, sum(norms) / len(norms), max(norms)
+            norm = raw_norm.clamp(min=max_norm_value / 2)
+            ratio = norm.clamp(max=max_norm_value) / norm
+            factor = ratio if normalised else ratio.sqrt()
+            state_dict[upkeys[i]].mul_(factor.to(state_dict[upkeys[i]].device))
+            if not normalised:
+                state_dict[downkeys[i]].mul_(factor.to(state_dict[downkeys[i]].device))
+            clipped.append(ratio != 1)
+            norms.append(raw_norm * ratio)
+
+        values = torch.stack(norms).float()
+        count, mean, maximum = torch.stack((torch.stack(clipped).sum(), values.mean(), values.max())).tolist()
+        return int(count), mean, maximum
 
 
 def create_arch_network_from_weights(

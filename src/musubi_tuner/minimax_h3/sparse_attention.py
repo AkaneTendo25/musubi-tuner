@@ -316,6 +316,9 @@ def _triton_hybrid_reference_attention(
         block_rows=block_size,
         kv_valid_mask=kv_valid,
         _kv_row_indices=kv_row_indices,
+        # argsort over the logical blocks and arange over physical segments
+        # guarantee bounds without re-reading CUDA maxima at launch.
+        _validated_routes=True,
     )[:, : layout.reference_rows]
     sparse_reference = sparse_reference.unsqueeze(0)
 

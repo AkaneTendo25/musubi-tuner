@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import weakref
 
 import torch
+from torch.utils.weak import WeakTensorKeyDictionary
 
 from musubi_tuner.minimax_h3.perf_telemetry import record_fallback
 
@@ -970,6 +972,35 @@ def try_fused_qk_norm_rope(
     )
 
 
+def indexed_adaln_fallback_reason(x, weight, shift, scale, indices) -> str | None:
+    """Shared eligibility check without recording a fallback during dispatch selection."""
+    is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)
+    if is_compiling():
+        return "compiling"
+    if not HAS_TRITON:
+        return "no_triton"
+    if x.device.type != "cuda":
+        return "non_cuda"
+    if x.dtype not in (torch.float16, torch.bfloat16) or any(t.dtype != x.dtype for t in (weight, shift, scale)):
+        return "dtype"
+    if x.ndim != 3 or not x.is_contiguous():
+        return "layout"
+    hidden = x.shape[-1]
+    if hidden <= 0 or hidden > 8192:
+        return "shape"
+    if weight.shape != (hidden,) or shift.ndim != 2 or scale.shape != shift.shape or shift.shape[1] != hidden:
+        return "shape"
+    if indices.ndim != 1 or indices.shape[0] != x.shape[1] or indices.dtype not in (torch.int32, torch.int64):
+        return "indices"
+    if any(t.device != x.device for t in (weight, shift, scale, indices)):
+        return "device_mismatch"
+    if any(t.requires_grad for t in (weight, shift, scale)):
+        return "requires_grad"
+    if not weight.is_contiguous() or not indices.is_contiguous() or shift.stride(1) != 1 or scale.stride(1) != 1:
+        return "stride"
+    return None
+
+
 def try_fused_indexed_adaln_rmsnorm(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -979,39 +1010,11 @@ def try_fused_indexed_adaln_rmsnorm(
     eps: float,
 ) -> torch.Tensor | None:
     """Fuse RMSNorm with token-indexed AdaLN modulation for frozen H3 bases."""
-    is_compiling = getattr(getattr(torch, "compiler", None), "is_compiling", lambda: False)
-    if is_compiling():
-        return None
-    if not HAS_TRITON:
-        record_fallback("indexed_adaln_rmsnorm", "no_triton", unexpected=x.device.type == "cuda")
-        return None
-    if x.device.type != "cuda":
-        record_fallback("indexed_adaln_rmsnorm", "non_cuda")
-        return None
-    if x.dtype not in (torch.float16, torch.bfloat16) or any(t.dtype != x.dtype for t in (weight, shift, scale)):
-        record_fallback("indexed_adaln_rmsnorm", "dtype", unexpected=True)
-        return None
-    if x.ndim != 3 or not x.is_contiguous():
-        record_fallback("indexed_adaln_rmsnorm", "layout", unexpected=True)
-        return None
-    hidden = x.shape[-1]
-    if hidden <= 0 or hidden > 8192:
-        record_fallback("indexed_adaln_rmsnorm", "shape", unexpected=True)
-        return None
-    if weight.shape != (hidden,) or shift.ndim != 2 or scale.shape != shift.shape or shift.shape[1] != hidden:
-        record_fallback("indexed_adaln_rmsnorm", "shape", unexpected=True)
-        return None
-    if indices.ndim != 1 or indices.shape[0] != x.shape[1] or indices.dtype not in (torch.int32, torch.int64):
-        record_fallback("indexed_adaln_rmsnorm", "indices", unexpected=True)
-        return None
-    if any(t.device != x.device for t in (weight, shift, scale, indices)):
-        record_fallback("indexed_adaln_rmsnorm", "device_mismatch", unexpected=True)
-        return None
-    if any(t.requires_grad for t in (weight, shift, scale)):
-        record_fallback("indexed_adaln_rmsnorm", "requires_grad")
-        return None
-    if not weight.is_contiguous() or not indices.is_contiguous() or shift.stride(1) != 1 or scale.stride(1) != 1:
-        record_fallback("indexed_adaln_rmsnorm", "stride", unexpected=True)
+    reason = indexed_adaln_fallback_reason(x, weight, shift, scale, indices)
+    if reason is not None:
+        if reason != "compiling":
+            unexpected = x.is_cuda and reason not in ("non_cuda", "requires_grad")
+            record_fallback("indexed_adaln_rmsnorm", reason, unexpected=unexpected)
         return None
     return _FusedIndexedAdaLNRMSNorm.apply(x, weight, shift, scale, indices, eps)
 
@@ -1042,20 +1045,21 @@ def try_fused_swiglu(projected: torch.Tensor) -> torch.Tensor | None:
 def _invert_block_routes(block_indices: torch.Tensor, block_weights: torch.Tensor, kv_blocks: int):
     """Build a compact key-major route table for conflict-free dK/dV."""
     heads, query_blocks, _ = block_indices.shape
-    head_ids = torch.arange(heads, device=block_indices.device)[:, None, None].expand_as(block_indices)
-    query_ids = torch.arange(query_blocks, device=block_indices.device)[None, :, None].expand_as(block_indices)
-    valid = block_indices >= 0
-    keys = block_indices[valid].long()
-    linear_keys = head_ids[valid].long() * kv_blocks + keys
+    head_ids, query_ids, slots = (block_indices >= 0).nonzero(as_tuple=True)
+    keys = block_indices[head_ids, query_ids, slots].long()
+    linear_keys = head_ids * kv_blocks + keys
     order = linear_keys.argsort(stable=True)
     linear_keys = linear_keys[order]
-    sorted_queries = query_ids[valid][order].to(torch.int32)
-    sorted_weights = block_weights[valid][order]
+    sorted_queries = query_ids[order].to(torch.int32)
+    sorted_weights = block_weights[head_ids, query_ids, slots][order]
     active, counts = torch.unique_consecutive(linear_keys, return_counts=True)
-    max_incoming = int(counts.max().item())
+    maximum = int(counts.max().item()) if counts.numel() else 0
+    max_incoming = max(16, 1 << (maximum - 1).bit_length())
     starts = counts.cumsum(0) - counts
-    ranks = torch.arange(linear_keys.numel(), device=block_indices.device) - torch.repeat_interleave(starts, counts)
-    rows = torch.repeat_interleave(torch.arange(active.numel(), device=block_indices.device), counts)
+    rows = torch.repeat_interleave(
+        torch.arange(active.numel(), device=block_indices.device), counts, output_size=linear_keys.numel()
+    )
+    ranks = torch.arange(linear_keys.numel(), device=block_indices.device) - starts[rows]
     incoming_queries = torch.full((active.numel(), max_incoming), -1, device=block_indices.device, dtype=torch.int32)
     incoming_weights = torch.zeros((active.numel(), max_incoming), device=block_weights.device, dtype=block_weights.dtype)
     incoming_queries[rows, ranks] = sorted_queries
@@ -1150,27 +1154,62 @@ def _launch_reference_block_sparse_dkv(
     )
 
 
+def _bucket_rows(counts, width):
+    lower, upper = 0, 16
+    while lower < width:
+        rows = ((counts > lower) & (counts <= upper)).nonzero(as_tuple=True)[0]
+        if rows.numel():
+            yield rows, upper
+        lower, upper = upper, upper * 2
+
+
 def _route_count_buckets(block_indices: torch.Tensor):
-    """Yield compact head/query route tables grouped by rounded loop width."""
-    _, query_blocks, _ = block_indices.shape
-    counts = (block_indices >= 0).sum(dim=-1).flatten()
-    maximum = int(counts.max().item())
+    """The constexpr width is also the physical row stride, including padding."""
+    _, query_blocks, width = block_indices.shape
+    if not width:
+        return
+    # Public callers may place masked slots before a valid route. Keep the
+    # whole prefix through the last valid slot, even in that case.
+    positions = torch.arange(1, width + 1, device=block_indices.device, dtype=torch.int32)
+    counts = torch.where(block_indices >= 0, positions, 0).amax(dim=-1).flatten()
     flattened = block_indices.flatten(0, 1)
-    limit = 16
-    lower = 0
-    while lower < maximum:
-        upper = min(limit, maximum)
-        in_bucket = (counts > lower) & (counts <= upper)
-        if bool(in_bucket.any()):
-            rows = in_bucket.nonzero(as_tuple=False).flatten()
-            yield (
-                (rows // query_blocks).to(torch.int32),
-                (rows % query_blocks).to(torch.int32),
-                flattened[rows, :upper].contiguous(),
-                upper,
-            )
-        lower = upper
-        limit *= 2
+    for rows, upper in _bucket_rows(counts, width):
+        indices = flattened[rows, :upper]
+        if upper > width:
+            indices = torch.nn.functional.pad(indices, (0, upper - width), value=-1)
+        yield (rows // query_blocks).int(), (rows % query_blocks).int(), indices.contiguous(), upper
+
+
+class _SparseRoutes:
+    """Reuse compact tables only for the same, unmodified route tensors."""
+
+    _cache = WeakTensorKeyDictionary()
+
+    def __init__(self, indices, weights, bucket_queries):
+        self.inverted = None
+        self.key_buckets = None
+        self.buckets = None
+        if bucket_queries:
+            self.buckets = []
+            for heads, queries, selected, width in _route_count_buckets(indices):
+                values = weights[heads.long(), queries.long(), :width]
+                if width > weights.shape[-1]:
+                    values = torch.nn.functional.pad(values, (0, width - weights.shape[-1]))
+                self.buckets.append((heads, queries, selected, values.contiguous(), width))
+
+    @classmethod
+    def for_tensors(cls, indices, weights, kv_blocks, bucket_queries):
+        # Inference tensors have no version counters. Never reuse their tables.
+        if indices.is_inference() or weights.is_inference():
+            return cls(indices, weights, bucket_queries)
+        stream = torch.cuda.current_stream(indices.device).cuda_stream if indices.is_cuda else None
+        key = (indices._version, weights._version, kv_blocks, bucket_queries, stream)
+        cached = cls._cache.get(indices)
+        if cached is not None and cached[0]() is weights and cached[1] == key:
+            return cached[2]
+        plan = cls(indices, weights, bucket_queries)
+        cls._cache[indices] = (weakref.ref(weights), key, plan)
+        return plan
 
 
 def _launch_reference_block_sparse_fwd(
@@ -1199,11 +1238,8 @@ def _launch_reference_block_sparse_fwd(
         kv_row_indices = kv_valid_mask
     query_blocks = (query_sequence + block_rows - 1) // block_rows
     tiles_per_block = block_rows // query_tile_rows
-    if bucket_queries:
-        flattened_weights = block_weights.flatten(0, 1)
-        for active_heads, active_queries, bucket_indices, loop_width in _route_count_buckets(block_indices):
-            route_rows = active_heads.long() * query_blocks + active_queries.long()
-            bucket_weights = flattened_weights[route_rows, :loop_width].contiguous()
+    if bucket_queries is not None:
+        for active_heads, active_queries, bucket_indices, bucket_weights, loop_width in bucket_queries:
             _reference_block_sparse_fwd[(active_heads.numel() * tiles_per_block,)](
                 query,
                 key,
@@ -1293,11 +1329,8 @@ def _launch_reference_block_sparse_dq(
         kv_row_indices = kv_valid_mask
     query_blocks = (query_sequence + block_rows - 1) // block_rows
     tiles_per_block = block_rows // query_tile_rows
-    if bucket_queries:
-        flattened_weights = block_weights.flatten(0, 1)
-        for active_heads, active_queries, bucket_indices, loop_width in _route_count_buckets(block_indices):
-            route_rows = active_heads.long() * query_blocks + active_queries.long()
-            bucket_weights = flattened_weights[route_rows, :loop_width].contiguous()
+    if bucket_queries is not None:
+        for active_heads, active_queries, bucket_indices, bucket_weights, loop_width in bucket_queries:
             _reference_block_sparse_dq[(active_heads.numel() * tiles_per_block,)](
                 query,
                 key,
@@ -1397,6 +1430,7 @@ class _ReferenceBlockSparseAttention(torch.autograd.Function):
         kv_blocks = (kv_sequence + block_rows - 1) // block_rows
         output = torch.empty(query.shape, device=query.device, dtype=query.dtype)
         logsumexp_log2 = torch.empty((heads, query_sequence), device=query.device, dtype=torch.float32)
+        routes = _SparseRoutes.for_tensors(block_indices, block_weights, kv_blocks, bucket_queries)
         _launch_reference_block_sparse_fwd(
             query,
             key,
@@ -1409,7 +1443,7 @@ class _ReferenceBlockSparseAttention(torch.autograd.Function):
             logsumexp_log2,
             block_rows,
             query_tile_rows,
-            bucket_queries,
+            routes.buckets,
             forward_num_warps,
             forward_num_stages,
         )
@@ -1427,7 +1461,7 @@ class _ReferenceBlockSparseAttention(torch.autograd.Function):
         ctx.kv_blocks = kv_blocks
         ctx.block_rows = block_rows
         ctx.bucket_dkv = bucket_dkv
-        ctx.bucket_queries = bucket_queries
+        ctx.routes = routes
         ctx.query_tile_rows = query_tile_rows
         ctx.key_tile_rows = key_tile_rows
         ctx.dq_num_warps = dq_num_warps
@@ -1459,9 +1493,9 @@ class _ReferenceBlockSparseAttention(torch.autograd.Function):
         grad_value = torch.zeros_like(value, memory_format=torch.preserve_format)
         query_tile_rows = ctx.query_tile_rows
         key_tile_rows = ctx.key_tile_rows
-        active_heads, active_key_blocks, incoming_query_blocks, incoming_weights, incoming_counts = _invert_block_routes(
-            block_indices, block_weights, ctx.kv_blocks
-        )
+        if ctx.routes.inverted is None:
+            ctx.routes.inverted = _invert_block_routes(block_indices, block_weights, ctx.kv_blocks)
+        active_heads, active_key_blocks, incoming_query_blocks, incoming_weights, incoming_counts = ctx.routes.inverted
         _launch_reference_block_sparse_dq(
             query,
             key,
@@ -1476,52 +1510,47 @@ class _ReferenceBlockSparseAttention(torch.autograd.Function):
             grad_query,
             block_rows,
             query_tile_rows,
-            ctx.bucket_queries,
+            ctx.routes.buckets,
             ctx.dq_num_warps,
         )
         maximum_incoming = incoming_query_blocks.shape[1]
         if ctx.bucket_dkv:
             # Group key blocks by rounded incoming-route count to bound each
             # kernel's compile-time loop width.
-            bucket_limit = 16
-            lower_limit = 0
-            while lower_limit < maximum_incoming:
-                upper_limit = min(bucket_limit, maximum_incoming)
-                in_bucket = (incoming_counts > lower_limit) & (incoming_counts <= upper_limit)
-                if bool(in_bucket.any()):
-                    bucket_heads = active_heads[in_bucket].contiguous()
-                    bucket_key_blocks = active_key_blocks[in_bucket].contiguous()
-                    bucket_counts = incoming_counts[in_bucket].contiguous()
-                    bucket_queries = incoming_query_blocks[in_bucket, :upper_limit].contiguous()
-                    bucket_weights = incoming_weights[in_bucket, :upper_limit].contiguous()
-                    _launch_reference_block_sparse_dkv(
-                        query,
-                        key,
-                        value,
-                        bucket_heads,
-                        bucket_key_blocks,
-                        kv_valid_mask,
-                        mapped_kv_rows,
-                        bucket_queries,
-                        bucket_weights,
-                        bucket_counts,
-                        output,
-                        logsumexp_log2,
-                        grad_output,
-                        grad_key,
-                        grad_value,
-                        query_sequence,
-                        kv_sequence,
-                        upper_limit,
-                        head_dim,
-                        block_rows,
-                        query_tile_rows,
-                        key_tile_rows,
-                        ctx.dkv_num_warps,
-                        ctx.dkv_num_stages,
-                    )
-                lower_limit = upper_limit
-                bucket_limit *= 2
+            if ctx.routes.key_buckets is None:
+                ctx.routes.key_buckets = tuple(_bucket_rows(incoming_counts, maximum_incoming))
+            for rows, upper_limit in ctx.routes.key_buckets:
+                bucket_heads = active_heads[rows]
+                bucket_key_blocks = active_key_blocks[rows]
+                bucket_counts = incoming_counts[rows]
+                bucket_queries = incoming_query_blocks[rows, :upper_limit].contiguous()
+                bucket_weights = incoming_weights[rows, :upper_limit].contiguous()
+                _launch_reference_block_sparse_dkv(
+                    query,
+                    key,
+                    value,
+                    bucket_heads,
+                    bucket_key_blocks,
+                    kv_valid_mask,
+                    mapped_kv_rows,
+                    bucket_queries,
+                    bucket_weights,
+                    bucket_counts,
+                    output,
+                    logsumexp_log2,
+                    grad_output,
+                    grad_key,
+                    grad_value,
+                    query_sequence,
+                    kv_sequence,
+                    upper_limit,
+                    head_dim,
+                    block_rows,
+                    query_tile_rows,
+                    key_tile_rows,
+                    ctx.dkv_num_warps,
+                    ctx.dkv_num_stages,
+                )
         else:
             _launch_reference_block_sparse_dkv(
                 query,
@@ -1562,6 +1591,7 @@ def reference_block_sparse_forward(
     block_rows: int = 128,
     kv_valid_mask: torch.Tensor | None = None,
     _kv_row_indices: torch.Tensor | None = None,
+    _validated_routes: bool = False,
     _bucket_dkv: bool = True,
     _bucket_queries: bool = True,
     _query_tile_rows: int = 32,
@@ -1613,16 +1643,14 @@ def reference_block_sparse_forward(
     else:
         if _kv_row_indices.shape != (logical_kv_sequence,) or _kv_row_indices.dtype != torch.int32:
             raise ValueError("H3 block-sparse KV row map must be int32 [logical_kv_rows]")
-        mapped_rows = _kv_row_indices[_kv_row_indices >= 0]
-        if mapped_rows.numel() and int(mapped_rows.max()) >= key.shape[1]:
+        if not _validated_routes and _kv_row_indices.numel() and int(_kv_row_indices.max()) >= key.shape[1]:
             raise ValueError("H3 block-sparse KV row map points outside the physical KV sequence")
         kv_row_indices = _kv_row_indices.contiguous()
     if kv_valid_mask is None:
         kv_valid_mask = torch.ones(logical_kv_sequence, device=key.device, dtype=torch.bool)
     elif kv_valid_mask.shape != (logical_kv_sequence,) or kv_valid_mask.dtype != torch.bool:
         raise ValueError("H3 block-sparse KV validity mask must be boolean [kv_rows]")
-    valid_indices = block_indices[block_indices >= 0]
-    if valid_indices.numel() and int(valid_indices.max()) >= kv_blocks:
+    if not _validated_routes and block_indices.numel() and int(block_indices.max()) >= kv_blocks:
         raise ValueError("H3 block-sparse route contains a key block outside the KV sequence")
     return _ReferenceBlockSparseAttention.apply(
         query,
