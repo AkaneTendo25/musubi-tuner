@@ -390,7 +390,7 @@ def _teacher_flow_parts(
     """Return decomposed modality mean, numerator, active count, and mean denominator."""
     if pred.shape != target.shape:
         raise ValueError("H3 teacher prediction and target shapes differ")
-    if mask_normalization not in ("weighted", "full"):
+    if mask_normalization not in ("weighted", "active", "full"):
         raise ValueError("unsupported H3 loss mask normalization")
     pred = pred.float()
     target = target.float()
@@ -402,7 +402,6 @@ def _teacher_flow_parts(
         if sample_weight.shape != (pred.shape[0],):
             raise ValueError("H3 teacher sample weighting must contain one value per batch item")
         sample = sample_weight.to(device=pred.device, dtype=pred.dtype).view(-1, *([1] * (pred.ndim - 1)))
-        denominator = denominator * sample_weight.to(device=pred.device, dtype=pred.dtype).reshape(-1)[0]
     else:
         sample = None
     if dc_weight != 1.0:
@@ -3982,6 +3981,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 loss_inputs.video_target,
                 effective_video_mask,
                 sample_weight=video_sample_weight,
+                mask_normalization=args.h3_loss_mask_normalization,
+                balance=args.h3_loss_balance,
             )
             accumulator.add(sigma_bin.index, "video", total, count)
         if prediction.audio is not None and loss_inputs.audio_target is not None and audio_weight > 0:
@@ -3990,6 +3991,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 loss_inputs.audio_target,
                 effective_audio_mask,
                 sample_weight=audio_sample_weight,
+                mask_normalization=args.h3_loss_mask_normalization,
+                balance=args.h3_loss_balance,
             )
             accumulator.add(sigma_bin.index, "audio", total, count)
 
@@ -7660,7 +7663,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         latents they claim to mask.
         """
         mask = None if batch is None else batch.get(H3_CONDITIONING_MASK_KEY)
-        if mask is None:
+        if mask is None or (isinstance(mask, (list, tuple)) and any(slot is None for slot in mask)):
             raise ValueError(
                 "--h3_mask_mode dataset reads the observed region from the dataset, so every dataset needs "
                 "conditioning_mask_directory or a per-record conditioning_mask_path"
@@ -10188,18 +10191,20 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
     @staticmethod
     def _slice_batch_item(batch: dict, index: int, batch_size: int) -> dict:
-        # BucketBatchManager stacks every fixed-size cache field on its first
-        # dimension and leaves every varlen_ field as a list. Keep this rule in
-        # one place; new shared metadata must remain scalar or opt into one of
-        # those two dataset representations.
+        # Partially populated fields have one slot per item. Restore the batch
+        # axis for their tensors so fixed-size readers (e.g. masks) see [1, ...].
         item = {}
         for key, value in batch.items():
             if isinstance(value, torch.Tensor) and value.ndim > 0 and value.shape[0] == batch_size:
                 item[key] = value[index : index + 1]
-            elif isinstance(value, list) and len(value) == batch_size:
-                item[key] = [value[index]]
-            elif isinstance(value, tuple) and len(value) == batch_size:
-                item[key] = (value[index],)
+            elif isinstance(value, (list, tuple)) and len(value) == batch_size:
+                slot = value[index]
+                if slot is None:
+                    continue
+                if isinstance(slot, torch.Tensor) and any(entry is None for entry in value):
+                    item[key] = slot.unsqueeze(0)
+                else:
+                    item[key] = value[index : index + 1]
             else:
                 item[key] = value
         return item
@@ -11735,25 +11740,19 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         )
                         schedule = getattr(args, "h3_repair_sigma_weight", None)
                         repair_weights[modality] = normal_weight if schedule is None else interpolate_schedule(schedule, sigma)
+                        if repair_weights[modality] is not None:
+                            # Preserve FP32 subtraction for weighted repair residuals.
+                            targets[modality] = targets[modality].float()
                     else:
                         targets[modality] = None
                         repair_weights[modality] = None
-                # Repair weights emphasize steps, so scale residuals before the
-                # shared masked reduction rather than using normalized sample weights.
-                weighted_predictions = {}
-                for modality in ("video", "audio"):
-                    value = getattr(raw_prediction, modality)
-                    weight = repair_weights[modality]
-                    if value is not None and weight is not None:
-                        weight = weight.to(device=value.device, dtype=torch.float32).reshape(-1, *([1] * (value.ndim - 1)))
-                        target = targets[modality].float()
-                        value = target + weight.sqrt() * (value.float() - target)
-                    weighted_predictions[modality] = value
                 return joint_prediction_loss(
-                    H3ModelPrediction(**weighted_predictions),
+                    raw_prediction,
                     H3ModelPrediction(**targets),
                     video_mask=effective_video_mask,
                     audio_mask=effective_audio_mask,
+                    video_sample_weight=repair_weights["video"],
+                    audio_sample_weight=repair_weights["audio"],
                     balance=args.h3_loss_balance,
                     mask_normalization=args.h3_loss_mask_normalization,
                     video_weight=video_weight,
@@ -12903,10 +12902,10 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--h3_loss_mask_normalization",
-        choices=("weighted", "full"),
+        choices=("weighted", "active", "full"),
         default="weighted",
         help=(
-            "soft-mask reduction: weighted divides by the sum of mask weights to keep loss scale stable; "
+            "soft-mask reduction: weighted (alias active) divides by the sum of mask weights to keep loss scale stable; "
             "full divides by every latent element so lower coverage also lowers total gradient strength"
         ),
     )

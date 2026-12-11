@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from musubi_tuner.minimax_h3.architecture import AUDIO_FLOW_SHIFT, VIDEO_FLOW_SHIFT
-from musubi_tuner.minimax_h3.training import LossBalance, shift_sigma
+from musubi_tuner.minimax_h3.training import LossBalance, _modality_loss, shift_sigma
 
 ValidationModality = Literal["video", "audio"]
 
@@ -52,42 +52,16 @@ def masked_squared_error_sum(
     mask: torch.Tensor | None,
     *,
     sample_weight: torch.Tensor | None = None,
+    mask_normalization: str = "weighted",
+    balance: LossBalance = "token",
 ) -> tuple[torch.Tensor, float]:
-    """Return the exact weighted squared-error numerator and its denominator.
-
-    Without ``sample_weight`` the denominator is the number of valid elements.
-    With it, both numerator and denominator are weighted, so the accumulator's
-    ratio stays a true weighted mean instead of a weighted sum over a plain
-    element count.
-    """
-    if prediction.shape != target.shape:
-        raise ValueError("H3 validation prediction and target shapes differ")
-    if mask is None:
-        mask_weights = torch.ones_like(target, dtype=torch.bool)
-    else:
-        dtype = torch.float32 if mask.is_floating_point() else torch.bool
-        mask = mask.to(device=target.device, dtype=dtype)
-        if mask.shape == target.shape:
-            mask_weights = mask
-        else:
-            if mask.ndim < 2 or mask.shape[0] != target.shape[0] or mask.shape[1:] != target.shape[-(mask.ndim - 1) :]:
-                raise ValueError(f"H3 validation mask shape {tuple(mask.shape)} cannot broadcast to {tuple(target.shape)}")
-            shape = (mask.shape[0], *([1] * (target.ndim - mask.ndim)), *mask.shape[1:])
-            mask_weights = mask.view(shape).expand_as(target)
-    valid = mask_weights > 0
-    count = int(valid.sum().item())
-    if count == 0:
+    """Return additive training loss statistics for token or item averaging."""
+    mean, total, elements, denominator = _modality_loss(prediction, target, mask, sample_weight, mask_normalization, balance)
+    if not int(elements):
         return prediction.new_zeros((), dtype=torch.float32), 0.0
-    squared = (prediction - target).float().square()
-    denominator = float(mask_weights.float().sum().item())
-    if sample_weight is not None:
-        if sample_weight.shape != (target.shape[0],):
-            raise ValueError("H3 validation sample weighting must contain one value per batch item")
-        weight_shape = (target.shape[0], *([1] * (target.ndim - 1)))
-        weights = sample_weight.to(device=squared.device, dtype=torch.float32).view(weight_shape)
-        squared = squared * weights
-        denominator = float((mask_weights * weights).sum().item())
-    return (squared * mask_weights).sum(), denominator
+    if balance == "modality":
+        return mean * target.shape[0], float(target.shape[0])
+    return total, float(denominator)
 
 
 @dataclass(frozen=True)
@@ -177,12 +151,7 @@ class H3ValidationAccumulator:
     def add(
         self, bin_index: int, modality: ValidationModality, error_sum: torch.Tensor | float, element_count: int | float
     ) -> None:
-        """Accumulate one modality update.
-
-        ``element_count`` is the denominator of the mean, not a sample count: it
-        is the element count for unweighted updates and the sum of the per-item
-        sample weights when :func:`masked_squared_error_sum` applied weighting.
-        """
+        """Accumulate one modality's error sum and mask, element or item count."""
         if not 0 <= bin_index < self.bin_count:
             raise IndexError(f"H3 validation bin index {bin_index} is out of range")
         if modality not in {"video", "audio"}:
@@ -214,8 +183,7 @@ class H3ValidationAccumulator:
         reduced = reduced.detach().to(device="cpu", dtype=torch.float64)
         if not bool(torch.isfinite(reduced).all()) or bool((reduced < 0).any()):
             raise ValueError("H3 validation reduction tensor must contain finite non-negative values")
-        # Denominators are weight sums, not element counts, whenever sample
-        # weighting is active, so they are not required to be integral.
+        # Soft masks can produce fractional counts.
         self._state.copy_(reduced)
 
     def _loss(self, state: torch.Tensor) -> float | None:
@@ -227,7 +195,7 @@ class H3ValidationAccumulator:
         if float(active_weights.sum()) == 0.0:
             return None
         if self.balance == "modality":
-            means = torch.where(active, sums / counts.clamp_min(1), torch.zeros_like(sums))
+            means = sums / torch.where(active, counts, 1.0)
             return float((means * active_weights).sum() / active_weights.sum())
         denominator = (counts * active_weights).sum()
         if float(denominator) == 0.0:

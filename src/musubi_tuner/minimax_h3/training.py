@@ -539,15 +539,10 @@ def _broadcast_mask(mask: torch.Tensor | None, target: torch.Tensor) -> torch.Te
 
 
 def _safe_divide(numerator: torch.Tensor, denominator: torch.Tensor | float) -> torch.Tensor:
-    """Divide by a mean denominator that may be a vanishing weight sum.
-
-    A plain element count is always positive here, so the float path is the
-    unchanged division. A weight sum can legitimately reach zero (every item in
-    the batch weighted 0), in which case the numerator is zero as well; clamping
-    keeps that case at 0 instead of NaN.
-    """
+    """Keep fully masked residuals at zero even when their mask sum vanishes."""
     if isinstance(denominator, torch.Tensor):
-        return numerator / denominator.clamp_min(torch.finfo(torch.float32).tiny)
+        # A tiny divisor can overflow in backward before the mask zeroes the gradient.
+        return numerator / torch.where(denominator > 0, denominator, 1.0)
     return numerator / denominator
 
 
@@ -557,62 +552,49 @@ def _modality_loss(
     mask: torch.Tensor | None,
     sample_weight: torch.Tensor | None,
     mask_normalization: str = "weighted",
+    balance: LossBalance = "modality",
 ) -> tuple[torch.Tensor, torch.Tensor, int | torch.Tensor, torch.Tensor | float]:
-    """Return ``(mean, weighted sum, valid element count, mean denominator)``.
+    """Return mean, timestep-weighted sum, active count and pooled mask denominator.
 
-    The element count stays a plain count for reporting and for deciding which
-    modalities are active; with a mask it is returned as a device tensor so the
-    whole loss graph is enqueued before :func:`_joint_loss` pays a single host
-    round-trip for both modalities. The denominator is what the mean actually
-    divides by: the element count when unweighted, and the sum of the
-    per-element sample weights over the valid elements when weighting is
-    active. Dividing a weighted numerator by an unweighted count would rescale
-    the loss by the mean sample weight instead of reweighting it, and would
-    disagree with validation's
-    :func:`~musubi_tuner.minimax_h3.validation.masked_squared_error_sum`.
+    Modality balance averages normalized item losses. Token balance pools the
+    valid elements. Timestep weights scale the residuals in both reductions.
     """
     if prediction.shape != target.shape:
         raise ValueError(f"H3 prediction shape {tuple(prediction.shape)} does not match target {tuple(target.shape)}")
-    mask_weights = None if mask is None else _broadcast_mask(mask, target)
-    if mask_weights is None:
-        per_item_valid = None
-        elements: int | torch.Tensor = target.numel()
-    else:
-        positive = mask_weights > 0
-        per_item_valid = mask_weights.to(dtype=torch.float32).sum(dim=tuple(range(1, mask_weights.ndim)))
-        # A device tensor, not ``int(...)``: converting here would stall the
-        # host against every kernel enqueued so far, once per modality per loss
-        # call. An empty mask divides a zero masked sum by the clamped count
-        # and yields exactly the zero the early return used to produce.
-        elements = positive.sum()
+    if mask_normalization not in {"weighted", "active", "full"}:
+        raise ValueError(f"unsupported H3 loss mask normalization: {mask_normalization}")
     if target.numel() == 0:
         zero = prediction.sum() * 0.0
         return zero, zero, 0, 0.0
 
     squared = (prediction - target).float().square()
-    if mask_normalization not in {"weighted", "full"}:
-        raise ValueError(f"unsupported H3 loss mask normalization: {mask_normalization}")
-    denominator: torch.Tensor | float = (
-        float(target.numel())
-        if mask_normalization == "full"
-        else (float(elements) if mask_weights is None else per_item_valid.sum())
-    )
+    elements: int | torch.Tensor = target.numel()
+    denominator: torch.Tensor | float = float(target.numel())
+    item_denominators = None
+    if mask is not None:
+        mask_weights = _broadcast_mask(mask, target)
+        elements = (mask_weights > 0).sum()  # Resolved once for both modalities in _joint_loss.
+        squared = squared * mask_weights
+        if mask_normalization != "full":
+            if balance == "modality" and target.shape[0] > 1:
+                axes = tuple(range(1, target.ndim))
+                item_denominators = mask_weights.sum(dim=axes, dtype=torch.float32) if axes else mask_weights.float()
+                denominator = item_denominators.sum()
+            else:
+                denominator = mask_weights.sum(dtype=torch.float32)
+
+    # Reduce before applying timestep weights to avoid another dense loss buffer.
+    if sample_weight is None and item_denominators is None:
+        total = squared.sum()
+        return _safe_divide(total, denominator), total, elements, denominator
+    totals = squared.reshape(target.shape[0], -1).sum(dim=1)
     if sample_weight is not None:
         if sample_weight.shape != (target.shape[0],):
             raise ValueError("H3 sample weighting must contain one value per batch item")
-        weights = sample_weight.to(device=squared.device, dtype=torch.float32)
-        squared = squared * _expand_batch_values(weights, squared)
-        # Kept as a device tensor: every consumer is tensor arithmetic, so no
-        # extra synchronization is introduced by the weighted denominator.
-        if per_item_valid is None or mask_normalization == "full":
-            denominator = weights.sum() * float(target.numel() // target.shape[0])
-        else:
-            denominator = (per_item_valid.to(dtype=torch.float32) * weights).sum()
-    # Avoid ``masked_select`` here: its data-dependent output allocates a second
-    # dense loss buffer and introduces an additional synchronization point.
-    # Multiplication preserves the exact masked sum while keeping a static shape.
-    total = squared.sum() if mask_weights is None else (squared * mask_weights).sum()
-    return _safe_divide(total, denominator), total, elements, denominator
+        totals = totals * sample_weight.to(device=squared.device, dtype=torch.float32)
+    total = totals.sum()
+    mean = _safe_divide(totals, item_denominators).mean() if item_denominators is not None else _safe_divide(total, denominator)
+    return mean, total, elements, denominator
 
 
 def _joint_loss(
@@ -653,7 +635,9 @@ def _joint_loss(
     else:
         loss_args = (prediction.video, target.video, video_mask, video_sample_weight)
         video_mean, video_total, video_elements, video_denominator = (
-            _modality_loss(*loss_args) if mask_normalization == "weighted" else _modality_loss(*loss_args, mask_normalization)
+            _modality_loss(*loss_args)
+            if video_mask is None and mask_normalization == "weighted"
+            else _modality_loss(*loss_args, mask_normalization, balance)
         )
     if prediction.audio is None or target.audio is None or audio_weight == 0:
         if (prediction.audio is None) != (target.audio is None):
@@ -662,7 +646,9 @@ def _joint_loss(
     else:
         loss_args = (prediction.audio, target.audio, audio_mask, audio_sample_weight)
         audio_mean, audio_total, audio_elements, audio_denominator = (
-            _modality_loss(*loss_args) if mask_normalization == "weighted" else _modality_loss(*loss_args, mask_normalization)
+            _modality_loss(*loss_args)
+            if audio_mask is None and mask_normalization == "weighted"
+            else _modality_loss(*loss_args, mask_normalization, balance)
         )
 
     if isinstance(video_elements, torch.Tensor) or isinstance(audio_elements, torch.Tensor):
@@ -691,9 +677,7 @@ def _joint_loss(
     if balance == "modality":
         loss = (active_video_weight * video_mean + active_audio_weight * audio_mean) / (active_video_weight + active_audio_weight)
     else:
-        # Token balancing pools the two numerators, so it pools the two mean
-        # denominators as well; with sample weighting those are weight sums, in
-        # the same convention as the validation accumulator.
+        # Only modality weights scale the pooled mask counts.
         weighted_denominator = active_video_weight * video_denominator + active_audio_weight * audio_denominator
         loss = _safe_divide(active_video_weight * video_total + active_audio_weight * audio_total, weighted_denominator)
 
@@ -807,6 +791,7 @@ def joint_teacher_match_loss(
             audio_mask,
             audio_sample_weight,
             mask_normalization,
+            balance,
         )
     if isinstance(video_elements, torch.Tensor) or isinstance(audio_elements, torch.Tensor):
         device = video_elements.device if isinstance(video_elements, torch.Tensor) else audio_elements.device

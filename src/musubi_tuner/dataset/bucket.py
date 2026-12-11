@@ -304,7 +304,7 @@ class BucketBatchManager:
 
         batch_tensor_data = {}
         varlen_keys = set()
-        for item_info in bucket[start:end]:
+        for index, item_info in enumerate(bucket[start:end]):
             sd_latent = load_file(item_info.latent_cache_path)
             sd_te = load_file(item_info.text_encoder_output_cache_path)
             sd = {**sd_latent, **sd_te}
@@ -346,8 +346,7 @@ class BucketBatchManager:
                 if mask is not None:
                     sd[CONDITIONING_MASK_BATCH_KEY] = mask
 
-            # TODO refactor this
-            for key in sd.keys():
+            for key, value in sd.items():
                 is_varlen_key = key.startswith("varlen_")  # varlen keys are not stacked
                 content_key = key
 
@@ -361,16 +360,17 @@ class BucketBatchManager:
                     if content_key.startswith("latents_"):
                         content_key = content_key.rsplit("_", 1)[0]  # remove FxHxW
 
+                # Optional cache fields may first appear anywhere in a short batch.
                 if content_key not in batch_tensor_data:
-                    batch_tensor_data[content_key] = []
-                batch_tensor_data[content_key].append(sd[key])
+                    batch_tensor_data[content_key] = [None] * (end - start)
+                batch_tensor_data[content_key][index] = value
 
                 if is_varlen_key:
                     varlen_keys.add(content_key)
 
-        for key in batch_tensor_data.keys():
-            if key not in varlen_keys:
-                batch_tensor_data[key] = torch.stack(batch_tensor_data[key])
+        for key, values in batch_tensor_data.items():
+            if key not in varlen_keys and all(isinstance(value, torch.Tensor) for value in values):
+                batch_tensor_data[key] = torch.stack(values)
 
         if self.h3_item_keys_batch_key is not None:
             # One name per batch member, in the order the tensors above were

@@ -2325,6 +2325,54 @@ def test_joint_loss_supports_soft_mask_weights_without_rescaling_learning_rate()
     torch.testing.assert_close(full.loss, torch.tensor(0.75))
 
 
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("modalities", ["video", "audio", "av"])
+@pytest.mark.parametrize("balance", ["modality", "token"])
+@pytest.mark.parametrize("normalization", ["weighted", "active", "full"])
+def test_timestep_weight_scales_loss_and_gradients(batch_size, modalities, balance, normalization):
+    video = torch.full((batch_size, 1, 1, 1, 2), 3.0, requires_grad=True) if modalities != "audio" else None
+    audio = torch.full((batch_size, 1, 1, 4), 3.0, requires_grad=True) if modalities != "video" else None
+    predictions = [value for value in (video, audio) if value is not None]
+    inputs = SimpleNamespace(
+        video_target=None if video is None else torch.zeros_like(video),
+        audio_target=None if audio is None else torch.zeros_like(audio),
+    )
+
+    def evaluate(weight):
+        result = joint_velocity_loss(
+            H3ModelPrediction(video, audio),
+            inputs,
+            sample_weight=torch.full((batch_size,), weight),
+            video_mask=torch.tensor([[0.5, 0.0]]).expand(batch_size, -1),
+            audio_mask=torch.tensor([[0.0, 0.5, 0.5, 0.0]]).expand(batch_size, -1),
+            mask_normalization=normalization,
+            balance=balance,
+        )
+        return result.loss, torch.autograd.grad(result.loss, predictions)
+
+    base, gradients = evaluate(1.0)
+    scaled, scaled_gradients = evaluate(16.0)
+    torch.testing.assert_close(base, torch.tensor(2.25 if normalization == "full" else 9.0))
+    torch.testing.assert_close(scaled, 16 * base)
+    for grad, scaled_grad in zip(gradients, scaled_gradients, strict=True):
+        assert grad.abs().sum() > 0
+        torch.testing.assert_close(scaled_grad, 16 * grad)
+
+
+def test_timestep_weight_keeps_fully_masked_item_gradient_zero():
+    prediction = torch.full((2, 2), 3.0, requires_grad=True)
+    result = joint_prediction_loss(
+        H3ModelPrediction(prediction, None),
+        H3ModelPrediction(torch.zeros_like(prediction), None),
+        video_mask=torch.tensor([[False, False], [True, False]]),
+        sample_weight=torch.tensor([16.0, 1.0]),
+        balance="modality",
+    )
+    result.loss.backward()
+    torch.testing.assert_close(result.loss, torch.tensor(4.5))
+    torch.testing.assert_close(prediction.grad, torch.tensor([[0.0, 0.0], [3.0, 0.0]]))
+
+
 def test_joint_loss_applies_modality_specific_sample_weights():
     video = torch.zeros(2, 1, 1, 1, 1)
     audio = torch.zeros(2, 1, 1, 1)
@@ -2339,26 +2387,27 @@ def test_joint_loss_applies_modality_specific_sample_weights():
         balance="modality",
     )
 
-    # Every squared error is 1 and every item holds one element, so a true
-    # weighted mean is sum(w * 1) / sum(w) = 1 for either modality, not the
-    # weighted sum over a plain element count.
-    torch.testing.assert_close(result.video_loss, torch.tensor(1.0))
-    torch.testing.assert_close(result.audio_loss, torch.tensor(1.0))
-    torch.testing.assert_close(result.loss, torch.tensor(1.0))
+    # Unit residuals expose the mean timestep weight for each modality.
+    torch.testing.assert_close(result.video_loss, torch.tensor(2.0))
+    torch.testing.assert_close(result.audio_loss, torch.tensor(3.0))
+    torch.testing.assert_close(result.loss, torch.tensor(2.5))
 
 
 def _weighted_reference(prediction, target, weights, mask=None):
     squared = (prediction - target).float().square()
     numerator = 0.0
     denominator = 0.0
+    item_means = []
     for index, weight in enumerate(weights.tolist()):
         valid = torch.ones_like(squared[index], dtype=torch.bool) if mask is None else mask[index].expand_as(squared[index])
-        numerator += float((squared[index] * valid).sum()) * weight
-        denominator += float(valid.sum()) * weight
-    return numerator, denominator
+        total = float((squared[index] * valid).sum()) * weight
+        numerator += total
+        denominator += float(valid.sum())
+        item_means.append(total / float(valid.sum()))
+    return numerator, denominator, sum(item_means) / len(item_means)
 
 
-def test_joint_loss_sample_weights_form_a_true_weighted_mean():
+def test_joint_loss_timestep_weights_preserve_item_and_token_denominators():
     torch.manual_seed(0)
     video = torch.randn(3, 1, 1, 2, 2)
     audio = torch.randn(3, 1, 1, 4)
@@ -2368,13 +2417,13 @@ def test_joint_loss_sample_weights_form_a_true_weighted_mean():
     audio_weights = torch.tensor([2.0, 0.5, 1.0])
     audio_mask = torch.tensor([[True, True, False, False], [True, False, False, False], [True, True, True, True]])
 
-    video_numerator, video_denominator = _weighted_reference(prediction.video, inputs.video_target, video_weights)
-    audio_numerator, audio_denominator = _weighted_reference(
+    video_numerator, video_denominator, video_mean = _weighted_reference(prediction.video, inputs.video_target, video_weights)
+    audio_numerator, audio_denominator, audio_mean = _weighted_reference(
         prediction.audio, inputs.audio_target, audio_weights, mask=audio_mask.view(3, 1, 1, 4)
     )
 
     for balance, expected_total in (
-        ("modality", 0.5 * (video_numerator / video_denominator + audio_numerator / audio_denominator)),
+        ("modality", 0.5 * (video_mean + audio_mean)),
         ("token", (video_numerator + audio_numerator) / (video_denominator + audio_denominator)),
     ):
         result = joint_velocity_loss(
@@ -2386,9 +2435,10 @@ def test_joint_loss_sample_weights_form_a_true_weighted_mean():
             balance=balance,
         )
         torch.testing.assert_close(result.video_loss, torch.tensor(video_numerator / video_denominator))
-        torch.testing.assert_close(result.audio_loss, torch.tensor(audio_numerator / audio_denominator))
+        expected_audio = audio_mean if balance == "modality" else audio_numerator / audio_denominator
+        torch.testing.assert_close(result.audio_loss, torch.tensor(expected_audio))
         torch.testing.assert_close(result.loss, torch.tensor(expected_total))
-        # Counts stay counts: the weighted denominator never leaks into them.
+        # Timestep weights never change the active element counts.
         assert result.video_elements == 12
         assert result.audio_elements == 7
 
@@ -2472,6 +2522,60 @@ def test_h3_text_cache_contract_and_optional_empty_pair(tmp_path):
     tensors.pop(f"varlen_{H3_EMPTY_TEXT_TOKEN_TAGS_KEY}_int64")
     with pytest.raises(ValueError, match="both hidden states and token tags"):
         save_text_encoder_output_cache_minimax_h3(item, tensors)
+
+
+@pytest.mark.parametrize("ref_index", [0, 1])
+@pytest.mark.parametrize("mask_index", [0, 1])
+def test_bucket_keeps_optional_references_and_masks_in_their_own_slots(tmp_path, ref_index, mask_index):
+    rows = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+    reference = {
+        H3_REFERENCE_KINDS_KEY: torch.tensor([0]),
+        H3_REFERENCE_VIDEO_SHAPES_KEY: torch.tensor([[1, 2, 2]]),
+        H3_REFERENCE_AUDIO_LENGTHS_KEY: torch.tensor([0]),
+        H3_REFERENCE_VIDEO_ROWS_KEY: rows,
+        H3_REFERENCE_AUDIO_ROWS_KEY: torch.empty(0, 2),
+    }
+    mask = torch.tensor([[[True, False], [False, True]]])
+    items = []
+    for index in range(2):
+        latent_path = tmp_path / f"{index}_mmh3.safetensors"
+        text_path = tmp_path / f"{index}_te.safetensors"
+        cache = {"latents_1x2x2_float32": torch.full((1, 1, 2, 2), float(index))}
+        if index == ref_index:
+            cache.update({f"varlen_{key}": value for key, value in reference.items()})
+        if index == mask_index:
+            cache["video_loss_mask"] = mask
+        save_file(cache, latent_path)
+        save_file({f"varlen_{H3_TEXT_HIDDEN_KEY}_float32": torch.ones(index + 1, 8)}, text_path)
+        item = ItemInfo(str(index), "caption", (64, 64), (64, 64), latent_cache_path=str(latent_path))
+        item.text_encoder_output_cache_path = str(text_path)
+        items.append(item)
+
+    batch = BucketBatchManager({(64, 64): items}, batch_size=3)[0]  # short final batch
+    assert batch["latents"].shape == (2, 1, 1, 2, 2)
+    assert [len(value) for value in batch[H3_TEXT_HIDDEN_KEY]] == [1, 2]
+    for key in reference:
+        assert len(batch[key]) == 2 and batch[key][1 - ref_index] is None
+        torch.testing.assert_close(batch[key][ref_index], reference[key])
+    assert len(batch["video_loss_mask"]) == 2 and batch["video_loss_mask"][1 - mask_index] is None
+    backend = _NativeTrainingBackend(SimpleNamespace(), mode="ref2va_omni")
+    for index in range(2):
+        selected = MiniMaxH3NetworkTrainer._slice_batch_item(batch, index, 2)
+        assert selected["timesteps"] is None
+        if index == mask_index:
+            torch.testing.assert_close(selected["video_loss_mask"], mask.unsqueeze(0))
+        else:
+            assert "video_loss_mask" not in selected
+        refs, video, audio = backend._reference_cache(
+            selected, patch_size=(1, 2, 2), video_width=4, audio_width=2, device=torch.device("cpu"), dtype=torch.float32
+        )
+        assert audio.shape == (0, 2)
+        if index == ref_index:
+            assert len(refs) == 1 and refs[0].kind == 0
+            torch.testing.assert_close(video, rows)
+        else:
+            assert reference.keys().isdisjoint(selected)
+            assert refs == () and video.shape == (0, 4)
 
 
 @pytest.mark.parametrize("load_dino", [False, True])
@@ -6938,6 +7042,12 @@ def test_h3_dataset_mask_mode_without_a_mask_in_the_batch_is_an_error():
         _run_masked("dataset")
 
 
+def test_h3_dataset_mask_rejects_a_missing_slot_in_a_shared_batch():
+    masks = [None, torch.ones(4, 16, 16, dtype=torch.bool)]
+    with pytest.raises(ValueError, match="conditioning_mask_directory"):
+        MiniMaxH3NetworkTrainer._dataset_observed_mask({H3_CONDITIONING_MASK_KEY: masks}, None)
+
+
 def test_h3_dataset_mask_rejects_a_batch_whose_items_disagree():
     # Observed rows are one flag per packed row, shared by the whole batch, so a
     # batch cannot carry two different authored regions.
@@ -8607,6 +8717,50 @@ def _long_video_batch(tokens_a: int, tokens_b: int, *, latent_frames=40, lh=32, 
         H3_TEXT_TOKEN_TAGS_KEY: [torch.ones(tokens_a, dtype=torch.long), torch.ones(tokens_b, dtype=torch.long)],
         H3_CONDITIONING_TASK_KEY: [torch.tensor(task_id), torch.tensor(task_id)],
     }
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_batched_timestep_weights_and_optional_masks_reach_each_item(independent):
+    residuals = torch.full((2,), 3.0, requires_grad=True)
+
+    class ConstantBackend:
+        def predict_training_batched(self, transformer, calls, text_rows_padded_to, *, independent_timesteps=False):
+            assert independent_timesteps == independent
+            assert "video_loss_mask" not in calls[0]["batch"]
+            return [
+                H3ModelPrediction(value.expand_as(call["video_hidden_states"]), None)
+                for value, call in zip(residuals, calls, strict=True)
+            ]
+
+    args, trainer = _grouping_trainer(ConstantBackend())
+    args.h3_multi_timestep_per_clip = independent
+    args.h3_loss_mask_normalization = "full"
+    args.weighting_scheme = "sigma_sqrt"
+    args.h3_sigma_sqrt_max_weight = 16.0
+    args.h3_shift_video = 1.0
+    sigmas = iter([torch.tensor([0.25]), torch.tensor([1.0])])
+    trainer._base_sigma = lambda *args: next(sigmas)
+    video, batch = _long_video_batch(2, 2, latent_frames=2, lh=2, lw=2)
+    video.zero_()
+    batch["video_loss_mask"] = [None, torch.full((2, 2, 2), 0.5)]
+    loss, _ = trainer.process_batch(
+        args,
+        _FakeAccelerator(),
+        object(),
+        _ToggleNetwork(object()),
+        batch,
+        video,
+        torch.zeros_like(video),
+        None,
+        torch.float32,
+        torch.float32,
+        None,
+        0,
+    )
+    loss.backward()
+    weights = torch.tensor([16.0, 0.5 * (1.0 if independent else 16.0)])
+    torch.testing.assert_close(loss, 9.0 * weights.mean())
+    torch.testing.assert_close(residuals.grad, 3.0 * weights)
 
 
 def test_batched_microbatch_groups_long_sequences_by_exact_text_length():

@@ -119,11 +119,10 @@ def test_masked_squared_error_sum_matches_training_broadcast_and_handles_fully_m
     prediction = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]])
     target = torch.zeros_like(prediction)
     total, count = masked_squared_error_sum(prediction, target, torch.tensor([[True, False]]), sample_weight=torch.tensor([2.0]))
-    # Weighting scales the numerator, so it must scale the denominator too: the
-    # accumulator's ratio has to stay the plain mean squared error (1 and 9).
-    assert count == pytest.approx(4.0)
+    # Two active elements with squared errors 1 and 9, both weighted by 2.
+    assert count == pytest.approx(2.0)
     assert float(total) == pytest.approx(20.0)
-    assert float(total) / count == pytest.approx(5.0)
+    assert float(total) / count == pytest.approx(10.0)
     unweighted_total, unweighted_count = masked_squared_error_sum(prediction, target, torch.tensor([[True, False]]))
     assert unweighted_count == pytest.approx(2.0)
     assert float(unweighted_total) / unweighted_count == pytest.approx(5.0)
@@ -132,9 +131,7 @@ def test_masked_squared_error_sum_matches_training_broadcast_and_handles_fully_m
     assert float(empty_total) == 0.0
 
 
-def test_validation_accumulator_mean_is_a_weighted_mean_across_differently_weighted_items():
-    # Two batch items with the same per-element error but different sample
-    # weights must average to that error, not to a weight-scaled value.
+def test_validation_accumulator_preserves_timestep_scale_across_items():
     prediction = torch.tensor([[2.0, 2.0], [2.0, 2.0]])
     target = torch.zeros_like(prediction)
     accumulator = H3ValidationAccumulator(1)
@@ -143,11 +140,37 @@ def test_validation_accumulator_mean_is_a_weighted_mean_across_differently_weigh
         total, count = masked_squared_error_sum(prediction[:1], target[:1], None, sample_weight=torch.tensor([weight]))
         accumulator.add(0, "video", total, count)
 
-    assert accumulator.metrics()["loss/video"] == pytest.approx(4.0)
-    # Fractional denominators must survive the distributed round trip.
+    assert accumulator.metrics()["loss/video"] == pytest.approx(4.0 * (0.25 + 4.0) / 2)
     combined = H3ValidationAccumulator(1)
     combined.load_reduced_tensor(accumulator.reduction_tensor())
     assert combined.metrics() == accumulator.metrics()
+
+
+@pytest.mark.parametrize("normalization, denominator", [("active", 0.25), ("full", 2.0)])
+def test_validation_timestep_weights_preserve_soft_mask_denominator(normalization, denominator):
+    total, count = masked_squared_error_sum(
+        torch.full((1, 2), 3.0),
+        torch.zeros(1, 2),
+        torch.tensor([[0.25, 0.0]]),
+        sample_weight=torch.tensor([16.0]),
+        mask_normalization=normalization,
+    )
+    assert count == denominator
+    assert float(total) == 36.0
+    accumulator = H3ValidationAccumulator(1, balance="modality")
+    accumulator.add(0, "video", total, count)
+    assert accumulator.metrics()["loss"] == pytest.approx(36.0 / denominator)
+
+
+@pytest.mark.parametrize("balance, expected", [("modality", 8.5), ("token", 6.0)])
+def test_validation_combines_unequal_mask_counts_with_timestep_weights(balance, expected):
+    accumulator = H3ValidationAccumulator(1, balance=balance)
+    for mask, weight in (([True, False], 16.0), ([True, True], 1.0)):
+        total, count = masked_squared_error_sum(
+            torch.ones(1, 2), torch.zeros(1, 2), torch.tensor([mask]), sample_weight=torch.tensor([weight]), balance=balance
+        )
+        accumulator.add(0, "video", total, count)
+    assert accumulator.metrics()["loss"] == pytest.approx(expected)
 
 
 def test_preserve_rng_state_restores_python_numpy_and_torch_streams():

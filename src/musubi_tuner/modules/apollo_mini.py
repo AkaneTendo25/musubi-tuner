@@ -15,9 +15,12 @@ def _tensor_step_scale(projected, grad_norm, state, lr):
     factor = normalized.norm() / (projected.norm() + 1e-8)
     scaled_norm = grad_norm * factor
     if "apollo_previous_norm" in state:
-        limiter = (scaled_norm / (state["apollo_previous_norm"] + 1e-8)).clamp_min(1.01) / 1.01
+        # Zero is the checkpoint-compatible sentinel for no positive history.
+        previous = state["apollo_previous_norm"]
+        limiter = (scaled_norm / (previous + 1e-8)).clamp_min(1.01) / 1.01
+        limiter = torch.where(previous > 0, limiter, 1.0)
         factor = factor / limiter
-        scaled_norm = scaled_norm / limiter
+        scaled_norm = torch.where(scaled_norm > 0, scaled_norm / limiter, previous)
     state["apollo_previous_norm"] = scaled_norm
     corrected_lr = lr * math.sqrt(128.0 * (1 - 0.999**step)) / (1 - 0.9**step)
     return corrected_lr * factor

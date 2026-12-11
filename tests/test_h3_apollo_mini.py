@@ -82,6 +82,34 @@ def test_apollo_matches_rank_one_reference_and_growth_limit(cpu_apollo, shape):
     assert cpu_apollo == [((2654435761 + step) & 0x7FFFFFFF) for step in range(1, 5)]
 
 
+@pytest.mark.parametrize("history", [(1,), (0, 1), (1, 0, 1)])
+def test_apollo_zero_gradient_preserves_last_positive_norm_without_scalar_reads(cpu_apollo, history):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class NoScalarReads(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert func != torch.ops.aten._local_scalar_dense.default
+            return func(*args, **(kwargs or {}))
+
+    parameter = torch.nn.Parameter(torch.zeros((5, 3), dtype=torch.bfloat16))
+    optimizer = optimizer_for(parameter)
+    apollo_mini.patch_apollo_mini(optimizer)
+    previous = torch.zeros(())
+    for magnitude in history:
+        before = parameter.detach().clone()
+        parameter.grad = torch.full_like(parameter, magnitude)
+        with NoScalarReads():
+            optimizer.step_param(parameter, optimizer.param_groups[0])
+        norm = optimizer.state[parameter]["apollo_previous_norm"]
+        if magnitude:
+            assert norm > 0
+            assert (parameter - before).abs().min() > optimizer.param_groups[0]["lr"]
+        else:
+            assert torch.equal(parameter, before)
+            assert torch.equal(norm, previous)
+        previous = norm.clone()
+
+
 def test_apollo_state_roundtrip_preserves_fp32_and_next_update(cpu_apollo):
     parameter = torch.nn.Parameter(torch.full((5, 3), 0.5, dtype=torch.bfloat16))
     optimizer = optimizer_for(parameter)
