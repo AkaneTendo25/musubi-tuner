@@ -877,7 +877,7 @@ class TrainableBlockRingOffloader:
         del blocks  # Same interface as ModelOffloader. Ring bindings are persistent.
         pending = self._pending_backward_rank
         if pending is not None:
-            self._finish_backward_rank(pending)
+            self._finish_backward_rank(pending, prefetch=False)
         self._phase = "forward"
         self._last_wait_rank = None
 
@@ -890,10 +890,10 @@ class TrainableBlockRingOffloader:
 
         previous = self._last_wait_rank
         if self._phase == "forward_done":
-            # Only a wait AFTER submission is a replay. The checkpoint closure
-            # also waits during forward, before submission. Backward may stop
-            # at the very first replay, with no descending pair of waits.
-            self._phase = "backward" if rank == self.S - 1 else "forward"
+            # Only a wait AFTER submission is a replay. Any wait before the next
+            # forward submit (including a single nonterminal rank replay) must
+            # enter backward so finish_truncated_backward() flushes its update.
+            self._phase = "backward"
             self._last_wait_rank = None
         elif self._phase == "backward" and (previous is None or rank > previous or rank == previous == 0):
             self.finish_truncated_backward()
@@ -917,20 +917,24 @@ class TrainableBlockRingOffloader:
         slot = rank % self.B
         self.free_event[slot] = torch.cuda.current_stream(self.device).record_event()
         if rank + self.B < self.S:
+            self._phase = "forward"
             self._load(rank + self.B, slot)
         elif rank == self.S - 1 and not self.forward_only:
             self._phase = "forward_done"
+        else:
+            self._phase = "forward"
 
-    def _finish_backward_rank(self, rank: int) -> None:
+    def _finish_backward_rank(self, rank: int, *, prefetch: bool = True) -> None:
         slot = rank % self.B
         self.free_event[slot] = torch.cuda.current_stream(self.device).record_event()
-        if rank >= self.B:
+        if prefetch and rank >= self.B:
             self._load(rank - self.B, slot, writeback_owner=True)
         elif self.in_slot[slot] == self.stream_idx[rank]:
-            self._evict(slot, writeback=True, retain_owner=True)
+            self._evict(slot, writeback=True, retain_owner=rank < self.B)
         else:
             self._evict(slot, writeback=True)
-            self._load(rank, slot)
+            if prefetch and rank < self.B:
+                self._load(rank, slot)
 
     def set_forward_only(self, forward_only: bool) -> None:
         self.finish_truncated_backward()

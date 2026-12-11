@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -66,6 +67,7 @@ class _PinnedBuffer:
     storage: torch.Tensor
     owner: weakref.ReferenceType[_OffloadedTensor] | None = None
     last_read: torch.cuda.Event | None = None
+    reserved: bool = False
 
 
 @dataclass
@@ -102,6 +104,7 @@ class ReusableActivationOffloader:
         # real H3 buffer is large enough that this can exhaust pinned host RAM
         # after only a handful of distinct buckets (and once per DDP process).
         self._pool: dict[tuple[int, int, torch.dtype, bool], list[_PinnedBuffer]] = {}
+        self._lock = threading.Lock()
         self._handles: weakref.WeakValueDictionary[tuple[tuple[int, int], int, int], _OffloadedTensor] = (
             weakref.WeakValueDictionary()
         )
@@ -182,8 +185,6 @@ class ReusableActivationOffloader:
             key = (block_index, current_ordinal, tensor.dtype, compressed)
             # Only autograd owns a save. Even after unpack, retain_graph=True
             # may request it again. Dropping an unused graph also frees its slot.
-            slots = self._pool.setdefault(key, [])
-            slot = next((s for s in slots if s.owner is None or s.owner() is None), None)
             if compressed:
                 # One byte per element plus the four-byte per-tensor scale.
                 _, required = _fp8_payload_layout(tensor.numel())
@@ -191,57 +192,68 @@ class ReusableActivationOffloader:
             else:
                 required = tensor.numel()
                 storage_dtype = tensor.dtype
-            if slot is None or slot.storage.numel() < required:
-                element_size = 1 if compressed else tensor.element_size()
-                capacity = _pinned_capacity(tensor.numel(), required, element_size, self._growth_mib)
-                storage = torch.empty(capacity, dtype=storage_dtype, device="cpu", pin_memory=True)
+            lock = getattr(self, "_lock", None)
+            with lock if lock is not None else nullcontext():
+                slots = self._pool.setdefault(key, [])
+                slot = next((s for s in slots if not s.reserved and (s.owner is None or s.owner() is None)), None)
                 if slot is None:
-                    slot = _PinnedBuffer(storage)
+                    slot = _PinnedBuffer(torch.empty(0, dtype=storage_dtype, device="cpu"), reserved=True)
                     slots.append(slot)
                 else:
-                    slot.storage = storage
-            storage = slot.storage
-            cpu = storage[:required] if compressed else storage[:required].view(tensor.shape)
-            compute_stream = torch.cuda.current_stream(tensor.device)
-            # The side stream may not read the activation before compute has
-            # produced it.
-            produced = torch.cuda.Event()
-            produced.record(compute_stream)
-            event = torch.cuda.Event()
-            with torch.cuda.stream(self._d2h_stream):
-                self._d2h_stream.wait_event(produced)
-                # Graph disposal can precede completion of a speculative H2D.
-                # Prior writes already share this D2H stream.
-                if slot.last_read is not None:
-                    self._d2h_stream.wait_event(slot.last_read)
-                    slot.last_read = None
-                # Quantizing here rather than before ``produced`` keeps the cast
-                # off the compute stream -- the whole point of the dedicated D2H
-                # stream is that offloading a block overlaps the next block's
-                # forward -- and the wait above already orders it after the
-                # producer, so it cannot read a half-written activation.
-                payload = self._quantize(tensor) if compressed else tensor
-                cpu.copy_(payload, non_blocking=True)
-                event.record(self._d2h_stream)
-            # The GPU activation is now read by a stream other than the one that
-            # allocated it; without this the caching allocator may hand its
-            # memory to a later compute-stream allocation while the copy is in
-            # flight. Same hand-off the H2D side registers in _materialize.
-            tensor.record_stream(self._d2h_stream)
-            handle = _OffloadedTensor(
-                block_index,
-                current_ordinal,
-                cpu,
-                tensor.device,
-                event,
-                compressed=compressed,
-                shape=tensor.shape,
-                dtype=tensor.dtype,
-                numel=tensor.numel(),
-                invocation=invocation,
-                slot=slot,
-            )
-            slot.owner = weakref.ref(handle)
+                    slot.reserved = True
+            try:
+                if slot.storage.numel() < required:
+                    element_size = 1 if compressed else tensor.element_size()
+                    capacity = _pinned_capacity(tensor.numel(), required, element_size, self._growth_mib)
+                    slot.storage = torch.empty(capacity, dtype=storage_dtype, device="cpu", pin_memory=True)
+                storage = slot.storage
+                cpu = storage[:required] if compressed else storage[:required].view(tensor.shape)
+                compute_stream = torch.cuda.current_stream(tensor.device)
+                # The side stream may not read the activation before compute has
+                # produced it.
+                produced = torch.cuda.Event()
+                produced.record(compute_stream)
+                event = torch.cuda.Event()
+                with torch.cuda.stream(self._d2h_stream):
+                    self._d2h_stream.wait_event(produced)
+                    # Graph disposal can precede completion of a speculative H2D.
+                    # Prior writes already share this D2H stream.
+                    if slot.last_read is not None:
+                        self._d2h_stream.wait_event(slot.last_read)
+                        slot.last_read = None
+                    # Quantizing here rather than before ``produced`` keeps the cast
+                    # off the compute stream -- the whole point of the dedicated D2H
+                    # stream is that offloading a block overlaps the next block's
+                    # forward -- and the wait above already orders it after the
+                    # producer, so it cannot read a half-written activation.
+                    payload = self._quantize(tensor) if compressed else tensor
+                    cpu.copy_(payload, non_blocking=True)
+                    event.record(self._d2h_stream)
+                # The GPU activation is now read by a stream other than the one that
+                # allocated it; without this the caching allocator may hand its
+                # memory to a later compute-stream allocation while the copy is in
+                # flight. Same hand-off the H2D side registers in _materialize.
+                tensor.record_stream(self._d2h_stream)
+                handle = _OffloadedTensor(
+                    block_index,
+                    current_ordinal,
+                    cpu,
+                    tensor.device,
+                    event,
+                    compressed=compressed,
+                    shape=tensor.shape,
+                    dtype=tensor.dtype,
+                    numel=tensor.numel(),
+                    invocation=invocation,
+                    slot=slot,
+                )
+                with lock if lock is not None else nullcontext():
+                    slot.owner = weakref.ref(handle)
+                    slot.reserved = False
+            except BaseException:
+                with lock if lock is not None else nullcontext():
+                    slot.reserved = False
+                raise
             self._handles[(invocation, block_index, current_ordinal)] = handle
             return handle
 

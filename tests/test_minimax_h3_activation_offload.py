@@ -634,3 +634,57 @@ def test_activation_growth_toml_validation(tmp_path) -> None:
     args = parser.parse_args(["--sdpa", "--h3_activation_offload_growth_mib", "4"])
     with pytest.raises(ValueError, match="requires --h3_reusable_activation_offload"):
         MiniMaxH3NetworkTrainer().handle_model_specific_args(args)
+
+
+def test_concurrent_pack_reserves_distinct_pinned_slots_and_releases_on_error(cpu_offloader, monkeypatch) -> None:
+    import threading
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    original_event = torch.cuda.Event
+
+    def slow_event(*args, **kwargs):
+        # Force both pack() threads to overlap between slot selection and handle publish.
+        barrier.wait()
+        return original_event(*args, **kwargs)
+
+    # Warm one free slot first so both threads contend for the same initially unowned slot.
+    first = torch.tensor(2.0, requires_grad=True)
+    _checkpoint_square(cpu_offloader, first).backward()
+    assert len(cpu_offloader._pool[(0, 0, torch.float32, False)]) == 1
+
+    monkeypatch.setattr(torch.cuda, "Event", slow_event)
+    outputs: list[torch.Tensor] = []
+    inputs = [torch.tensor(2.0, requires_grad=True), torch.tensor(3.0, requires_grad=True)]
+    errors: list[BaseException] = []
+
+    def run(idx: int) -> None:
+        try:
+            outputs.append((idx, _checkpoint_square(cpu_offloader, inputs[idx])))
+        except BaseException as exc:  # pragma: no cover - diagnostic
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert len(cpu_offloader._pool[(0, 0, torch.float32, False)]) == 2
+    monkeypatch.setattr(torch.cuda, "Event", original_event)
+    sum(out for _, out in outputs).backward()
+    assert [inp.grad.item() for inp in inputs] == [4.0, 6.0]
+
+    # A failure during packing must release the slot reservation for reuse.
+    def boom(*args, **kwargs):
+        raise RuntimeError("injected pack failure")
+
+    monkeypatch.setattr(torch.cuda, "Event", boom)
+    with pytest.raises(RuntimeError, match="injected pack failure"):
+        _checkpoint_square(cpu_offloader, torch.tensor(5.0, requires_grad=True))
+    slots = cpu_offloader._pool[(0, 0, torch.float32, False)]
+    assert all(not slot.reserved for slot in slots)
+    monkeypatch.setattr(torch.cuda, "Event", original_event)
+    check = torch.tensor(7.0, requires_grad=True)
+    _checkpoint_square(cpu_offloader, check).backward()
+    assert check.grad.item() == 14.0
+    assert len(cpu_offloader._pool[(0, 0, torch.float32, False)]) == 2

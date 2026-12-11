@@ -124,6 +124,39 @@ def test_backward_writeback_once_per_updated_master(cpu_ring, ring_class, size, 
     assert [flat._version - old for flat, old in zip(masters, versions)] == [0] * stop + [1] * (6 - stop)
 
 
+@pytest.mark.parametrize("ring_class,size", [(TrainableBlockRingOffloader, 2), (DisplacedRing, 3)])
+@pytest.mark.parametrize("replay_rank", [0, 2])
+@torch.no_grad()
+def test_single_nonterminal_replay_flushes_update_without_spurious_forward_writeback(cpu_ring, ring_class, size, replay_rank):
+    model, ring, _, _ = cpu_ring(num_blocks=7, blocks_to_swap=6 - size, ring_size=size, ring_class=ring_class)
+    blocks = model.blocks
+    versions = [flat._version for flat in ring.cpu_flat.values()]
+
+    def forward():
+        for index in range(len(blocks)):
+            ring.wait_for_block(index)
+            ring.wait_for_block(index)
+            ring.submit_move_blocks_forward(blocks, index)
+
+    # Back-to-back pure forwards without explicit finish_truncated_backward must not write back.
+    forward()
+    forward()
+    masters = list(ring.cpu_flat.values())
+    assert [flat._version - old for flat, old in zip(masters, versions)] == [0] * 6
+
+    # Replaying a single nonterminal rank must write back its update on finish_truncated_backward.
+    target_idx = ring.stream_idx[replay_rank]
+    ring.wait_for_block(target_idx)
+    blocks[target_idx].weight.add_(100)
+    ring.finish_truncated_backward(blocks)
+    forward()
+
+    assert [ring._views(flat)[0][0].item() for flat in masters] == [
+        index + (100 if rank == replay_rank else 0) for rank, index in enumerate(ring.stream_idx)
+    ]
+    assert [flat._version - old for flat, old in zip(masters, versions)] == [1 if rank == replay_rank else 0 for rank in range(6)]
+
+
 def test_residency_round_trip_keeps_parameters_and_common_masters(cpu_ring):
     model, ring, _, allocations = cpu_ring(pool_blocks=3)
     parameter = model.blocks[1].weight
