@@ -3785,7 +3785,8 @@ def test_h3_sparse_teacher_restores_disabled_adapter_after_teacher_error():
     assert transformer.reference_sparse_config.topk_blocks == 4
 
 
-def test_h3_sparse_teacher_eval_only_skips_all_parameter_updates():
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_h3_sparse_teacher_eval_only_skips_all_parameter_updates(batch_size):
     args = create_parser().parse_args(
         [
             "--h3_sparse_router",
@@ -3803,14 +3804,18 @@ def test_h3_sparse_teacher_eval_only_skips_all_parameter_updates():
     network = _ToggleNetwork(transformer)
     before = transformer.scale.detach().clone()
 
+    args.h3_batched_microbatch = True
+    accelerator = _FakeAccelerator()
+    accelerator.backward = lambda loss: pytest.fail("evaluation attempted backward")
+    trainer.backend.predict_training_batched = lambda *a, **kw: pytest.fail("evaluation used plain loss")
     loss, metrics = trainer.process_batch(
         args,
-        _FakeAccelerator(),
+        accelerator,
         transformer,
         network,
-        {"timesteps": [0.5], H3_REFERENCE_KINDS_KEY: [torch.tensor([0])]},
-        torch.zeros(1, 24, 2, 2, 2),
-        torch.ones(1, 24, 2, 2, 2),
+        {"timesteps": [0.5] * batch_size, H3_REFERENCE_KINDS_KEY: [torch.tensor([0])] * batch_size},
+        torch.zeros(batch_size, 24, 2, 2, 2),
+        torch.ones(batch_size, 24, 2, 2, 2),
         None,
         torch.float32,
         torch.float32,
@@ -8686,7 +8691,7 @@ class _RecordingBatchedBackend:
         self.invocations = []
         self.fail_multi = fail_multi
 
-    def predict_training_batched(self, transformer, calls, text_rows_padded_to):
+    def predict_training_batched(self, transformer, calls, text_rows_padded_to, *, independent_timesteps=False):
         if self.fail_multi and len(calls) > 1:
             raise ValueError("synthetic heterogeneous layout")
         self.invocations.append((len(calls), int(text_rows_padded_to)))
@@ -8719,6 +8724,97 @@ def _long_video_batch(tokens_a: int, tokens_b: int, *, latent_frames=40, lh=32, 
     }
 
 
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("h3_projection_scale", 1.5),
+        ("h3_sparse_teacher_loss_weight", 0.5),
+        ("h3_sparse_teacher_only", True),
+        ("h3_sparse_teacher_eval_only", True),
+    ],
+)
+def test_batched_plain_step_rejects_nonplain_objectives(option, value):
+    backend = _RecordingBatchedBackend()
+    args, trainer = _grouping_trainer(backend)
+    setattr(args, option, value)
+    video, batch = _long_video_batch(2, 2, latent_frames=2, lh=2, lw=2)
+    assert (
+        trainer._try_batched_plain_step(
+            args, _FakeAccelerator(), object(), None, batch, video, torch.zeros_like(video), None, torch.float32, 0
+        )
+        is None
+    )
+    assert not backend.invocations
+
+
+@pytest.mark.parametrize(("pooled", "mixed"), [(False, False), (True, False), (True, True)])
+def test_batched_pool_focus_modality_and_gradients_match_serial(pooled, mixed):
+    video, batch = _long_video_batch(2, 2, latent_frames=2, lh=2, lw=2)
+    video.fill_(0.25)
+    batch["timesteps"] = [0.1, 0.75] if pooled else None
+    batch[h3_train_network.H3_REFERENCE_MODALITY_PROBABILITIES_KEY] = torch.tensor([[0, 1, 0], [0, 0, 1] if mixed else [0, 1, 0]])
+
+    class Backend:
+        def __init__(self):
+            self.scale = torch.tensor(0.7, requires_grad=True)
+            self.seen = []
+            self.groups = []
+
+        def predict_training(self, transformer, batch, video, audio, video_timestep, audio_timestep, **kwargs):
+            self.seen.append((kwargs.get("reference_modality", "av"), 1.0 - video_timestep.item()))
+            return H3ModelPrediction(video * self.scale, None)
+
+        def predict_training_batched(self, transformer, calls, text_rows_padded_to, *, independent_timesteps=False):
+            assert independent_timesteps == pooled
+            self.groups.append(len(calls))
+            return [
+                self.predict_training(
+                    transformer,
+                    call["batch"],
+                    call["video_hidden_states"],
+                    None,
+                    call["video_timestep"],
+                    None,
+                    reference_modality=call.get("reference_modality"),
+                )
+                for call in calls
+            ]
+
+    def run(batched):
+        backend = Backend()
+        args, trainer = _grouping_trainer(backend)
+        args.h3_batched_microbatch = batched
+        args.timestep_sampling = "uniform"
+        args.h3_shift_video = 1.0
+        args.h3_timestep_focus_probability = 1.0
+        args.h3_timestep_focus_min, args.h3_timestep_focus_max = 0.4, 0.8
+        args.weighting_scheme = "sigma_sqrt"
+        args.h3_mask_probability = 0.5
+        trainer._configured_recipes = lambda: (True, False)
+        trainer._recipe_probability_generator = torch.Generator().manual_seed(42)
+        accelerator = _FakeAccelerator()
+        if not pooled:
+            trainer._base_sigma = lambda *args: torch.tensor([0.1])
+        loss, metrics = trainer.process_batch(
+            args, accelerator, object(), None, batch, video, torch.ones_like(video), None, torch.float32, torch.float32, None, 0
+        )
+        trainer.backward_loss(accelerator, loss)
+        assert bool(metrics.get("h3/batched_microbatch")) == batched
+        expected_groups = [1, 1] if mixed else [2]
+        assert backend.groups == (expected_groups if batched else [])
+        modalities, sigmas = zip(*sorted(backend.seen, key=lambda item: item[1]), strict=True)
+        assert modalities == ("video", "audio" if mixed else "video")
+        assert sigmas == pytest.approx([0.44, 0.7 if pooled else 0.44])
+        state = trainer._recipe_probability_generator.get_state()
+        trainer._recipe_probability_generator.manual_seed(42)
+        trainer._draw_step_recipe(accelerator, args)
+        assert torch.equal(state, trainer._recipe_probability_generator.get_state())
+        assert backend.scale.grad is not None
+        return loss.detach(), backend.scale.grad
+
+    torch.testing.assert_close(run(True), run(False))
+
+
 @pytest.mark.parametrize("independent", [False, True])
 def test_batched_timestep_weights_and_optional_masks_reach_each_item(independent):
     residuals = torch.full((2,), 3.0, requires_grad=True)
@@ -8741,6 +8837,7 @@ def test_batched_timestep_weights_and_optional_masks_reach_each_item(independent
     sigmas = iter([torch.tensor([0.25]), torch.tensor([1.0])])
     trainer._base_sigma = lambda *args: next(sigmas)
     video, batch = _long_video_batch(2, 2, latent_frames=2, lh=2, lw=2)
+    batch["timesteps"] = None  # Exercise shared sampling without a bucket pool.
     video.zero_()
     batch["video_loss_mask"] = [None, torch.full((2, 2, 2), 0.5)]
     loss, _ = trainer.process_batch(

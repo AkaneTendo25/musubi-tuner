@@ -16,7 +16,7 @@ import sys
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from multiprocessing import Value
 from pathlib import Path
 from types import SimpleNamespace
@@ -1424,6 +1424,27 @@ def _null_anchor_weight_at(args, global_step: int) -> float:
     total = max(1, int(getattr(args, "max_train_steps", 0) or 0))
     fraction = min(1.0, max(0.0, float(global_step) / float(total)))
     return start + (float(end) - start) * fraction
+
+
+@dataclass(frozen=True)
+class _H3Objective:
+    projection_scale: float | None
+    sparse_teacher_weight: float
+    teacher_only: bool
+    eval_only: bool
+
+    @classmethod
+    def from_args(cls, args):
+        return cls(
+            getattr(args, "h3_projection_scale", None),
+            float(getattr(args, "h3_sparse_teacher_loss_weight", 0.0) or 0.0),
+            bool(getattr(args, "h3_sparse_teacher_only", False)),
+            bool(getattr(args, "h3_sparse_teacher_eval_only", False)),
+        )
+
+    @property
+    def plain(self) -> bool:
+        return self.projection_scale is None and not (self.sparse_teacher_weight or self.teacher_only or self.eval_only)
 
 
 def _apply_timestep_focus(base: torch.Tensor, low: float, high: float, probability: float) -> torch.Tensor:
@@ -5774,6 +5795,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     parameter.register_post_accumulate_grad_hook(make_hook(parameter, group_index))
 
     def _internal_backward(self, accelerator, loss, *, final=False) -> None:
+        if getattr(self, "_batch_read_only", False):
+            return
         # Apply the same correction after auxiliary, item or group weighting.
         loss = self._scale_backward_loss(loss)
         # The hook and trainer share this accelerator, including on autograd
@@ -9674,38 +9697,46 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         selected = int(torch.multinomial(probabilities, 1).item())
         return ("av", "video", "audio")[selected]
 
-    def _try_batched_plain_step(
-        self,
-        args: argparse.Namespace,
-        accelerator: Accelerator,
-        transformer,
-        network,
-        batch: dict[str, torch.Tensor],
-        latents: torch.Tensor,
-        noise: torch.Tensor,
-        noise_scheduler,
-        dit_dtype: torch.dtype,
-        global_step: int,
-    ) -> tuple[torch.Tensor, dict[str, float]] | None:
-        """Run one plain data step for the whole batch through a single forward.
+    def _sample_step_sigma(self, args, accelerator, batch, latents, noise, noise_scheduler, dit_dtype, is_image):
+        scheduler_args = args
+        if is_image:
+            patch_h, patch_w = VIDEO_DIT_PATCH_SIZE[-2:]
+            latent_height, latent_width = latents.shape[-2:]
+            if latent_height % patch_h or latent_width % patch_w:
+                raise ValueError("MiniMax H3 image latent dimensions must be divisible by the spatial patch size")
+            scheduler_args = _image_scheduler_args(args)
 
-        Returns ``None`` whenever anything about the step deviates from the
-        plain objective -- an auxiliary branch active, caption dropout, a drawn
-        per-frame sigma jitter, a teacher or CREPA install -- and the caller
-        falls back to the per-item loop, which keeps every one of those paths
-        exactly as it is. Structural incompatibilities (heterogeneous packed
-        layouts) surface as ``ValueError`` from the backend and fall back too.
-        The returned loss is live: the base loop's ``backward_loss`` runs it.
-        """
-        del global_step
-        batch_size = int(latents.shape[0])
-        if batch_size < 2 or not getattr(args, "h3_batched_microbatch", False):
-            return None
-        independent = getattr(args, "h3_multi_timestep_per_clip", False)
-        batched = getattr(self.backend, "predict_training_batched", None)
-        if not callable(batched):
-            return None
-        if (
+        _, scheduler_timesteps = super().get_noisy_model_input_and_timesteps(
+            scheduler_args,
+            noise,
+            latents,
+            batch["timesteps"],
+            noise_scheduler,
+            accelerator.device,
+            dit_dtype,
+            return_noisy=False,
+        )
+        base_sigma = self._base_sigma(scheduler_args, noise_scheduler, scheduler_timesteps, accelerator.device)
+        if is_image and _image_needs_post_sampling_shift(args):
+            base_sigma = shift_sigma(base_sigma, args.h3_image_flow_shift)
+        if not is_image:
+            base_sigma = _apply_timestep_focus(
+                base_sigma,
+                args.h3_timestep_focus_min,
+                args.h3_timestep_focus_max,
+                args.h3_timestep_focus_probability,
+            )
+        return base_sigma
+
+    def _bind_step_conditioning(self, inputs, batch, recipe):
+        self._step_spatial_density_scale = self._draw_spatial_density_scale()
+        self._step_recipe = recipe
+        self._step_mask = self._draw_step_mask(inputs, tuple(VIDEO_DIT_PATCH_SIZE), batch)
+        self._step_keyframes = self._resolve_keyframe_anchors(inputs.video)
+        self._step_guides = self._resolve_guide_specs(inputs.video, inputs.audio)
+
+    def _can_batch_plain_objective(self, args, independent):
+        return _H3Objective.from_args(args).plain and not (
             args.h3_guidance_distillation_scale is not None
             or getattr(args, "h3_repair_reference", None) is not None
             or self._reamplify_schedule is not None
@@ -9726,13 +9757,46 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             or (args.h3_caption_dropout_rate > 0 and not independent)
             or self._frame_sigma_jitter > 0
             or bool(getattr(self, "_adapter_prompt_only", False))
-        ):
+        )
+
+    def _try_batched_plain_step(
+        self,
+        args: argparse.Namespace,
+        accelerator: Accelerator,
+        transformer,
+        network,
+        batch: dict[str, torch.Tensor],
+        latents: torch.Tensor,
+        noise: torch.Tensor,
+        noise_scheduler,
+        dit_dtype: torch.dtype,
+        global_step: int,
+        *,
+        recipe=None,
+    ) -> tuple[torch.Tensor, dict[str, float]] | None:
+        """Run one plain data step for the whole batch through a single forward.
+
+        Returns ``None`` whenever anything about the step deviates from the
+        plain objective -- an auxiliary branch active, caption dropout, a drawn
+        per-frame sigma jitter, a teacher or CREPA install -- and the caller
+        falls back to the per-item loop, which keeps every one of those paths
+        exactly as it is. Structural incompatibilities (heterogeneous packed
+        layouts) replay the prepared calls individually. Multiple groups
+        backpropagate here, while one group returns a live loss.
+        """
+        del global_step
+        batch_size = int(latents.shape[0])
+        if batch_size < 2 or not getattr(args, "h3_batched_microbatch", False):
+            return None
+        independent = getattr(args, "h3_multi_timestep_per_clip", False)
+        batched = getattr(self.backend, "predict_training_batched", None)
+        if not callable(batched):
+            return None
+        if not self._can_batch_plain_objective(args, independent) or getattr(self, "_batch_read_only", False):
             return None
         has_video = "latents" in batch or latents.ndim == 5
-        has_audio = H3_AUDIO_LATENTS_KEY in batch
         if not has_video:
             return None
-        del has_audio
 
         items = []
         for index in range(batch_size):
@@ -9758,53 +9822,37 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             audio_noise = torch.randn_like(audio_latents) if audio_latents is not None else None
             items.append((item_batch, video_latents, audio_latents, video_noise, audio_noise))
 
-        first_batch, first_video, first_audio, first_video_noise, first_audio_noise = items[0]
-        _require_one_frame_opt_in(args, first_batch, first_video)
-        is_image = first_video.shape[2] == 1 or _one_frame_target_slot_count(first_batch) > 0
-        scheduler_args = _image_scheduler_args(args) if is_image else args
-
-        def sample_sigma(item_batch, video, video_noise):
-            _, scheduler_timesteps = super(MiniMaxH3NetworkTrainer, self).get_noisy_model_input_and_timesteps(
-                scheduler_args,
-                video_noise,
-                video,
-                item_batch["timesteps"],
-                noise_scheduler,
-                accelerator.device,
-                dit_dtype,
-                return_noisy=False,
-            )
-            sigma = self._base_sigma(scheduler_args, noise_scheduler, scheduler_timesteps, accelerator.device)
-            if is_image and _image_needs_post_sampling_shift(args):
-                sigma = shift_sigma(sigma, args.h3_image_flow_shift)
-            return sigma
-
-        base_sigma = None if independent else sample_sigma(first_batch, first_video, first_video_noise)
+        # A bucket pool supplies a uniform draw per item. Only an unpooled
+        # ordinary batch can share the sampled sigma.
+        per_item_sigma = independent or batch["timesteps"] is not None
+        base_sigma = None
         inputs_items = []
+        modalities = []
         for item_batch, video_latents, audio_latents, video_noise, audio_noise in items:
+            _require_one_frame_opt_in(args, item_batch, video_latents)
+            is_image = video_latents.shape[2] == 1 or _one_frame_target_slot_count(item_batch) > 0
+            # A multi-timestep pair repeats one clip with shared conditioning.
+            modalities.append(modalities[0] if independent and modalities else self._draw_reference_modality(item_batch))
+            if per_item_sigma or base_sigma is None:
+                base_sigma = self._sample_step_sigma(
+                    args, accelerator, item_batch, video_latents, video_noise, noise_scheduler, dit_dtype, is_image
+                )
             inputs_items.append(
                 prepare_joint_noisy_inputs(
                     video_latents,
                     audio_latents,
                     video_noise,
                     audio_noise,
-                    sample_sigma(item_batch, video_latents, video_noise) if independent else base_sigma,
+                    base_sigma,
                     video_shift=1.0 if is_image else args.h3_shift_video,
                     audio_shift=1.0 if is_image else args.h3_shift_audio,
                 )
             )
-        # The step-shared conditioning state is drawn once, from the first
-        # item's inputs, so every item in the batch sees the same anchors,
-        # mask and presentation the per-item path would have drawn once anyway.
-        self._step_reference_modality = self._draw_reference_modality(items[0][0]) if independent else "av"
-        self._step_spatial_density_scale = self._draw_spatial_density_scale()
-        self._step_recipe = self._draw_step_recipe(accelerator, args)
         self._step_row_video_timestep = None
         self._step_qwen_control_dropout = False
         first_inputs = inputs_items[0]
-        self._step_mask = self._draw_step_mask(first_inputs, tuple(VIDEO_DIT_PATCH_SIZE), batch)
-        self._step_keyframes = self._resolve_keyframe_anchors(first_inputs.video)
-        self._step_guides = self._resolve_guide_specs(first_inputs.video, first_inputs.audio)
+        self._step_reference_modality = modalities[0]
+        self._bind_step_conditioning(first_inputs, batch, recipe)
 
         conditioning = "prompt"
         tag_key = H3_TEXT_TOKEN_TAGS_KEY
@@ -9821,7 +9869,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
         calls = []
         token_counts = []
-        for (item_batch, *_), inputs in zip(items, inputs_items, strict=True):
+        for (item_batch, *_), inputs, modality in zip(items, inputs_items, modalities, strict=True):
+            self._step_reference_modality = modality
             calls.append(self._predict_call(accelerator, item_batch, inputs, conditioning=conditioning))
             tags = item_batch[tag_key]
             tags = tags[0] if isinstance(tags, (list, tuple)) else tags
@@ -9841,26 +9890,21 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if first_video is not None and first_video.ndim == 5
             else 0
         )
-        if latent_rows > _BATCHED_MASKLESS_ROW_LIMIT:
-            groups: dict[int, list[int]] = {}
-            for index, count in enumerate(token_counts):
-                groups.setdefault(count, []).append(index)
-        else:
-            groups = {max(token_counts): list(range(batch_size))}
+        groups: dict[tuple[int, str], list[int]] = {}
+        max_tokens = max(token_counts)
+        for index, count in enumerate(token_counts):
+            padded_to = count if latent_rows > _BATCHED_MASKLESS_ROW_LIMIT else max_tokens
+            groups.setdefault((padded_to, modalities[index]), []).append(index)
 
         def run_group(indices: list[int], padded_to: int):
             with accelerator.autocast(), h3_profile_scope("h3.forward.batched"):
                 selected = [calls[index] for index in indices]
-                if independent:
+                if per_item_sigma:
                     return batched(transformer, selected, padded_to, independent_timesteps=True)
                 return batched(transformer, selected, padded_to)
 
         video_weight = args.h3_video_loss_weight
         audio_weight = args.h3_audio_loss_weight
-        video_sample_weight = self._sample_weight(args, first_inputs.video_sigma) if has_video else None
-        audio_sample_weight = (
-            self._sample_weight(args, first_inputs.audio_sigma, modality="audio") if first_inputs.audio is not None else None
-        )
 
         def item_loss(prediction, index: int):
             inputs = inputs_items[index]
@@ -9886,11 +9930,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 inputs,
                 video_mask=effective_video_mask,
                 audio_mask=effective_audio_mask,
-                video_sample_weight=self._sample_weight(args, inputs.video_sigma) if independent else video_sample_weight,
+                video_sample_weight=self._sample_weight(args, inputs.video_sigma),
                 audio_sample_weight=(
-                    self._sample_weight(args, inputs.audio_sigma, modality="audio")
-                    if independent and inputs.audio_sigma is not None
-                    else audio_sample_weight
+                    self._sample_weight(args, inputs.audio_sigma, modality="audio") if inputs.audio_sigma is not None else None
                 ),
                 balance=args.h3_loss_balance,
                 mask_normalization=args.h3_loss_mask_normalization,
@@ -9905,7 +9947,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         multi_group = len(group_plan) > 1
         if multi_group:
             self._check_multi_backward(args, "Splitting the batch by text length")
-        for group_position, (padded_to, indices) in enumerate(group_plan):
+        for group_position, ((padded_to, _), indices) in enumerate(group_plan):
             try:
                 group_predictions = run_group(indices, padded_to)
             except ValueError as error:
@@ -9975,7 +10017,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         global_step: int,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         self._batch_backward_performed = False
-        self._sparse_teacher_eval_step = bool(getattr(args, "h3_sparse_teacher_eval_only", False))
+        self._batch_read_only = self.skip_optimizer_step(args, accelerator, network, transformer, global_step)
         self._adapter_network = network
         self._reamplify_last_global_step = int(global_step)
         self._step_reamplify_active = False
@@ -10071,7 +10113,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # falls through to the per-item loop below. The returned loss is live,
         # so backward_loss drives it in one call.
         batched = self._try_batched_plain_step(
-            args, accelerator, transformer, network, batch, latents, noise, noise_scheduler, dit_dtype, global_step
+            args, accelerator, transformer, network, batch, latents, noise, noise_scheduler, dit_dtype, global_step, recipe=recipe
         )
         if batched is not None:
             # The fast path itself decides whether the backward already ran
@@ -10081,7 +10123,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if getattr(args, "h3_multi_timestep_per_clip", False):
             raise ValueError("--h3_multi_timestep_per_clip requires the native plain batched objective")
 
-        self._check_multi_backward(args, f"Serial batch_size={batch_size}")
+        if not self._batch_read_only:
+            self._check_multi_backward(args, f"Serial batch_size={batch_size}")
         # The released H3 transformer accepts one shared packed layout, while
         # prompts, references and task presentations are variable-length. Run
         # each packed item independently and backpropagate its scaled loss
@@ -10124,7 +10167,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     rollout_inactive_drawn_override=inactive_drawn,
                     crepa_update_similarity_threshold=False,
                 )
-                self._internal_backward(accelerator, item_loss / batch_size, final=index + 1 == batch_size)
+                if not self._batch_read_only:
+                    self._internal_backward(accelerator, item_loss / batch_size, final=index + 1 == batch_size)
             if "crepa/alignment" in metrics:
                 crepa_alignments.append(metrics["crepa/alignment"])
             losses.append(item_loss.detach())
@@ -10136,7 +10180,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             averaged_metrics["crepa/cutoff"] = float(self._crepa._cutoff_active)
             if self._crepa._similarity_ema is not None:
                 averaged_metrics["crepa/alignment_ema"] = self._crepa._similarity_ema
-        self._batch_backward_performed = True
+        self._batch_backward_performed = not self._batch_read_only
         return torch.stack(losses).mean(), self._materialize_metrics(averaged_metrics)
 
     def backward_loss(self, accelerator: Accelerator, loss: torch.Tensor) -> None:
@@ -10153,8 +10197,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 self._crepa.clear_step()
 
     def skip_optimizer_step(self, args, accelerator, network, transformer, global_step: int) -> bool:
-        del args, accelerator, network, transformer, global_step
-        return bool(getattr(self, "_sparse_teacher_eval_step", False))
+        del accelerator, network, transformer, global_step
+        return _H3Objective.from_args(args).eval_only
 
     @staticmethod
     def _materialize_metrics(metrics: dict) -> dict[str, float]:
@@ -10320,34 +10364,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 f"carry both; this batch carries {present}. Cache the dataset with target_modalities = ['video', 'audio']."
             )
 
-        scheduler_args = args
-        if is_image:
-            patch_h, patch_w = VIDEO_DIT_PATCH_SIZE[-2:]
-            latent_height, latent_width = video_latents.shape[-2:]
-            if latent_height % patch_h or latent_width % patch_w:
-                raise ValueError("MiniMax H3 image latent dimensions must be divisible by the spatial patch size")
-            scheduler_args = _image_scheduler_args(args)
-
-        _, scheduler_timesteps = super().get_noisy_model_input_and_timesteps(
-            scheduler_args,
-            noise,
-            latents,
-            batch["timesteps"],
-            noise_scheduler,
-            accelerator.device,
-            dit_dtype,
-            return_noisy=False,
-        )
-        base_sigma = self._base_sigma(scheduler_args, noise_scheduler, scheduler_timesteps, accelerator.device)
-        if is_image and _image_needs_post_sampling_shift(args):
-            base_sigma = shift_sigma(base_sigma, args.h3_image_flow_shift)
-        if not is_image:
-            base_sigma = _apply_timestep_focus(
-                base_sigma,
-                args.h3_timestep_focus_min,
-                args.h3_timestep_focus_max,
-                args.h3_timestep_focus_probability,
-            )
+        base_sigma = self._sample_step_sigma(args, accelerator, batch, latents, noise, noise_scheduler, dit_dtype, is_image)
         inputs = prepare_joint_noisy_inputs(
             video_latents,
             audio_latents,
@@ -10364,17 +10381,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         inputs, self._step_row_video_timestep = self._apply_frame_sigma_jitter(
             args, inputs, video_latents, video_noise, base_sigma, is_image
         )
-        self._step_spatial_density_scale = self._draw_spatial_density_scale()
-        # Bind this step's conditioning recipe before anything reads it. ``None``
-        # means no mixing is configured, so the mask draw and the extension
-        # context below behave exactly as they did before recipe mixing existed.
-        self._step_recipe = recipe_override if recipe_override is not None else self._draw_step_recipe(accelerator, args)
-        self._step_mask = self._draw_step_mask(inputs, tuple(VIDEO_DIT_PATCH_SIZE), batch)
-        # Drawn once per step for the same reason the mask is: the guidance and
-        # base-preservation branches must condition on the same anchors as the
-        # trainable branch, or the guidance correction inverts a different field.
-        self._step_keyframes = self._resolve_keyframe_anchors(inputs.video)
-        self._step_guides = self._resolve_guide_specs(inputs.video, inputs.audio)
+        self._bind_step_conditioning(inputs, batch, recipe_override)
 
         # H3 trains one item per step, so caption dropout is a single draw rather
         # than a per-sample mask. A dropped step trains the unconditional branch,
@@ -10487,7 +10494,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         else:
             cfg_consistency_active = False
         cfg_base_prompt = cfg_adapted_empty = None
-        projection_scale = getattr(args, "h3_projection_scale", None)
+        objective = _H3Objective.from_args(args)
+        projection_scale = objective.projection_scale
         projection_active = projection_scale is not None and conditioning == "prompt"
         projection_references = None
         reamplify_active = bool(self._step_reamplify_active)
@@ -10603,7 +10611,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         dop_backward = dop_active and _dop_sigma_active(args, step_video_sigma)
         if dop_backward or two_teacher_active:
             self._check_multi_backward(args, "DOP" if dop_backward else "Two-teacher supervision")
-        sparse_teacher_weight = float(getattr(args, "h3_sparse_teacher_loss_weight", 0.0) or 0.0)
+        sparse_teacher_weight = objective.sparse_teacher_weight
         sparse_config = getattr(transformer, "reference_sparse_config", None)
         if sparse_teacher_weight > 0:
             if network is None:
@@ -11533,7 +11541,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if self._crepa is not None:
             self._crepa.begin_step(use_crepa, global_step)
         try:
-            with torch.no_grad() if getattr(args, "h3_sparse_teacher_eval_only", False) else nullcontext():
+            with torch.no_grad() if objective.eval_only else nullcontext():
                 if fused_primary_prediction is not None:
                     raw_prediction = fused_primary_prediction
                 elif primary_replay_rng is None and audio_student_arm is not None:
@@ -12122,7 +12130,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # the rollout anchor were already folded into ``loss``, so the objective is
         # the one captured when the rollout loss was formed.
         main_objective = rollout_main_objective if rollout_replaced else loss
-        if getattr(args, "h3_sparse_teacher_only", False):
+        if objective.teacher_only:
             loss = loss * 0
         if inactive_rollout_term is not None:
             loss = loss + inactive_rollout_term
@@ -12325,7 +12333,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 # reason: the reported average is the ordinary data loss a run
                 # without the flag would have logged, so two runs stay comparable.
                 average_loss = average_loss - null_anchor
-            if sparse_teacher_term is not None and not getattr(args, "h3_sparse_teacher_only", False):
+            if sparse_teacher_term is not None and not objective.teacher_only:
                 average_loss = average_loss - sparse_teacher_term
             if guidance_rescaled:
                 # Report the dense guidance objective so the running average stays
