@@ -62,6 +62,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_EMPTY_TEXT_HIDDEN_KEY,
     H3_EMPTY_TEXT_TOKEN_TAGS_KEY,
     H3_MAX_CAPTION_TOKENS_KEY,
+    H3_QWEN_CONTROL_VISUALS_KEY,
     H3_REFERENCE_KINDS_KEY,
     H3_REFERENCE_MODALITY_PROBABILITIES_KEY,
     H3_TEACHER_CONDITION_IDS as _TEACHER_CONDITION_IDS,
@@ -5281,6 +5282,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if not math.isfinite(dop_sigma_min) or not 0.0 <= dop_sigma_min < 1.0:
             raise ValueError("--h3_dop_sigma_min must be finite and lie in [0, 1)")
         if args.h3_dop_loss_weight > 0:
+            if args.h3_qwen_control_dropout_rate > 0:
+                raise ValueError(
+                    "--h3_dop_loss_weight cannot be combined with --h3_qwen_control_dropout_rate "
+                    "because DOP has no control-free text cache"
+                )
             if args.h3_dop_caption_mode == "bare":
                 if not args.h3_dop_trigger:
                     raise ValueError("--h3_dop_loss_weight with --h3_dop_caption_mode bare requires --h3_dop_trigger")
@@ -9578,7 +9584,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # Read here, so the guidance empty branch and the base-preservation
         # teacher condition on the same presentation as the trainable branch --
         # the same sharing the mask, the keyframes and the modality variant use.
-        if self._step_qwen_control_dropout:
+        if self._step_qwen_control_dropout and "dop" not in conditioning:
             extension_kwargs["qwen_control_dropout"] = True
         return {
             "batch": batch,
@@ -10305,6 +10311,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             )
         else:
             self._step_qwen_control_dropout = qwen_control_dropout_override
+        # Keep the draw synchronized across ranks even when this item has no controls.
+        self._step_qwen_control_dropout = self._step_qwen_control_dropout and H3_QWEN_CONTROL_VISUALS_KEY in batch
         self._step_reference_modality = self._draw_reference_modality(batch)
         has_video = "latents" in batch or latents.ndim == 5
         has_audio = H3_AUDIO_LATENTS_KEY in batch

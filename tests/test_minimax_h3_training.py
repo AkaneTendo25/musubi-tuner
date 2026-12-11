@@ -44,6 +44,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEXT_VISUAL_MAX_PIXELS_KEY,
     H3_VIDEO_GEOMETRY_KEY,
     qwen_control_dropout_key,
+    reference_variant_key,
     save_text_encoder_output_cache_minimax_h3,
 )
 from musubi_tuner.minimax_h3.crepa import H3CREPA, H3CREPAConfig, parse_crepa_config
@@ -2043,7 +2044,8 @@ def test_native_h3_strict_ref2va_still_rejects_text_only_conditioning():
         )
 
 
-def test_native_h3_ref2va_accepts_a_text_only_presentation_for_audio_only_references():
+@pytest.mark.parametrize("from_av", [False, True])
+def test_native_h3_ref2va_accepts_a_text_only_presentation_for_audio_only_references(from_av):
     # An audio-only reference set has no vision spans to show Qwen, so the
     # text-only presentation is legitimate; the reference bundle proves it.
     config = MiniMaxH3TransformerConfig(
@@ -2075,6 +2077,25 @@ def test_native_h3_ref2va_accepts_a_text_only_presentation_for_audio_only_refere
         H3_REFERENCE_AUDIO_ROWS_KEY: [torch.randn(2, 6)],
     }
 
+    if from_av:
+        batch[H3_REFERENCE_KINDS_KEY] = [torch.tensor([1])]
+        batch[H3_REFERENCE_VIDEO_SHAPES_KEY] = [torch.tensor([[1, 2, 2]])]
+        batch[H3_REFERENCE_VIDEO_ROWS_KEY] = [torch.randn(1, 16)]
+        for variant in ("audio", "video"):
+            for key in (H3_TEXT_HIDDEN_KEY, H3_TEXT_TOKEN_TAGS_KEY):
+                batch[reference_variant_key(key, variant)] = batch[key]
+        for variant in ("av", "video"):
+            with pytest.raises(ValueError, match="reference presentation"):
+                backend._prepare_training_forward(
+                    transformer,
+                    batch,
+                    torch.randn(1, 4, 1, 2, 2),
+                    torch.randn(1, 2, 6, 1),
+                    torch.tensor([0.4]),
+                    torch.tensor([0.7]),
+                    reference_modality=variant,
+                )
+
     prediction = backend.predict_training(
         transformer,
         batch,
@@ -2082,6 +2103,7 @@ def test_native_h3_ref2va_accepts_a_text_only_presentation_for_audio_only_refere
         torch.randn(1, 2, 6, 1),
         torch.tensor([0.4]),
         torch.tensor([0.7]),
+        reference_modality="audio" if from_av else "av",
     )
 
     assert torch.isfinite(prediction.video).all()
@@ -7150,7 +7172,7 @@ class _ControlDropoutBackend:
         )
 
 
-def _run_qwen_control_dropout(rate):
+def _run_qwen_control_dropout(rate, *, controls=True):
     args = create_parser().parse_args([])
     args.h3_qwen_control_dropout_rate = rate
     args.h3_guidance_distillation_scale = 3.0
@@ -7167,6 +7189,8 @@ def _run_qwen_control_dropout(rate):
         H3_EMPTY_TEXT_TOKEN_TAGS_KEY: [torch.ones(1, dtype=torch.long)],
     }
 
+    if controls:
+        batch[H3_QWEN_CONTROL_VISUALS_KEY] = [torch.tensor(1)]
     torch.manual_seed(0)
     _, metrics = trainer.process_batch(
         args,
@@ -7234,6 +7258,12 @@ def test_h3_qwen_control_dropout_draw_is_independent_of_the_global_cpu_stream(mo
     assert len(broadcasts) == 7 and all(source == 0 for _, source in broadcasts)
 
 
+def test_h3_qwen_control_dropout_skips_uncontrolled_items():
+    trainer, metrics = _run_qwen_control_dropout(1.0, controls=False)
+    assert trainer.backend.calls == [("empty", False), ("prompt", False), ("prompt", False)]
+    assert metrics["h3/qwen_control_dropout_active"] == 0.0
+
+
 def test_h3_qwen_control_dropout_requires_the_control_free_cache():
     config = MiniMaxH3TransformerConfig(
         num_attention_heads=2,
@@ -7274,6 +7304,24 @@ def test_h3_qwen_control_dropout_requires_the_control_free_cache():
     # With the twin cached, the control-free presentation is what reaches the model.
     batch[qwen_control_dropout_key(H3_TEXT_HIDDEN_KEY)] = [torch.randn(2, 8)]
     batch[qwen_control_dropout_key(H3_TEXT_TOKEN_TAGS_KEY)] = [torch.tensor([1, 1])]
+    plain = {
+        H3_CONDITIONING_TASK_KEY: batch[H3_CONDITIONING_TASK_KEY],
+        H3_TEXT_HIDDEN_KEY: [torch.randn(2, 8)],
+        H3_TEXT_TOKEN_TAGS_KEY: [torch.tensor([1, 1])],
+    }
+    mixed = {key: [value[0], plain[key][0] if key in plain else None] for key, value in batch.items()}
+    for index, expected in enumerate((batch[qwen_control_dropout_key(H3_TEXT_HIDDEN_KEY)][0], plain[H3_TEXT_HIDDEN_KEY][0])):
+        item = MiniMaxH3NetworkTrainer._slice_batch_item(mixed, index, 2)
+        prepared = backend._prepare_training_forward(
+            transformer,
+            item,
+            torch.randn(1, 4, 2, 2, 2),
+            torch.randn(1, 2, 6, 1),
+            torch.tensor([0.5]),
+            torch.tensor([0.5]),
+            qwen_control_dropout=True,
+        )
+        torch.testing.assert_close(prepared.text_source[0], expected)
     prediction = backend.predict_training(
         transformer,
         batch,

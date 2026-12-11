@@ -93,6 +93,24 @@ def test_h3_dop_identity_distinguishes_caption_modes_and_keeps_class_bytes() -> 
         dop_config_identity("sks", "", "prefix")
 
 
+def test_h3_dop_rejects_qwen_control_dropout() -> None:
+    args = create_parser().parse_args(
+        [
+            "--sdpa",
+            "--h3_dop_loss_weight",
+            "0.02",
+            "--h3_dop_trigger",
+            "sks",
+            "--h3_dop_caption_mode",
+            "bare",
+            "--h3_qwen_control_dropout_rate",
+            "0.5",
+        ]
+    )
+    with pytest.raises(ValueError, match="h3_dop_loss_weight.*h3_qwen_control_dropout_rate"):
+        MiniMaxH3NetworkTrainer().handle_model_specific_args(args)
+
+
 def test_h3_dop_bare_mode_needs_only_the_trigger() -> None:
     args = create_parser().parse_args(
         ["--sdpa", "--h3_dop_loss_weight", "0.02", "--h3_dop_trigger", "sks", "--h3_dop_caption_mode", "bare"]

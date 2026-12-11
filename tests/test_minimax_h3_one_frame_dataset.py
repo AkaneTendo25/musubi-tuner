@@ -45,6 +45,16 @@ def _config(tmp_path, *, target_index=24, control_indices=(0, 48)):
     }, targets / "sample.png"
 
 
+def test_one_frame_rejects_audio_target_even_with_companion(tmp_path):
+    config, _ = _config(tmp_path)
+    audio = tmp_path / "audio"
+    audio.mkdir()
+    (audio / "sample.wav").touch()
+    config["datasets"][0].update(target_modalities=["image", "audio"], target_audio_directory=str(audio))
+    with pytest.raises(ValueError, match="one_frame.*audio.*target_modalities"):
+        H3DatasetAdapter(config, Namespace(one_frame=True, task="fl2va", h3_image_mode="none"))
+
+
 def test_timed_one_frame_controls_attach_without_resampling_target(tmp_path):
     config, target = _config(tmp_path)
     adapter = H3DatasetAdapter(config, Namespace(one_frame=True, task="fl2va", h3_image_mode="none"))

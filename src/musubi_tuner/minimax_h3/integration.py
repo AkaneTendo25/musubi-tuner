@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -136,6 +136,7 @@ from musubi_tuner.minimax_h3.references import (
     H3ReferenceKind,
     prepare_references,
     reference_assets,
+    reference_variant_kind,
     reference_video_rope_stride,
     trim_reference_frames,
 )
@@ -1780,6 +1781,10 @@ class _NativeTrainingBackend:
         if len(conditionings) > 2:
             raise ValueError("H3 paired conditioning supports at most two presentations")
 
+        has_qwen_controls = (
+            H3_QWEN_CONTROL_VISUALS_KEY in batch
+            and int(self._one_conditioning_item(batch, H3_QWEN_CONTROL_VISUALS_KEY, expected_ndim=0)) > 0
+        )
         text_presentations: list[tuple[torch.Tensor, torch.Tensor, str, str]] = []
         for presentation in conditionings:
             if presentation == "prompt":
@@ -1793,7 +1798,7 @@ class _NativeTrainingBackend:
                     raise ValueError("reference modality selection is only valid for Ref2VA training")
                 hidden_key = reference_variant_key(hidden_key, reference_modality)
                 tags_key = reference_variant_key(tags_key, reference_modality)
-            if qwen_control_dropout:
+            if qwen_control_dropout and has_qwen_controls and presentation != "dop":
                 # The control-free twin of whichever presentation the branches above
                 # selected: dropout composes with the empty branch and with every
                 # reference-modality variant rather than replacing them.
@@ -1974,9 +1979,6 @@ class _NativeTrainingBackend:
         # The cache therefore carries an explicit marker, and it is the only thing
         # that tells a T2VA presentation with control spans apart from a stale
         # keyframe cache. No DiT rows are involved either way.
-        has_qwen_controls = H3_QWEN_CONTROL_VISUALS_KEY in batch and int(
-            self._one_conditioning_item(batch, H3_QWEN_CONTROL_VISUALS_KEY, expected_ndim=0)
-        )
         # EXPERIMENTAL keyframe visuals are the second marked population: target
         # frames shown to Qwen so custom anchors are visible to the conditioner.
         # They too produce VIDEO-tagged text rows and no DiT rows, so the T2VA
@@ -2010,14 +2012,9 @@ class _NativeTrainingBackend:
         aligned_guide_count = 0
         if H3_ALIGNED_GUIDE_COUNT_KEY in batch:
             aligned_guide_count = int(self._one_conditioning_item(batch, H3_ALIGNED_GUIDE_COUNT_KEY, expected_ndim=0))
-        if task == "ref2va" and not has_vision and not aligned_guide_count and qwen_images_presented:
-            # An audio-only reference set is presented to Qwen as text alone --
-            # reference audio never reaches the vision tower -- so a text-only
-            # presentation is legitimate exactly when the cached reference bundle
-            # is kind=2 throughout. Anything else is a stale or mismatched cache.
-            cached_kinds = self._cached_reference_kinds(batch)
-            if cached_kinds is None or bool((cached_kinds != int(H3ReferenceKind.AUDIO)).any()):
-                raise ValueError("MiniMax H3 Ref2VA training requires a reference presentation; re-cache with --task ref2va")
+        text_only_ref2va = task == "ref2va" and not has_vision and not aligned_guide_count and qwen_images_presented
+        if text_only_ref2va and self._cached_reference_kinds(batch) is None:
+            raise ValueError("MiniMax H3 Ref2VA training requires a reference presentation; re-cache with --task ref2va")
 
         patch_size = tuple(config.patch_size)
         model_device = present.device
@@ -2073,6 +2070,10 @@ class _NativeTrainingBackend:
                 dtype=video_rows.dtype,
                 reference_modality=reference_modality,
             )
+            # Only the selected references determine what Qwen should see. An
+            # AV video becomes audio-only before any route discards DiT rows.
+            if text_only_ref2va and any(ref.kind != int(H3ReferenceKind.AUDIO) for ref in references):
+                raise ValueError("MiniMax H3 Ref2VA training requires a reference presentation; re-cache with --task ref2va")
             reserved_reference_time = 0.0
             if not dit_rows_kept:
                 # The references keep their rotary span, so the target starts
@@ -2804,34 +2805,17 @@ class _NativeTrainingBackend:
                 audio_chunk = audio_rows[audio_offset : audio_offset + audio_count]
                 video_offset += video_count
                 audio_offset += audio_count
-                if reference_modality == "video":
-                    if reference.kind != int(H3ReferenceKind.AUDIO):
-                        selected_references.append(
-                            MiniMaxH3ReferenceGeometry(
-                                kind=reference.kind,
-                                num_latent_frames=reference.num_latent_frames,
-                                latent_height=reference.latent_height,
-                                latent_width=reference.latent_width,
-                                num_audio_latents=0,
-                                aligned_to_target=reference.aligned_to_target,
-                                video_time_stride=reference.video_time_stride,
-                            )
-                        )
-                        selected_video_rows.append(video_chunk)
-                elif reference.kind == int(H3ReferenceKind.IMAGE):
-                    selected_references.append(reference)
-                    selected_video_rows.append(video_chunk)
-                elif audio_count:
+                kind = reference_variant_kind(H3ReferenceKind(reference.kind), reference_modality, has_audio=audio_count > 0)
+                if kind is None:
+                    continue
+                if kind is H3ReferenceKind.AUDIO:
                     selected_references.append(
-                        MiniMaxH3ReferenceGeometry(
-                            kind=int(H3ReferenceKind.AUDIO),
-                            num_latent_frames=0,
-                            latent_height=0,
-                            latent_width=0,
-                            num_audio_latents=reference.num_audio_latents,
-                        )
+                        MiniMaxH3ReferenceGeometry(kind=int(kind), num_audio_latents=reference.num_audio_latents)
                     )
                     selected_audio_rows.append(audio_chunk)
+                else:
+                    selected_references.append(replace(reference, num_audio_latents=0))
+                    selected_video_rows.append(video_chunk)
             references = tuple(selected_references)
             # Mirrors ``reference_modality_variant``: an audio-only survivor set
             # is legal, an empty one is not -- it would silently degrade the

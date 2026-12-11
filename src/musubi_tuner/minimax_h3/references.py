@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from pathlib import Path
 from typing import Any
@@ -579,6 +579,15 @@ def prepare_references(
     return tuple(prepared)
 
 
+def reference_variant_kind(kind: H3ReferenceKind, modality: str, *, has_audio: bool) -> H3ReferenceKind | None:
+    """Resolve the same surviving kind for prepared media and cached latent rows."""
+    if modality == "av" or kind is H3ReferenceKind.IMAGE:
+        return kind
+    if modality == "video":
+        return kind if kind is H3ReferenceKind.VIDEO else None
+    return H3ReferenceKind.AUDIO if has_audio or kind is H3ReferenceKind.AUDIO else None
+
+
 def reference_modality_variant(references: tuple[H3PreparedReference, ...], modality: str) -> tuple[H3PreparedReference, ...]:
     """Project a reference set onto one drawn modality.
 
@@ -593,24 +602,15 @@ def reference_modality_variant(references: tuple[H3PreparedReference, ...], moda
         return references
     selected: list[H3PreparedReference] = []
     for reference in references:
-        if reference.kind is H3ReferenceKind.IMAGE:
+        kind = reference_variant_kind(reference.kind, modality, has_audio=reference.has_audio)
+        if kind is None:
+            continue
+        if kind is H3ReferenceKind.VIDEO:
+            selected.append(replace(reference, waveform=None))
+        elif kind is not reference.kind:
+            selected.append(H3PreparedReference(kind=kind, waveform=reference.waveform))
+        else:
             selected.append(reference)
-        elif modality == "video":
-            if reference.kind is H3ReferenceKind.VIDEO:
-                selected.append(
-                    H3PreparedReference(
-                        kind=reference.kind,
-                        frames=reference.frames,
-                        block_timestamps=reference.block_timestamps,
-                        sample_fps=reference.sample_fps,
-                        aligned_to_target=reference.aligned_to_target,
-                        source_fps=reference.source_fps,
-                    )
-                )
-        elif reference.kind is H3ReferenceKind.AUDIO:
-            selected.append(reference)
-        elif reference.waveform is not None:
-            selected.append(H3PreparedReference(kind=H3ReferenceKind.AUDIO, waveform=reference.waveform))
     if not selected:
         raise ValueError(f"H3 stochastic {modality}-reference variant keeps no reference")
     return tuple(selected)

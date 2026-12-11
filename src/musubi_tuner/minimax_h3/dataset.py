@@ -197,7 +197,7 @@ def _translate_one_frame_image_aliases(user_config: dict[str, Any]) -> dict[str,
     return translated
 
 
-def _normalize_explicit_modality_config(user_config: dict[str, Any]) -> dict[str, Any]:
+def _normalize_explicit_modality_config(user_config: dict[str, Any], *, one_frame: bool = False) -> dict[str, Any]:
     """Validate H3's TOML schema and translate it for Musubi's shared datasets.
 
     The translated carrier fields exist only in the private copied config passed to
@@ -252,6 +252,11 @@ def _normalize_explicit_modality_config(user_config: dict[str, Any]) -> dict[str
         if target_modalities not in allowed:
             raise ValueError(
                 f"datasets[{index}] {target_kind} target carrier does not support target_modalities={list(target_modalities)}"
+            )
+        if one_frame and target_kind == "image" and "audio" in target_modalities:
+            raise ValueError(
+                f'datasets[{index}] one_frame uses silent audio with no audio loss; set target_modalities=["image"] '
+                "and omit target_audio_directory"
             )
         if "audio" in target_modalities and "audio" not in target_dirs and target_kind == "image":
             raise ValueError(f"datasets[{index}] image+audio targets require target_audio_directory")
@@ -939,9 +944,10 @@ class H3DatasetAdapter:
     """
 
     def __init__(self, user_config: dict[str, Any], args: Any | None = None):
-        if bool(getattr(args, "one_frame", False)):
+        self.one_frame = bool(getattr(args, "one_frame", False))
+        if self.one_frame:
             user_config = _translate_one_frame_image_aliases(user_config)
-        user_config = _normalize_explicit_modality_config(user_config)
+        user_config = _normalize_explicit_modality_config(user_config, one_frame=self.one_frame)
         self.musubi_config = copy.deepcopy(user_config)
         self._targets: dict[str, _ResolvedTarget] = {}
         self._target_groups: list[tuple[str, ...]] = []
@@ -964,7 +970,6 @@ class H3DatasetAdapter:
         self.conditioning_masks: dict[str, Path] = {}
         self.image_mode = str(getattr(args, "h3_image_mode", "none"))
         self.image_frame_count = getattr(args, "h3_image_frame_count", None)
-        self.one_frame = bool(getattr(args, "one_frame", False))
         self.task = str(getattr(args, "task", getattr(args, "h3_training_mode", "t2va")))
         self.teacher_conditions = getattr(args, "teacher_conditions", None)
         if self.image_mode not in {"none", "first", "first_last"}:
