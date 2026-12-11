@@ -2351,7 +2351,14 @@ def test_reference_image_target_area_preserves_aspect_and_names_cache_variant():
 def _reference_latent_cache(path: Path, suffix: str, fingerprint="fingerprint") -> str:
     metadata = {h3_references.REFERENCE_FINGERPRINT_KEY: fingerprint} if fingerprint is not None else None
     save_file(
-        {f"varlen_{H3_REFERENCE_KINDS_KEY}{suffix}_int64": torch.tensor([0, 2], dtype=torch.long)},
+        {
+            "latents_1x2x2_float32": torch.zeros(24, 1, 2, 2),
+            f"varlen_{H3_REFERENCE_KINDS_KEY}{suffix}_int64": torch.tensor([0]),
+            f"varlen_mmh3_reference_video_shapes{suffix}_int64": torch.tensor([[1, 2, 2]]),
+            f"varlen_mmh3_reference_audio_lengths{suffix}_int64": torch.tensor([0]),
+            f"varlen_mmh3_reference_video_rows{suffix}_float32": torch.zeros(1, 96),
+            f"varlen_mmh3_reference_audio_rows{suffix}_float32": torch.empty(0, 64),
+        },
         str(path),
         metadata=metadata,
     )
@@ -2374,19 +2381,91 @@ def _latent_cache_predicate(monkeypatch, argv):
     return captured["predicate"]
 
 
+@pytest.mark.parametrize("mode", ["av", "video", "audio"])
+def test_skip_existing_requires_matching_target_modalities(monkeypatch, tmp_path, mode):
+    valid = _latent_cache_predicate(monkeypatch, [])
+    path = str(tmp_path / "target.safetensors")
+    item = ItemInfo("target", "caption", (32, 32), (32, 32), frame_count=1, latent_cache_path=path)
+    item.h3_target_mode = mode
+    tensors = {}
+    if mode != "audio":
+        tensors["latents_1x2x2_float32"] = torch.zeros(24, 1, 2, 2)
+    else:
+        tensors["mmh3_video_geometry_int64"] = torch.tensor([2, 2])
+    if mode != "video":
+        tensors["latents_audio_2x32x2_float32"] = torch.zeros(2, 32, 2)
+        tensors["audio_loss_mask"] = torch.ones(2, dtype=torch.bool)
+    save_latent_cache_minimax_h3(item, tensors)
+    for requested in ("av", "video", "audio"):
+        item.h3_target_mode = requested
+        assert valid(item, path) is (mode == requested)
+
+
+def test_skip_existing_requires_matching_mask_schema(monkeypatch, tmp_path):
+    valid = _latent_cache_predicate(monkeypatch, [])
+    path = str(tmp_path / "masked.safetensors")
+    item = SimpleNamespace(h3_target_mode="video", loss_mask_content=np.ones((32, 32)))
+    video = {"latents_1x2x2_float32": torch.zeros(24, 1, 2, 2)}
+    save_file(video, path)
+    assert not valid(item, path)
+    save_file({**video, "video_loss_mask": torch.ones(1, 2, 2), "loss_mask_pooling_mode_int64": torch.tensor(0)}, path)
+    assert valid(item, path)
+    item.loss_mask_content = None
+    assert not valid(item, path)
+    save_file({**video, "conditioning_mask": torch.ones(1, 2, 2)}, path)
+    assert not valid(item, path)
+
+
+def test_skip_existing_checks_one_frame_controls_and_slots(monkeypatch, tmp_path):
+    valid = _latent_cache_predicate(monkeypatch, [])
+    path = str(tmp_path / "slots.safetensors")
+    item = ItemInfo("image", "", (32, 32), (32, 32), frame_count=1, latent_cache_path=path)
+    item.h3_media_assets = (MediaAsset(Path("image.png"), MediaModality.IMAGE, "target"),)
+    item.h3_target_mode = "video"
+    item.h3_one_frame = True
+    item.h3_one_frame_target_index = 1
+    item.h3_one_frame_control_indices = (0,)
+    item.h3_cache_metadata = {"one_frame_content_fingerprint": "content", "one_frame_latent_fingerprint": "latent"}
+    tensors = {
+        "latents_1x2x2_float32": torch.zeros(24, 1, 2, 2),
+        "latents_audio_2x32x2_float32": torch.zeros(2, 32, 2),
+        "audio_loss_mask": torch.zeros(2, dtype=torch.bool),
+    }
+    save_latent_cache_minimax_h3(item, tensors)
+    assert not valid(item, path)
+    tensors["latents_cond_000_1x2x2_float32"] = torch.zeros(24, 1, 2, 2)
+    save_latent_cache_minimax_h3(item, tensors)
+    assert valid(item, path)
+    item.h3_one_frame_target_indices = (1, 2)
+    assert not valid(item, path)
+    item.h3_one_frame = False
+    assert not valid(item, path)
+
+
 def test_skip_existing_rejects_other_latent_cache_dtype(monkeypatch, tmp_path):
     path = tmp_path / "sample.safetensors"
     save_file({"latents_1x2x2_float32": torch.zeros(24, 1, 2, 2)}, str(path))
-    item = SimpleNamespace(h3_cache_metadata={})
+    item = SimpleNamespace(h3_target_mode="video", h3_cache_metadata={})
     assert _latent_cache_predicate(monkeypatch, [])(item, str(path)) is True
     assert _latent_cache_predicate(monkeypatch, ["--latent_cache_dtype", "bfloat16"])(item, str(path)) is False
     save_file({"latents_1x2x2_bfloat16": torch.zeros(24, 1, 2, 2, dtype=torch.bfloat16)}, str(path))
     assert _latent_cache_predicate(monkeypatch, ["--latent_cache_dtype", "bfloat16"])(item, str(path)) is True
 
 
+def test_skip_existing_requires_complete_reference_tensors(monkeypatch, tmp_path):
+    valid = _latent_cache_predicate(monkeypatch, [])
+    path = _reference_latent_cache(tmp_path / "ref.safetensors", "")
+    item = _fingerprint_item("fingerprint")
+    assert valid(item, path)
+    with safe_open(path, framework="pt") as handle:
+        tensors = {key: handle.get_tensor(key).clone() for key in handle.keys()}
+    tensors.pop("varlen_mmh3_reference_video_rows_float32")
+    save_file(tensors, path, metadata=item.h3_cache_metadata)
+    assert not valid(item, path)
+
+
 def test_skip_existing_rejects_reference_caches_written_with_other_sizing(monkeypatch, tmp_path):
-    monkeypatch.setattr(h3_cache_latents, "reference_assets", lambda item: item.has_references)
-    item = SimpleNamespace(has_references=True, h3_cache_metadata={h3_references.REFERENCE_FINGERPRINT_KEY: "fingerprint"})
+    item = _fingerprint_item("fingerprint")
     default_cache = _reference_latent_cache(tmp_path / "default.safetensors", "")
     short_edge_cache = _reference_latent_cache(tmp_path / "short_edge.safetensors", "_se512")
     video_cache = _reference_latent_cache(tmp_path / "video.safetensors", "_vse256")
@@ -2418,7 +2497,7 @@ def test_skip_existing_rejects_reference_caches_written_with_other_sizing(monkey
     assert subsampled_valid(item, default_cache) is False
     assert _latent_cache_predicate(monkeypatch, ["--reference_video_fps", "2.5"])(item, subsampled_cache) is False
 
-    assert default_valid(SimpleNamespace(has_references=False), short_edge_cache) is True
+    assert default_valid(SimpleNamespace(h3_target_mode="video"), short_edge_cache) is False
 
 
 def _text_cache_predicate(monkeypatch, argv):
@@ -2456,12 +2535,15 @@ def _reference_text_cache(path: Path, fingerprint="fingerprint") -> str:
             H3_REFERENCE_VIDEO_MAX_PIXELS_KEY: torch.tensor(REFERENCE_VIDEO_MAX_PIXELS),
         },
         str(path),
-        metadata=metadata,
+        metadata={"caption1": "", **(metadata or {})},
     )
     return str(path)
 
 
 def _identity_text_cache(path: Path, task: str = "fl2va", tensors: dict | None = None) -> str:
+    metadata = {"caption1": ""}
+    if task == "ref2va":
+        metadata[h3_references.REFERENCE_FINGERPRINT_KEY] = "fingerprint"
     save_file(
         {
             "varlen_mmh3_hidden_states_bfloat16": torch.zeros(1, dtype=torch.bfloat16),
@@ -2469,12 +2551,18 @@ def _identity_text_cache(path: Path, task: str = "fl2va", tensors: dict | None =
             **(tensors or {}),
         },
         str(path),
+        metadata=metadata,
     )
     return str(path)
 
 
-def _fingerprint_item(fingerprint: str, *, has_references: bool = True) -> SimpleNamespace:
-    return SimpleNamespace(has_references=has_references, h3_cache_metadata={h3_references.REFERENCE_FINGERPRINT_KEY: fingerprint})
+def _fingerprint_item(fingerprint: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        caption="",
+        h3_target_mode="video",
+        h3_media_assets=(MediaAsset(Path("ref.png"), MediaModality.IMAGE, "reference"),),
+        h3_cache_metadata={h3_references.REFERENCE_FINGERPRINT_KEY: fingerprint},
+    )
 
 
 def _reference_item(paths, kinds=None, audio_paths=None) -> SimpleNamespace:
@@ -2588,8 +2676,6 @@ def test_h3_dataset_records_reference_fingerprint_in_cache_metadata(tmp_path):
 
 
 def test_skip_existing_rejects_reference_caches_encoded_from_other_files(monkeypatch, tmp_path):
-    monkeypatch.setattr(h3_cache_latents, "reference_assets", lambda item: item.has_references)
-    monkeypatch.setattr(h3_cache_text, "reference_assets", lambda item: item.has_references)
     latent_cache = _reference_latent_cache(tmp_path / "latent.safetensors", "")
     legacy_latent_cache = _reference_latent_cache(tmp_path / "legacy_latent.safetensors", "", fingerprint=None)
     text_cache = _reference_text_cache(tmp_path / "text.safetensors")
@@ -2601,19 +2687,38 @@ def test_skip_existing_rejects_reference_caches_encoded_from_other_files(monkeyp
     assert latent_valid(_fingerprint_item("fingerprint"), latent_cache) is True
     assert latent_valid(_fingerprint_item("other"), latent_cache) is False
     assert latent_valid(_fingerprint_item("fingerprint"), legacy_latent_cache) is False
-    assert latent_valid(SimpleNamespace(has_references=False), legacy_latent_cache) is True
+    assert latent_valid(SimpleNamespace(h3_target_mode="video"), legacy_latent_cache) is False
 
     assert text_valid(_fingerprint_item("fingerprint"), text_cache) is True
     assert text_valid(_fingerprint_item("other"), text_cache) is False
     assert text_valid(_fingerprint_item("fingerprint"), legacy_text_cache) is False
-    assert text_valid(SimpleNamespace(has_references=False), legacy_text_cache) is True
+    assert text_valid(SimpleNamespace(caption=""), legacy_text_cache) is True
+
+
+def test_skip_existing_requires_exact_saved_caption(monkeypatch, tmp_path):
+    valid = _text_cache_predicate(monkeypatch, ["--task", "fl2va"])
+    path = str(tmp_path / "text.safetensors")
+    item = ItemInfo("clip", "  original\ncaption  ", (32, 32), (32, 32), frame_count=1)
+    item.text_encoder_output_cache_path = path
+    tensors = {
+        "varlen_mmh3_hidden_states_bfloat16": torch.zeros(1, 5120, dtype=torch.bfloat16),
+        "varlen_mmh3_token_tags_int64": torch.zeros(1, dtype=torch.long),
+        H3_CONDITIONING_TASK_KEY: torch.tensor(H3_CONDITIONING_TASK_IDS["fl2va"]),
+    }
+    h3_cache_text.save_text_encoder_output_cache_minimax_h3(item, tensors)
+    assert valid(item, path)
+    item.caption = item.caption.strip()
+    assert not valid(item, path)
+    save_file(tensors, path)
+    item.caption = ""
+    assert not valid(item, path)
 
 
 def test_skip_existing_rejects_text_caches_encoded_for_another_task(monkeypatch, tmp_path):
     cache = _identity_text_cache(tmp_path / "text.safetensors")
     legacy = str(tmp_path / "legacy.safetensors")
     save_file({"varlen_mmh3_hidden_states_bfloat16": torch.zeros(1, dtype=torch.bfloat16)}, legacy)
-    item = SimpleNamespace()
+    item = SimpleNamespace(caption="")
 
     assert _text_cache_predicate(monkeypatch, ["--task", "fl2va"])(item, cache) is True
     assert _text_cache_predicate(monkeypatch, ["--task", "i2va"])(item, cache) is False
@@ -2624,7 +2729,7 @@ def test_skip_existing_rejects_text_caches_encoded_for_another_task(monkeypatch,
 def test_skip_existing_rejects_text_caches_with_another_qwen_visual_cap(monkeypatch, tmp_path):
     capped = _identity_text_cache(tmp_path / "capped.safetensors", tensors={H3_TEXT_VISUAL_MAX_PIXELS_KEY: torch.tensor(65_536)})
     uncapped = _identity_text_cache(tmp_path / "uncapped.safetensors")
-    item = SimpleNamespace()
+    item = SimpleNamespace(caption="")
 
     assert _text_cache_predicate(monkeypatch, ["--task", "fl2va", "--h3_text_visual_max_pixels", "65536"])(item, capped) is True
     assert _text_cache_predicate(monkeypatch, ["--task", "fl2va", "--h3_text_visual_max_pixels", "131072"])(item, capped) is False
@@ -2688,7 +2793,7 @@ def test_skip_existing_rejects_text_caches_without_the_requested_empty_pair(monk
             "varlen_mmh3_empty_token_tags_int64": torch.zeros(1, dtype=torch.long),
         },
     )
-    item = SimpleNamespace()
+    item = SimpleNamespace(caption="")
 
     assert _text_cache_predicate(monkeypatch, ["--task", "fl2va"])(item, prompt_only) is True
     assert _text_cache_predicate(monkeypatch, ["--task", "fl2va", "--cache_guidance_empty"])(item, prompt_only) is False
@@ -2718,11 +2823,9 @@ def test_skip_existing_rejects_text_caches_carrying_other_modality_probabilities
     plain = _reference_text_cache(tmp_path / "plain.safetensors")
 
     def item(probabilities):
-        return SimpleNamespace(
-            has_references=True,
-            h3_cache_metadata={h3_references.REFERENCE_FINGERPRINT_KEY: "fingerprint"},
-            h3_reference_modality_probabilities=probabilities,
-        )
+        sample = _fingerprint_item("fingerprint")
+        sample.h3_reference_modality_probabilities = probabilities
+        return sample
 
     valid = _text_cache_predicate(monkeypatch, ["--task", "ref2va"])
 
@@ -2903,6 +3006,26 @@ def test_h3_conditioned_image_cache_pair_requires_matching_sample_fingerprint(tm
     save_file({"x": torch.zeros(1)}, text, metadata={"sample_fingerprint": "different"})
     with pytest.raises(ValueError, match="do not describe the same sample"):
         _validate_h3_cache_pair(str(latent), str(text))
+
+
+@pytest.mark.parametrize("key", ["reference_fingerprint", "one_frame_content_fingerprint"])
+def test_h3_cache_pair_requires_shared_content_identity(tmp_path, key):
+    latent = str(tmp_path / "latent.safetensors")
+    text = str(tmp_path / "text.safetensors")
+    tensors = {"x": torch.zeros(1)}
+    shared = {"reference_fingerprint": "ref", "one_frame_content_fingerprint": "content"}
+    save_file(tensors, latent, metadata={**shared, "one_frame_latent_fingerprint": "slots"})
+    save_file(tensors, text, metadata=shared)
+    _validate_h3_cache_pair(latent, text)
+    save_file(tensors, text, metadata={**shared, key: "changed"})
+    with pytest.raises(ValueError, match=key):
+        _validate_h3_cache_pair(latent, text)
+    del shared[key]
+    save_file(tensors, text, metadata=shared)
+    with pytest.raises(ValueError, match=key):
+        _validate_h3_cache_pair(latent, text)
+    with pytest.raises(ValueError, match=key):
+        _validate_h3_cache_pair(text, latent)
 
 
 def test_h3_cache_pair_rejects_stale_reference_video_preprocessing(tmp_path):
@@ -4944,7 +5067,7 @@ def test_h3_qwen_controls_reject_two_sources_audio_files_and_gapped_indices(tmp_
 
 
 def _qwen_control_item(fingerprint: str, *, has_controls: bool = True) -> SimpleNamespace:
-    return SimpleNamespace(has_controls=has_controls, h3_cache_metadata={QWEN_CONTROL_FINGERPRINT_KEY: fingerprint})
+    return SimpleNamespace(caption="", has_controls=has_controls, h3_cache_metadata={QWEN_CONTROL_FINGERPRINT_KEY: fingerprint})
 
 
 def test_skip_existing_rebuilds_text_cache_when_a_qwen_control_file_changes(monkeypatch, tmp_path):
@@ -4958,7 +5081,7 @@ def test_skip_existing_rebuilds_text_cache_when_a_qwen_control_file_changes(monk
             H3_QWEN_CONTROL_VISUALS_KEY: torch.tensor(2),
         },
         str(path),
-        metadata={QWEN_CONTROL_FINGERPRINT_KEY: "fingerprint"},
+        metadata={"caption1": "", QWEN_CONTROL_FINGERPRINT_KEY: "fingerprint"},
     )
     control_free = _identity_text_cache(tmp_path / "plain.safetensors", task="t2va")
 
@@ -4983,7 +5106,7 @@ def test_skip_existing_requires_the_control_free_twin_only_when_dropout_is_reque
         H3_QWEN_CONTROL_VISUALS_KEY: torch.tensor(1),
     }
     controls_only = str(tmp_path / "controls.safetensors")
-    save_file(base, controls_only, metadata={QWEN_CONTROL_FINGERPRINT_KEY: "fingerprint"})
+    save_file(base, controls_only, metadata={"caption1": "", QWEN_CONTROL_FINGERPRINT_KEY: "fingerprint"})
     dual = str(tmp_path / "dual.safetensors")
     save_file(
         {
@@ -4992,7 +5115,7 @@ def test_skip_existing_requires_the_control_free_twin_only_when_dropout_is_reque
             f"varlen_{qwen_control_dropout_key(H3_TEXT_TOKEN_TAGS_KEY)}_int64": torch.zeros(1, dtype=torch.long),
         },
         dual,
-        metadata={QWEN_CONTROL_FINGERPRINT_KEY: "fingerprint"},
+        metadata={"caption1": "", QWEN_CONTROL_FINGERPRINT_KEY: "fingerprint"},
     )
     item = _qwen_control_item("fingerprint")
 
@@ -5045,7 +5168,7 @@ def test_skip_existing_rejects_text_caches_presenting_other_keyframe_visuals(mon
         task="t2va",
         tensors={f"{H3_KEYFRAME_VISUALS_KEY}_int64": torch.tensor([0, 11, -1], dtype=torch.long)},
     )
-    item = SimpleNamespace()
+    item = SimpleNamespace(caption="")
 
     plain = _text_cache_predicate(monkeypatch, ["--task", "t2va"])
     same = _text_cache_predicate(monkeypatch, ["--task", "t2va", "--h3_keyframe_visuals", "first,11,last"])

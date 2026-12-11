@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -13,7 +14,16 @@ from musubi_tuner.dataset import config_utils
 from musubi_tuner.dataset.image_video_dataset import ItemInfo
 from musubi_tuner.minimax_h3.backend import create_latent_encoder
 from musubi_tuner.minimax_h3.cache import (
+    H3_AUDIO_LOSS_MASK_KEY,
+    H3_REFERENCE_ALIGNED_KEY,
+    H3_REFERENCE_AUDIO_LENGTHS_KEY,
+    H3_REFERENCE_AUDIO_ROWS_KEY,
     H3_REFERENCE_KINDS_KEY,
+    H3_REFERENCE_TEMPORAL_CONTRACT_KEY,
+    H3_REFERENCE_VIDEO_ROWS_KEY,
+    H3_REFERENCE_VIDEO_SHAPES_KEY,
+    H3_REFERENCE_VIDEO_SOURCE_FPS_KEY,
+    H3_VIDEO_GEOMETRY_KEY,
     normalize_batch_tensors,
     reference_key_suffix,
     save_latent_cache_minimax_h3,
@@ -21,12 +31,14 @@ from musubi_tuner.minimax_h3.cache import (
 from musubi_tuner.minimax_h3.dataset import TARGET_AUDIO_FINGERPRINT_KEY, attach_h3_media, create_h3_dataset_group
 from musubi_tuner.minimax_h3.image_training import (
     H3_ONE_FRAME_CACHE_FORMAT,
+    H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY,
     H3_ONE_FRAME_CONTROL_INDICES_KEY,
     H3_ONE_FRAME_LATENT_FINGERPRINT_KEY,
     H3_ONE_FRAME_TARGET_INDEX_KEY,
     H3_ONE_FRAME_TARGET_INDICES_KEY,
     add_image_training_arguments,
 )
+from musubi_tuner.minimax_h3.media import MediaModality
 from musubi_tuner.minimax_h3.references import (
     REFERENCE_FINGERPRINT_KEY,
     REFERENCE_IMAGE_SHORT_EDGE,
@@ -40,6 +52,69 @@ from musubi_tuner.minimax_h3.references import (
 logger = logging.getLogger(__name__)
 H3_LOSS_MASK_POOLING_KEY = "loss_mask_pooling_mode"
 H3_LOSS_MASK_POOLING_CODES = {"max": 0, "average": 1, "nearest": 2}
+
+
+def _target_schema_matches(item: ItemInfo, keys: set[str], one_frame: bool) -> bool:
+    mode = getattr(item, "h3_target_mode", "av")
+    target = next((asset for asset in getattr(item, "h3_media_assets", ()) if asset.role == "target"), None)
+    still = target is not None and target.modality is MediaModality.IMAGE and getattr(item, "h3_image_mode", "none") == "none"
+    video = mode != "audio"
+    audio = one_frame or (mode in {"audio", "av"} and (not still or bool(target.metadata.get("audio_path"))))
+    video_keys = {key for key in keys if re.fullmatch(r"latents_\d+x\d+x\d+_.+", key)}
+    audio_keys = {key for key in keys if re.fullmatch(r"latents_audio_2x32x\d+_.+", key)}
+    if len(video_keys) != int(video) or len(audio_keys) != int(audio):
+        return False
+    if (H3_AUDIO_LOSS_MASK_KEY in keys) != audio or (f"{H3_VIDEO_GEOMETRY_KEY}_int64" in keys) != (not video):
+        return False
+    # Conditioning masks are read at training time. Only loss masks are cached.
+    masked = video and getattr(item, "loss_mask_content", None) is not None
+    if "conditioning_mask" in keys or ("video_loss_mask" in keys) != masked:
+        return False
+    if (f"{H3_LOSS_MASK_POOLING_KEY}_int64" in keys) != masked:
+        return False
+
+    expected_slots = set()
+    controls = ()
+    if one_frame:
+        multi = getattr(item, "h3_one_frame_target_indices", None) is not None
+        expected_slots.add(f"{H3_ONE_FRAME_TARGET_INDICES_KEY if multi else H3_ONE_FRAME_TARGET_INDEX_KEY}_int64")
+        controls = item.h3_one_frame_control_indices
+        if controls:
+            expected_slots.add(f"{H3_ONE_FRAME_CONTROL_INDICES_KEY}_int64")
+    if {key for key in keys if key.startswith("one_frame_")} != expected_slots:
+        return False
+    other = {key for key in keys if key.startswith("latents_")} - video_keys - audio_keys
+    return len(other) == len(controls) and all(
+        key.startswith(f"latents_cond_{index:03d}_") for index, key in enumerate(sorted(other))
+    )
+
+
+def _reference_keys(item: ItemInfo, args: argparse.Namespace, dtype: str) -> set[str]:
+    assets = reference_assets(item)
+    if not assets:
+        return set()
+    suffix = reference_key_suffix(
+        args.reference_image_short_edge,
+        args.reference_image_size_mode,
+        args.reference_image_max_pixels,
+        args.reference_video_short_edge,
+        args.reference_video_max_pixels,
+        args.reference_video_fps,
+    )
+    keys = {
+        f"varlen_{H3_REFERENCE_KINDS_KEY}{suffix}_int64",
+        f"varlen_{H3_REFERENCE_VIDEO_SHAPES_KEY}{suffix}_int64",
+        f"varlen_{H3_REFERENCE_AUDIO_LENGTHS_KEY}{suffix}_int64",
+        f"varlen_{H3_REFERENCE_VIDEO_ROWS_KEY}{suffix}_{dtype}",
+        f"varlen_{H3_REFERENCE_AUDIO_ROWS_KEY}{suffix}_{dtype}",
+    }
+    if any(asset.modality is MediaModality.VIDEO and asset.metadata.get("aligned_to_target") for asset in assets):
+        keys.add(f"varlen_{H3_REFERENCE_ALIGNED_KEY}{suffix}_bool")
+    if any(asset.modality is MediaModality.VIDEO for asset in assets):
+        keys.add(H3_REFERENCE_TEMPORAL_CONTRACT_KEY)
+        if args.reference_video_fps:
+            keys.add(f"varlen_{H3_REFERENCE_VIDEO_SOURCE_FPS_KEY}{suffix}_float64")
+    return keys
 
 
 def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -181,71 +256,50 @@ def main(argv: Sequence[str] | None = None) -> None:
                 metadata = handle.metadata() or {}
                 keys = set(handle.keys())
 
-                def fingerprint(fingerprint_value: str, key: str = "sample_fingerprint") -> bool:
-                    return metadata.get(key) == fingerprint_value
-
-                if getattr(item, "h3_one_frame", False):
-                    if not fingerprint(
-                        item.h3_cache_metadata[H3_ONE_FRAME_LATENT_FINGERPRINT_KEY], H3_ONE_FRAME_LATENT_FINGERPRINT_KEY
-                    ):
+                one_frame = bool(getattr(item, "h3_one_frame", False))
+                if not _target_schema_matches(item, keys, one_frame):
+                    return False
+                expected = getattr(item, "h3_cache_metadata", {})
+                requested_dtype = args.latent_cache_dtype or args.vae_dtype or "float32"
+                refs = _reference_keys(item, args, requested_dtype)
+                if {key for key in keys if key.startswith(("varlen_mmh3_reference_", "mmh3_reference_"))} != refs:
+                    return False
+                for key, required in (
+                    ("sample_fingerprint", args.h3_image_mode != "none"),
+                    (TARGET_AUDIO_FINGERPRINT_KEY, TARGET_AUDIO_FINGERPRINT_KEY in expected),
+                    (REFERENCE_FINGERPRINT_KEY, bool(refs)),
+                    (H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY, one_frame),
+                    (H3_ONE_FRAME_LATENT_FINGERPRINT_KEY, one_frame),
+                ):
+                    if (key in metadata) != required or (required and metadata[key] != expected.get(key)):
                         return False
-                    if metadata.get("h3_cache_format") != H3_ONE_FRAME_CACHE_FORMAT:
-                        return False
+                if (metadata.get("h3_cache_format") == H3_ONE_FRAME_CACHE_FORMAT) != one_frame:
+                    return False
+                if one_frame:
                     target_slots = getattr(item, "h3_one_frame_target_indices", None)
                     if target_slots is not None:
                         slots_key = f"{H3_ONE_FRAME_TARGET_INDICES_KEY}_int64"
-                        if slots_key not in keys or tuple(int(value) for value in handle.get_tensor(slots_key)) != tuple(
-                            target_slots
-                        ):
+                        if tuple(int(value) for value in handle.get_tensor(slots_key)) != tuple(target_slots):
                             return False
                     else:
                         target_key = f"{H3_ONE_FRAME_TARGET_INDEX_KEY}_int64"
-                        if target_key not in keys or int(handle.get_tensor(target_key)) != item.h3_one_frame_target_index:
+                        if int(handle.get_tensor(target_key)) != item.h3_one_frame_target_index:
                             return False
                     control_key = f"{H3_ONE_FRAME_CONTROL_INDICES_KEY}_int64"
-                    expected = tuple(item.h3_one_frame_control_indices)
-                    if bool(expected) != (control_key in keys):
+                    controls = tuple(item.h3_one_frame_control_indices)
+                    if controls and tuple(int(value) for value in handle.get_tensor(control_key)) != controls:
                         return False
-                    if expected and tuple(int(value) for value in handle.get_tensor(control_key)) != expected:
-                        return False
-                if args.h3_image_mode != "none" and not fingerprint(item.h3_cache_metadata["sample_fingerprint"]):
-                    return False
-                target_audio_fingerprint = getattr(item, "h3_cache_metadata", {}).get(TARGET_AUDIO_FINGERPRINT_KEY)
-                if target_audio_fingerprint is not None and not fingerprint(target_audio_fingerprint, TARGET_AUDIO_FINGERPRINT_KEY):
-                    return False
-                requested_dtype = args.latent_cache_dtype or args.vae_dtype or "float32"
-                latent_keys = [
-                    key
+                if any(
+                    not key.endswith(f"_{requested_dtype}")
                     for key in keys
-                    if key.startswith(
-                        (
-                            "latents_",
-                            "varlen_mmh3_reference_video_rows",
-                            "varlen_mmh3_reference_audio_rows",
-                            "varlen_mmh3_keyframe_video_rows",
-                        )
-                    )
-                ]
-                if any(not key.endswith(f"_{requested_dtype}") for key in latent_keys):
+                    if key.startswith(("latents_", "varlen_mmh3_keyframe_video_rows"))
+                ):
                     return False
                 if "video_loss_mask" in keys:
                     key = f"{H3_LOSS_MASK_POOLING_KEY}_int64"
-                    if key not in keys or int(handle.get_tensor(key)) != H3_LOSS_MASK_POOLING_CODES[args.h3_loss_mask_pooling]:
+                    if int(handle.get_tensor(key)) != H3_LOSS_MASK_POOLING_CODES[args.h3_loss_mask_pooling]:
                         return False
-                if not reference_assets(item):
-                    return True
-                if not fingerprint(item.h3_cache_metadata[REFERENCE_FINGERPRINT_KEY], REFERENCE_FINGERPRINT_KEY):
-                    return False
-                suffix = reference_key_suffix(
-                    args.reference_image_short_edge,
-                    args.reference_image_size_mode,
-                    args.reference_image_max_pixels,
-                    args.reference_video_short_edge,
-                    args.reference_video_max_pixels,
-                    args.reference_video_fps,
-                )
-                kinds_key = f"varlen_{H3_REFERENCE_KINDS_KEY}{suffix}_int64"
-                return kinds_key in keys
+                return True
         except (OSError, RuntimeError, ValueError):
             return False
 

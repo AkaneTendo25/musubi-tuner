@@ -85,11 +85,14 @@ def verify_faster_cache_plan(
 
 
 def _validate_h3_cache_pair(latent_path: str, text_path: str) -> None:
+    from musubi_tuner.minimax_h3.image_training import H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY
+    from musubi_tuner.minimax_h3.references import REFERENCE_FINGERPRINT_KEY
+
     reference_kinds_prefix = "varlen_mmh3_reference_kinds"
     reference_contract_key = "mmh3_reference_temporal_contract"
     reference_contract_version = 1
     with safe_open(latent_path, framework="pt", device="cpu") as handle:
-        latent_fingerprint = (handle.metadata() or {}).get("sample_fingerprint")
+        latent_metadata = handle.metadata() or {}
         latent_keys = set(handle.keys())
         kinds_keys = [key for key in latent_keys if key.startswith(reference_kinds_prefix)]
         has_video_reference = any(bool((handle.get_tensor(key) == 1).any()) for key in kinds_keys)
@@ -97,13 +100,15 @@ def _validate_h3_cache_pair(latent_path: str, text_path: str) -> None:
             int(handle.get_tensor(reference_contract_key)) if reference_contract_key in latent_keys else None
         )
     with safe_open(text_path, framework="pt", device="cpu") as handle:
-        text_fingerprint = (handle.metadata() or {}).get("sample_fingerprint")
+        text_metadata = handle.metadata() or {}
         text_keys = set(handle.keys())
         text_reference_contract = int(handle.get_tensor(reference_contract_key)) if reference_contract_key in text_keys else None
-    if (latent_fingerprint or text_fingerprint) and latent_fingerprint != text_fingerprint:
-        raise ValueError(
-            f"MiniMax H3 latent/text caches do not describe the same sample; rebuild both caches: {latent_path} and {text_path}"
-        )
+    for key in ("sample_fingerprint", REFERENCE_FINGERPRINT_KEY, H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY):
+        if latent_metadata.get(key) != text_metadata.get(key):
+            raise ValueError(
+                f"MiniMax H3 latent/text caches do not describe the same sample ({key} mismatch); "
+                f"rebuild both caches: {latent_path} and {text_path}"
+            )
     if has_video_reference and (
         latent_reference_contract != reference_contract_version or text_reference_contract != reference_contract_version
     ):

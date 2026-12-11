@@ -340,30 +340,21 @@ def main(argv: Sequence[str] | None = None) -> None:
                 # One open per item: every fingerprint and key check below reads
                 # this handle instead of re-opening the safetensors each time.
                 metadata = handle.metadata() or {}
+                if metadata.get("caption1") != item.caption:
+                    return False
                 keys = set(handle.keys())
 
-                def fingerprint(fingerprint_value: str, key: str = "sample_fingerprint") -> bool:
-                    return metadata.get(key) == fingerprint_value
-
-                if getattr(item, "h3_one_frame", False) and not fingerprint(
-                    item.h3_cache_metadata[H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY],
-                    H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY,
-                ):
-                    return False
-                if args.h3_image_mode != "none" and not fingerprint(item.h3_cache_metadata["sample_fingerprint"]):
-                    return False
-                if reference_assets(item) and not fingerprint(
-                    item.h3_cache_metadata[REFERENCE_FINGERPRINT_KEY], REFERENCE_FINGERPRINT_KEY
-                ):
-                    return False
-                # Qwen control visuals live only in the text presentation, so their file
-                # identity is a parallel fingerprint: editing or swapping a control file
-                # rebuilds this cache and leaves the latent cache untouched.
+                expected = getattr(item, "h3_cache_metadata", {})
+                # Qwen controls affect only the text presentation.
                 qwen_controls = qwen_control_assets(item)
-                if qwen_controls and not fingerprint(
-                    item.h3_cache_metadata[QWEN_CONTROL_FINGERPRINT_KEY], QWEN_CONTROL_FINGERPRINT_KEY
+                for key, required in (
+                    ("sample_fingerprint", args.h3_image_mode != "none"),
+                    (REFERENCE_FINGERPRINT_KEY, bool(reference_assets(item))),
+                    (H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY, bool(getattr(item, "h3_one_frame", False))),
+                    (QWEN_CONTROL_FINGERPRINT_KEY, bool(qwen_controls)),
                 ):
-                    return False
+                    if (key in metadata) != required or (required and metadata[key] != expected.get(key)):
+                        return False
                 logical_keys = {logical_cache_key(key) for key in keys}
                 if bool(qwen_controls) != (H3_QWEN_CONTROL_VISUALS_KEY in keys):
                     return False
