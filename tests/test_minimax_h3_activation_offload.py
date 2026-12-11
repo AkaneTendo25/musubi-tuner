@@ -1,4 +1,4 @@
-import logging
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -21,6 +21,142 @@ class _FakeEvent:
 
     def synchronize(self) -> None:
         self.synchronize_calls += 1
+
+    def record(self, stream):
+        pass
+
+
+class _CPUStream:
+    device = torch.device("cpu")
+
+    def __init__(self):
+        self.waits = []
+
+    def wait_event(self, event):
+        self.waits.append(event)
+
+    def record_event(self):
+        return _FakeEvent()
+
+
+@pytest.fixture
+def cpu_offloader(monkeypatch):
+    """Keep the real saved-tensor hooks and copies, replacing only CUDA plumbing."""
+    with monkeypatch.context() as init:
+        init.setattr(torch.cuda, "is_available", lambda: True)
+        init.setattr(torch.cuda, "Stream", _CPUStream)
+        offloader = ReusableActivationOffloader()
+    empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: _CPUStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    return offloader
+
+
+def _checkpoint_square(offloader, x, block_index=0):
+    with offloader.context(block_index):
+        return checkpoint(lambda value: value**2, x, use_reentrant=False)
+
+
+@pytest.mark.parametrize("separate_forwards", [False, True])
+def test_live_checkpoint_inputs_are_independent(cpu_offloader, separate_forwards):
+    first, second = (torch.tensor(x, requires_grad=True) for x in (2.0, 3.0))
+    cpu_offloader.begin_forward()
+    a = _checkpoint_square(cpu_offloader, first)
+    if separate_forwards:
+        cpu_offloader.begin_forward()
+    b = _checkpoint_square(cpu_offloader, second)
+    (a + b).backward()
+    assert [first.grad.item(), second.grad.item()] == [4.0, 6.0]
+
+
+def test_repeated_unpack_after_another_forward_keeps_the_original_input(cpu_offloader):
+    x = torch.tensor(2.0, requires_grad=True)
+    a = _checkpoint_square(cpu_offloader, x)
+    assert torch.autograd.grad(a, x, retain_graph=True)[0].item() == 4.0
+    cpu_offloader.begin_forward()
+    b = _checkpoint_square(cpu_offloader, torch.tensor(3.0, requires_grad=True))
+    (a + b).backward()
+    assert x.grad.item() == 4.0
+
+
+def test_fused_h3_checkpoint_gradients_match_without_offloading(cpu_offloader):
+    from test_minimax_h3_model import _tiny_config, _tiny_inputs
+
+    from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer
+
+    torch.manual_seed(17)
+    model = MiniMaxH3Transformer(_tiny_config())
+    arms = [(_tiny_inputs(), None), (_tiny_inputs(), torch.no_grad), (_tiny_inputs(), None)]
+
+    def gradients():
+        model.zero_grad(set_to_none=True)
+        first, frozen, second = model.forward_fused(arms)
+        assert not frozen.video.requires_grad
+        (first.video.square().mean() + second.audio.square().mean()).backward()
+        return {name: p.grad for name, p in model.named_parameters() if p.grad is not None}
+
+    model.enable_gradient_checkpointing(False)
+    expected = gradients()
+    model.enable_gradient_checkpointing(True)
+    model.reusable_activation_offloader = cpu_offloader
+    actual = gradients()
+    assert cpu_offloader.pooled_bytes > 0
+    assert actual.keys() == expected.keys()
+    for name in expected:
+        torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0, msg=name)
+
+
+def test_single_branch_reuses_the_same_checkpoint_storage(cpu_offloader):
+    pointers = []
+    for value in (2.0, 3.0, 4.0):
+        x = torch.tensor(value, requires_grad=True)
+        cpu_offloader.begin_forward()
+        y = _checkpoint_square(cpu_offloader, x)
+        pointers.append(next(iter(cpu_offloader._handles.values())).cpu.data_ptr())
+        y.backward()
+        assert x.grad.item() == 2 * value
+        assert cpu_offloader.pooled_bytes == x.element_size()
+    assert len(set(pointers)) == 1
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("case", ["zero", "max", "nonfinite"])
+def test_fp8_activation_extremes(cpu_offloader, dtype, case):
+    class SaveInput(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            ctx.save_for_backward(value)
+            return value
+
+    cpu_offloader.set_offload_dtype("fp8_e4m3")
+    x = torch.zeros(COMPRESSION_MIN_BYTES // 2, dtype=dtype)
+    if case == "max":
+        x.fill_(torch.finfo(dtype).max)
+        x[0].neg_()
+    elif case == "nonfinite":
+        x[:5] = torch.tensor([float("inf"), -float("inf"), float("nan"), 2.0, -1e-6], dtype=dtype)
+    x.requires_grad_()
+    with cpu_offloader.context(0):
+        y = SaveInput.apply(x)
+    handle = next(iter(cpu_offloader._handles.values()))
+    assert handle.compressed
+    if case == "zero":
+        assert handle.cpu[-4:].view(torch.float32).item() == 1.0
+    (restored,) = y.grad_fn.saved_tensors
+    if case == "nonfinite":
+        assert torch.isposinf(restored[0]) and torch.isneginf(restored[1]) and torch.isnan(restored[2])
+        assert torch.isfinite(restored[3:]).all()
+        assert restored[3].item() == 2.0
+    else:
+        assert torch.equal(restored, x)
 
 
 def _offloader_without_cuda(offload_dtype: str = "none") -> ReusableActivationOffloader:
@@ -48,7 +184,7 @@ def test_reusable_activation_prefetch_skips_consumed_handle(monkeypatch) -> None
     offloader = _offloader_without_cuda()
     current = _handle(2, consumed=True)
     previous = _handle(1, consumed=True)
-    offloader._handles[(1, 0)] = previous
+    offloader._handles[(previous.invocation, 1, 0)] = previous
     scheduled = []
     monkeypatch.setattr(offloader, "_schedule", scheduled.append)
 
@@ -57,41 +193,38 @@ def test_reusable_activation_prefetch_skips_consumed_handle(monkeypatch) -> None
     assert scheduled == []
 
 
-def test_reusable_activation_begin_forward_retires_stale_prefetch() -> None:
-    offloader = _offloader_without_cuda()
-    event = _FakeEvent()
-    offloader._handles[(1, 0)] = _handle(1, consumed=True, gpu=torch.zeros(1), h2d_event=event)
-
-    offloader.begin_forward()
-
-    assert event.synchronize_calls == 1
-    assert offloader._handles == {}
-
-
-def test_reusable_activation_begin_forward_recovers_from_an_aborted_backward(caplog) -> None:
-    # A forward whose backward never ran (skipped non-finite step, caught OOM,
-    # partial autograd.grad) used to raise here forever after.
-    offloader = _offloader_without_cuda()
-    event = _FakeEvent()
-    offloader._handles[(1, 0)] = _handle(1, consumed=False, gpu=torch.zeros(1), h2d_event=event)
-
-    with caplog.at_level(logging.WARNING, logger="musubi_tuner.minimax_h3.activation_offload"):
-        offloader.begin_forward()
-
-    assert offloader._handles == {}
-    assert event.synchronize_calls == 1
-    assert "backward never ran" in caplog.text
-
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="musubi_tuner.minimax_h3.activation_offload"):
-        offloader.begin_forward()
-    assert caplog.text == ""
+def test_reset_drops_prefetch_without_recycling_a_live_save(cpu_offloader):
+    x = torch.tensor(2.0, requires_grad=True)
+    a = _checkpoint_square(cpu_offloader, x)
+    handle = next(iter(cpu_offloader._handles.values()))
+    cpu_offloader._schedule(handle)
+    cpu_offloader.begin_forward()
+    assert handle.gpu is not None
+    cpu_offloader.reset()
+    assert handle.gpu is None
+    del handle
+    b = _checkpoint_square(cpu_offloader, torch.tensor(3.0, requires_grad=True))
+    (a + b).backward()
+    assert x.grad.item() == 4.0
 
 
-def test_reusable_activation_reset_is_callable_without_a_pending_forward() -> None:
-    offloader = _offloader_without_cuda()
-    offloader.reset()
-    assert offloader._handles == {}
+def test_discarded_checkpoint_reuses_storage_after_pending_prefetch(cpu_offloader):
+    x = torch.tensor(2.0, requires_grad=True)
+    y = _checkpoint_square(cpu_offloader, x)
+    handle = next(iter(cpu_offloader._handles.values()))
+    cpu_offloader._schedule(handle)
+    event = handle.slot.last_read
+    del y, handle
+    cpu_offloader.begin_forward()
+    _checkpoint_square(cpu_offloader, x).backward()
+    assert cpu_offloader.pooled_bytes == x.element_size()
+    assert event in cpu_offloader._d2h_stream.waits
+    assert event.synchronize_calls == 0
+
+
+def test_reusable_activation_reset_is_callable_without_a_pending_forward(cpu_offloader) -> None:
+    cpu_offloader.reset()
+    assert not cpu_offloader._handles
 
 
 def test_fp8_payload_layout_reserves_an_aligned_scale_slot() -> None:
@@ -373,10 +506,10 @@ def test_fp8_offload_leaves_small_saved_tensors_bit_exact() -> None:
 
     with offloader.context(0):
         hidden = (inputs @ weight).tanh()
-    hidden.sum().backward()
-
+    assert offloader._handles
     assert all(not handle.compressed for handle in offloader._handles.values())
-    assert all(buffer.dtype is not torch.uint8 for buffer in offloader._pool.values())
+    assert all(slot.storage.dtype is not torch.uint8 for slots in offloader._pool.values() for slot in slots)
+    hidden.sum().backward()
 
 
 @requires_cuda

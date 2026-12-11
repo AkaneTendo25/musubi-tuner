@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import logging
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
-
-logger = logging.getLogger(__name__)
 
 OFFLOAD_DTYPES = ("none", "fp8_e4m3")
 OFFLOAD_GROWTH_MIB = (0, 4, 8)
@@ -25,6 +23,11 @@ _FP8_DTYPE = torch.float8_e4m3fn
 _FP8_MAX = 448.0
 _SCALE_MIN = 1e-8
 _SCALE_BYTES = 4
+# E4M3FN has two NaN encodings and no infinities. Use those bytes for
+# signed infinities and reserve negative zero for NaN (canonicalize zeros).
+_POS_INF = 0x7F
+_NEG_INF = 0xFF
+_NAN = 0x80
 
 
 def _fp8_payload_layout(numel: int) -> tuple[int, int]:
@@ -59,6 +62,13 @@ def _pinned_capacity(numel: int, required: int, element_size: int = 1, growth_mi
 
 
 @dataclass
+class _PinnedBuffer:
+    storage: torch.Tensor
+    owner: weakref.ReferenceType[_OffloadedTensor] | None = None
+    last_read: torch.cuda.Event | None = None
+
+
+@dataclass
 class _OffloadedTensor:
     block_index: int
     ordinal: int
@@ -74,6 +84,8 @@ class _OffloadedTensor:
     shape: torch.Size | None = None
     dtype: torch.dtype | None = None
     numel: int = 0
+    invocation: tuple[int, int] = (0, 0)
+    slot: _PinnedBuffer | None = None
 
 
 class ReusableActivationOffloader:
@@ -84,13 +96,17 @@ class ReusableActivationOffloader:
             raise ValueError(f"unsupported activation offload growth {growth_mib!r}; expected one of {OFFLOAD_GROWTH_MIB}")
         if not torch.cuda.is_available():
             raise RuntimeError("reusable H3 activation offload requires CUDA")
-        # Keep one geometrically grown allocation per saved-tensor position.
+        # Keep one geometrically grown allocation per concurrent save at a position.
         # Keying the pool by the exact shape retains a complete set of buffers
         # for every sequence length encountered by a multi-bucket dataset.  A
         # real H3 buffer is large enough that this can exhaust pinned host RAM
         # after only a handful of distinct buckets (and once per DDP process).
-        self._pool: dict[tuple[int, int, torch.dtype, bool], torch.Tensor] = {}
-        self._handles: dict[tuple[int, int], _OffloadedTensor] = {}
+        self._pool: dict[tuple[int, int, torch.dtype, bool], list[_PinnedBuffer]] = {}
+        self._handles: weakref.WeakValueDictionary[tuple[tuple[int, int], int, int], _OffloadedTensor] = (
+            weakref.WeakValueDictionary()
+        )
+        self._forward_id = 0
+        self._block_calls: dict[int, int] = {}
         self._offload_dtype = "none"
         self._growth_mib = growth_mib
         self.set_offload_dtype(offload_dtype)
@@ -135,49 +151,39 @@ class ReusableActivationOffloader:
         return tensor.numel() * tensor.element_size() >= COMPRESSION_MIN_BYTES
 
     def begin_forward(self) -> None:
-        unconsumed = sum(1 for handle in self._handles.values() if not handle.consumed)
-        if unconsumed:
-            # Raising here used to wedge training permanently: any forward whose
-            # backward never ran (a skipped non-finite step, a caught OOM, a
-            # partial ``autograd.grad``) left the handles behind and every later
-            # step failed with the same misleading message. Recover instead, but
-            # warn loudly -- a genuine double forward before backward shows up
-            # here too, and the discarded activations would be its symptom.
-            logger.warning(
-                "reusable H3 activation offload is discarding %d saved activation handle(s) from a previous "
-                "grad-enabled forward whose backward never ran (skipped step, caught OOM, or partial autograd.grad); "
-                "if you did not expect an aborted backward, a second forward was started before the first was "
-                "backpropagated and its gradients will be silently wrong: the pooled buffers are reused, so the "
-                "recomputation succeeds on the second forward's data",
-                unconsumed,
-            )
-        self.reset()
+        """Start a new prefetch sequence without retiring earlier graphs."""
+        self._forward_id += 1
+        self._block_calls.clear()
 
     def reset(self) -> None:
-        """Retire every outstanding handle so the next forward starts clean."""
-        # A saved tensor can be unpacked more than once, and autograd is not
-        # required to consume equal ordinals in strict block-reverse order.
-        # Retire any speculative copy left behind before its pinned source is
-        # reused by the next forward.
-        for handle in self._handles.values():
-            if handle.gpu is not None:
-                assert handle.h2d_event is not None
-                handle.h2d_event.synchronize()  # perf-lint-ok: step-end reset retires speculative H2D before reuse
+        """Drop speculative copies after errors. Live saves can still replay."""
+        for handle in list(self._handles.values()):
+            handle.gpu = None
+            handle.h2d_event = None
         self._handles.clear()
+        self.begin_forward()
 
     @contextmanager
     def context(self, block_index: int):
+        # Fused arms visit each block in the same order. Only prefetch within
+        # that visit and forward, even if backward interleaves multiple graphs.
+        visit = self._block_calls.get(block_index, 0)
+        self._block_calls[block_index] = visit + 1
+        invocation = (self._forward_id, visit)
         ordinal = 0
 
         def pack(tensor: torch.Tensor):
             nonlocal ordinal
-            if tensor.device.type != "cuda" or tensor.numel() == 0:
+            if tensor.device.type != self._d2h_stream.device.type or tensor.numel() == 0:
                 return tensor
             current_ordinal = ordinal
             ordinal += 1
             compressed = self._should_compress(tensor)
             key = (block_index, current_ordinal, tensor.dtype, compressed)
-            storage = self._pool.get(key)
+            # Only autograd owns a save. Even after unpack, retain_graph=True
+            # may request it again. Dropping an unused graph also frees its slot.
+            slots = self._pool.setdefault(key, [])
+            slot = next((s for s in slots if s.owner is None or s.owner() is None), None)
             if compressed:
                 # One byte per element plus the four-byte per-tensor scale.
                 _, required = _fp8_payload_layout(tensor.numel())
@@ -185,11 +191,16 @@ class ReusableActivationOffloader:
             else:
                 required = tensor.numel()
                 storage_dtype = tensor.dtype
-            if storage is None or storage.numel() < required:
+            if slot is None or slot.storage.numel() < required:
                 element_size = 1 if compressed else tensor.element_size()
                 capacity = _pinned_capacity(tensor.numel(), required, element_size, self._growth_mib)
                 storage = torch.empty(capacity, dtype=storage_dtype, device="cpu", pin_memory=True)
-                self._pool[key] = storage
+                if slot is None:
+                    slot = _PinnedBuffer(storage)
+                    slots.append(slot)
+                else:
+                    slot.storage = storage
+            storage = slot.storage
             cpu = storage[:required] if compressed else storage[:required].view(tensor.shape)
             compute_stream = torch.cuda.current_stream(tensor.device)
             # The side stream may not read the activation before compute has
@@ -199,6 +210,11 @@ class ReusableActivationOffloader:
             event = torch.cuda.Event()
             with torch.cuda.stream(self._d2h_stream):
                 self._d2h_stream.wait_event(produced)
+                # Graph disposal can precede completion of a speculative H2D.
+                # Prior writes already share this D2H stream.
+                if slot.last_read is not None:
+                    self._d2h_stream.wait_event(slot.last_read)
+                    slot.last_read = None
                 # Quantizing here rather than before ``produced`` keeps the cast
                 # off the compute stream -- the whole point of the dedicated D2H
                 # stream is that offloading a block overlaps the next block's
@@ -222,8 +238,11 @@ class ReusableActivationOffloader:
                 shape=tensor.shape,
                 dtype=tensor.dtype,
                 numel=tensor.numel(),
+                invocation=invocation,
+                slot=slot,
             )
-            self._handles[(block_index, current_ordinal)] = handle
+            slot.owner = weakref.ref(handle)
+            self._handles[(invocation, block_index, current_ordinal)] = handle
             return handle
 
         def unpack(value):
@@ -250,19 +269,18 @@ class ReusableActivationOffloader:
         payload = buffer[:numel].view(_FP8_DTYPE).view(tensor.shape)
         scale_slot = buffer[scale_offset : scale_offset + _SCALE_BYTES].view(torch.float32)
 
-        amax = tensor.detach().abs().amax().to(torch.float32)
-        # A non-finite amax would scale every finite value to zero and hide the
-        # very NaN the non-finite-step guard is watching for; fall back to a
-        # unit scale so the NaN survives the round trip.
-        amax = torch.where(torch.isfinite(amax), amax, torch.ones_like(amax))
-        scale = (amax / _FP8_MAX).clamp_min(_SCALE_MIN)
-        # Dividing in the activation's own dtype avoids a transient float32 copy
-        # four times the size of the payload we are trying to shrink. The stored
-        # scale is the rounded one that was actually applied, so dequantization
-        # is the exact inverse operation.
-        narrow_scale = scale.to(tensor.dtype)
-        scale_slot.copy_(narrow_scale.to(torch.float32).reshape(1))
-        payload.copy_((tensor.detach() / narrow_scale).clamp_(-_FP8_MAX, _FP8_MAX))
+        values = tensor.detach()
+        amax = values.abs().nan_to_num_(posinf=0.0).amax().float()
+        scale = torch.where(amax == 0, 1.0, (amax / _FP8_MAX).clamp_min(_SCALE_MIN))
+        scale_slot.copy_(scale)
+        payload.copy_(values.float().div_(scale).clamp_(-_FP8_MAX, _FP8_MAX))
+        # Keep the one-byte wire format and do all special-value handling on
+        # the copy stream, without inspecting a device scalar on the host.
+        codes = payload.view(torch.uint8)
+        codes.masked_fill_(codes == _NAN, 0)
+        codes.masked_fill_(values.isnan(), _NAN)
+        codes.masked_fill_(values.isposinf(), _POS_INF)
+        codes.masked_fill_(values.isneginf(), _NEG_INF)
         return buffer
 
     @staticmethod
@@ -271,10 +289,16 @@ class ReusableActivationOffloader:
         scale_offset, _ = _fp8_payload_layout(handle.numel)
         payload = buffer[: handle.numel].view(_FP8_DTYPE).view(handle.shape)
         scale = buffer[scale_offset : scale_offset + _SCALE_BYTES].view(torch.float32)
-        return payload.to(handle.dtype).mul_(scale.to(handle.dtype))
+        limit = torch.finfo(handle.dtype).max
+        result = payload.float().mul_(scale).clamp_(-limit, limit).to(handle.dtype)
+        codes = payload.view(torch.uint8)
+        result.masked_fill_(codes == _NAN, float("nan"))
+        result.masked_fill_(codes == _POS_INF, float("inf"))
+        result.masked_fill_(codes == _NEG_INF, -float("inf"))
+        return result
 
     def _prefetch_previous(self, handle: _OffloadedTensor) -> None:
-        next_handle = self._handles.get((handle.block_index - 1, handle.ordinal))
+        next_handle = self._handles.get((handle.invocation, handle.block_index - 1, handle.ordinal))
         if next_handle is not None and not next_handle.consumed and next_handle.gpu is None:
             self._schedule(next_handle)
 
@@ -286,12 +310,15 @@ class ReusableActivationOffloader:
             # copy, giving the caching allocator both sides of the hand-off.
             staged = torch.empty(handle.cpu.shape, dtype=handle.cpu.dtype, device=handle.device)
             staged.copy_(handle.cpu, non_blocking=True)
+            assert handle.slot is not None
             # Dequantization stays on the prefetch stream: it is ordered after
             # the copy it consumes, and the compute stream waits on the event
-            # recorded below, so the recomputation never sees fp8 bytes.
-            handle.gpu = self._dequantize(staged, handle) if handle.compressed else staged
-            handle.h2d_event = torch.cuda.Event()
-            handle.h2d_event.record(self._stream)
+            # below. Protect the pinned source even if dequantization fails.
+            try:
+                handle.gpu = self._dequantize(staged, handle) if handle.compressed else staged
+            finally:
+                handle.h2d_event = self._stream.record_event()
+                handle.slot.last_read = handle.h2d_event
 
     def _materialize(self, handle: _OffloadedTensor) -> torch.Tensor:
         if handle.gpu is None:
@@ -311,4 +338,4 @@ class ReusableActivationOffloader:
 
     @property
     def pooled_bytes(self) -> int:
-        return sum(tensor.numel() * tensor.element_size() for tensor in self._pool.values())
+        return sum(slot.storage.nbytes for slots in self._pool.values() for slot in slots)

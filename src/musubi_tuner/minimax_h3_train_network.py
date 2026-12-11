@@ -5047,10 +5047,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if not is_valid_frame_count(getattr(args, "h3_audio_preservation_frames", 56)):
             raise ValueError("--h3_audio_preservation_frames must be a valid H3 frame count (at least 5 and frame_count % 17 == 5)")
         if audio_preservation_weight > 0 and getattr(args, "h3_reusable_activation_offload", False):
-            raise ValueError(
-                "--h3_audio_preservation_loss_weight cannot be combined with --h3_reusable_activation_offload: "
-                "the reusable activation offloader is not arm-indexed for the two trainable arms of one fused forward"
-            )
+            raise ValueError("--h3_audio_preservation_loss_weight cannot be combined with --h3_reusable_activation_offload")
         if audio_preservation_weight > 0 and getattr(args, "h3_sparse_teacher_eval_only", False):
             raise ValueError("--h3_audio_preservation_loss_weight cannot be combined with --h3_sparse_teacher_eval_only")
         if (
@@ -5117,10 +5114,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     "it cannot be combined with --h3_adapter_prompt_only"
                 )
             if getattr(args, "h3_reusable_activation_offload", False):
-                raise ValueError(
-                    "--h3_cfg_consistency_weight cannot be combined with --h3_reusable_activation_offload: "
-                    "the reusable activation offloader is not safe across multi-branch CFG-consistency forwards"
-                )
+                raise ValueError("--h3_cfg_consistency_weight cannot be combined with --h3_reusable_activation_offload")
         projection_scale = getattr(args, "h3_projection_scale", None)
         if projection_scale is not None:
             if not math.isfinite(projection_scale) or projection_scale <= 0:
