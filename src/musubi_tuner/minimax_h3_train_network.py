@@ -17,6 +17,7 @@ import time
 from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from multiprocessing import Value
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,7 +32,6 @@ from safetensors.torch import load as load_safetensors, load_file, save as save_
 from musubi_tuner import convert_lora
 from musubi_tuner.dataset import config_utils
 from musubi_tuner.dataset.architectures import ARCHITECTURE_MINIMAX_H3, ARCHITECTURE_MINIMAX_H3_FULL
-from musubi_tuner.hv_train import get_sigmas
 from musubi_tuner.hv_train_network import NetworkTrainer, setup_parser_common
 from musubi_tuner.minimax_h3.architecture import (
     AUDIO_FLOW_SHIFT,
@@ -189,6 +189,7 @@ from musubi_tuner.minimax_h3.validation import (
 )
 from musubi_tuner.training.accelerator_setup import collator_class
 from musubi_tuner.training.sampling_prompts import load_prompts, should_sample_images
+from musubi_tuner.training.timesteps import get_sigmas
 from musubi_tuner.training.trainer_base import LOSS_FOR_AVERAGE_KEY
 from musubi_tuner.training.validation import derive_validation_seed
 from musubi_tuner.utils import model_utils, train_utils
@@ -1345,16 +1346,35 @@ def load_measured_variance_curve(path: str, weight_max: float) -> dict[str, tupl
         # larger one.
         weights = weights.clamp_max(float(weight_max))
         curves[modality] = (sigmas, weights)
+        if not sigmas.is_inference():
+            _curve_bounds(sigmas, sigmas._version)
     if "video" not in curves:
         raise ValueError(f"--h3_measured_variance_weighting: {path} carries no video rows")
     return curves
 
 
+@lru_cache(maxsize=16)
+def _curve_bounds(grid: torch.Tensor, version: int) -> tuple[float, float]:
+    return float(grid[0]), float(grid[-1])
+
+
+@lru_cache(maxsize=32)
+def _device_curve(sigmas, weights, device, grid_version, weights_version):
+    return sigmas.to(device=device, dtype=torch.float32), weights.to(device=device, dtype=torch.float32)
+
+
 def interpolate_curve(sigmas: torch.Tensor, weights: torch.Tensor, query: torch.Tensor) -> torch.Tensor:
     """Piecewise-linear lookup of ``weights`` at ``query``, flat beyond the ends."""
-    grid = sigmas.to(device=query.device, dtype=torch.float32)
-    values = weights.to(device=query.device, dtype=torch.float32)
-    q = query.to(dtype=torch.float32).clamp(min=float(grid[0]), max=float(grid[-1]))
+    # Only immutable training data may outlive this call. Inference tensors
+    # lack mutation counters, and differentiable curves need a fresh graph.
+    if sigmas.is_inference() or weights.is_inference() or sigmas.requires_grad or weights.requires_grad:
+        grid = sigmas.to(device=query.device, dtype=torch.float32)
+        values = weights.to(device=query.device, dtype=torch.float32)
+        grid_min, grid_max = grid[0], grid[-1]
+    else:
+        grid_min, grid_max = _curve_bounds(sigmas, sigmas._version)
+        grid, values = _device_curve(sigmas, weights, query.device, sigmas._version, weights._version)
+    q = query.float().clamp(min=grid_min, max=grid_max)
     upper = torch.searchsorted(grid, q).clamp(1, grid.numel() - 1)
     lower = upper - 1
     span = (grid[upper] - grid[lower]).clamp_min(1e-8)
@@ -7594,6 +7614,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         noise_scheduler,
         timesteps: torch.Tensor,
         device: torch.device,
+        schedule_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Recover the *unshifted* schedule coordinate for this step.
 
@@ -7610,7 +7631,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         """
         if args.timestep_sampling in _DIRECT_SIGMA_SAMPLING:
             return ((timesteps.to(device=device, dtype=torch.float32) - 1.0) / 1000.0).clamp(0.0, 1.0)
-        return get_sigmas(noise_scheduler, timesteps, device, n_dim=1, dtype=torch.float32)
+        return get_sigmas(noise_scheduler, timesteps, device, n_dim=1, dtype=torch.float32, indices=schedule_indices)
 
     def _apply_frame_sigma_jitter(self, args, inputs, video_latents, video_noise, base_sigma, is_image):
         """Give each latent frame its own noise level around the shared schedule.
@@ -9798,7 +9819,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 raise ValueError("MiniMax H3 image latent dimensions must be divisible by the spatial patch size")
             scheduler_args = _image_scheduler_args(args)
 
-        _, scheduler_timesteps = super().get_noisy_model_input_and_timesteps(
+        _, scheduler_timesteps, schedule_indices = super().get_noisy_model_input_and_timesteps(
             scheduler_args,
             noise,
             latents,
@@ -9807,8 +9828,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             accelerator.device,
             dit_dtype,
             return_noisy=False,
+            return_schedule_indices=True,
         )
-        base_sigma = self._base_sigma(scheduler_args, noise_scheduler, scheduler_timesteps, accelerator.device)
+        base_sigma = self._base_sigma(scheduler_args, noise_scheduler, scheduler_timesteps, accelerator.device, schedule_indices)
         if is_image and _image_needs_post_sampling_shift(args):
             base_sigma = shift_sigma(base_sigma, args.h3_image_flow_shift)
         if not is_image:
@@ -10025,7 +10047,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 audio_mask=effective_audio_mask,
                 video_sample_weight=self._sample_weight(args, inputs.video_sigma),
                 audio_sample_weight=(
-                    self._sample_weight(args, inputs.audio_sigma, modality="audio") if inputs.audio_sigma is not None else None
+                    self._sample_weight(args, inputs.audio_sigma, modality="audio") if inputs.audio_target is not None else None
                 ),
                 balance=args.h3_loss_balance,
                 mask_normalization=args.h3_loss_mask_normalization,
@@ -10840,6 +10862,38 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # Resolve staged routes before even the first teacher forward. Retaining
         # dense gradients between backwards would defeat fused training's memory bound.
         staged_cfg = cfg_consistency_active and (classic_swap or bool(getattr(args, "h3_cfg_consistency_staged", False)))
+        # Both objectives below consume the very same batch, inputs, prompt/empty
+        # presentations and fork_rng entry. CFG alone strips overlays and runtime
+        # bases. Keep separate draws if another teacher can intervene or dropout
+        # can change the conditioning or adapter path.
+        share_fields = (
+            field_preservation_active
+            and cfg_consistency_active
+            and self._overlay_network is None
+            and not self._runtime_base_networks
+            and not self._step_qwen_control_dropout
+            and not args.h3_caption_dropout_rate
+            and not args.h3_qwen_control_dropout_rate
+            and not getattr(args, "network_dropout", None)
+            and not any("dropout" in arg for arg in (getattr(args, "network_args", None) or ()))
+            and not any(
+                getattr(module, "dropout", None) or getattr(module, "rank_dropout", None) or getattr(module, "module_dropout", None)
+                for module in getattr(accelerator.unwrap_model(network), "unet_loras", ())
+            )
+            and not any(
+                (
+                    null_anchor_active,
+                    dop_active,
+                    two_teacher_active,
+                    projection_active,
+                    preservation_active,
+                    repair_active,
+                    use_guidance,
+                    sparse_teacher_weight > 0,
+                    getattr(args, "h3_teacher_matching", False),
+                )
+            )
+        )
         classic_staged_rollout = rollout_active and classic_swap
         inactive_fused = rollout_inactive and bool(getattr(args, "h3_rollout_fused_teacher", False))
         staged_gap = rollout_inactive and not inactive_fused and inactive_mode == "teacher_gap" and classic_swap
@@ -10932,19 +10986,19 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
                 int8_context = getattr(transformer, "int8_attention_context", None)
 
-                def frozen_field_branch(branch):
+                def frozen_field_branch(branch, toggle=set_enabled, attention=int8_context, devices=fork_devices):
                     with (
-                        torch.random.fork_rng(devices=fork_devices),
+                        torch.random.fork_rng(devices=devices),
                         torch.no_grad(),
-                        int8_context(auxiliary=True) if callable(int8_context) else nullcontext(),
+                        attention(auxiliary=True) if callable(attention) else nullcontext(),
                     ):
-                        set_enabled(False)
+                        toggle(False)
                         try:
                             return self._predict(accelerator, transformer, batch, inputs, conditioning=branch)
                         finally:
-                            set_enabled(True)
+                            toggle(True)
 
-            if cfg_consistency_active:
+            if cfg_consistency_active and not share_fields:
                 cfg_fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
                 cfg_int8_context = getattr(transformer, "int8_attention_context", None)
                 with (
@@ -11288,98 +11342,72 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             self._internal_backward(accelerator, bare_term * auxiliary_backward_scale)
             del two_teacher_bare_prediction, teacher_bare_prediction
 
-        if field_preservation_active and auxiliary_block_swap:
-            # Classic block swap cannot retain two live graphs: the second forward
-            # repoints the first graph's streamed weights. Split the exact field
-            # derivative into its two partials. The prompt value for the empty-arm
-            # partial is a no-grad probe; that partial is backpropagated before the
-            # primary prompted graph is built. The returned loss below contributes
-            # the prompted partial against the detached empty value.
-            fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
-            transformer.switch_block_swap_for_inference()
-            try:
-                field_base_prompt = frozen_field_branch("prompt")
-                field_base_empty = frozen_field_branch("empty")
-                with torch.random.fork_rng(devices=fork_devices), torch.no_grad():
-                    field_prompt_probe = self._predict(accelerator, transformer, batch, inputs, conditioning="prompt")
-            finally:
-                transformer.switch_block_swap_for_training()
-            with torch.random.fork_rng(devices=fork_devices):
-                field_empty_graph = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
-            empty_partial = guidance_field_preservation_loss(
-                H3ModelPrediction(
-                    None if field_prompt_probe.video is None else field_prompt_probe.video.detach(),
-                    None if field_prompt_probe.audio is None else field_prompt_probe.audio.detach(),
-                ),
-                field_empty_graph,
-                field_base_prompt,
-                field_base_empty,
-                video_mask=effective_video_mask,
-                audio_mask=effective_audio_mask,
-                video_sample_weight=video_sample_weight,
-                audio_sample_weight=audio_sample_weight,
-                balance=args.h3_loss_balance,
-                mask_normalization=args.h3_loss_mask_normalization,
-                video_weight=video_weight,
-                audio_weight=audio_weight,
+        def detached_prediction(prediction):
+            return H3ModelPrediction(
+                None if prediction.video is None else prediction.video.detach(),
+                None if prediction.audio is None else prediction.audio.detach(),
             )
-            self._internal_backward(
-                accelerator, float(args.h3_field_preservation_weight) * empty_partial.loss * auxiliary_backward_scale
-            )
-            field_adapted_empty = H3ModelPrediction(
-                None if field_empty_graph.video is None else field_empty_graph.video.detach(),
-                None if field_empty_graph.audio is None else field_empty_graph.audio.detach(),
-            )
-            del field_prompt_probe, field_empty_graph
-        elif field_preservation_active:
-            field_base_prompt = frozen_field_branch("prompt")
-            field_base_empty = frozen_field_branch("empty")
-            with torch.random.fork_rng(devices=[accelerator.device] if accelerator.device.type == "cuda" else []):
-                field_adapted_empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
 
-        if staged_cfg:
-            cfg_fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
+        def auxiliary_fields(*, field: bool, cfg: bool, staged: bool):
+            # One graph per compatible pair. Each fork starts at the same RNG
+            # state, including reference noise. Only frozen calls use auxiliary
+            # attention. Never retain a streamed graph across another forward.
+            devices = [accelerator.device] if accelerator.device.type == "cuda" else []
+            base_prompt = cfg_base_prompt
+            base_empty = None
             if auxiliary_block_swap:
                 transformer.switch_block_swap_for_inference()
             try:
-                with torch.random.fork_rng(devices=cfg_fork_devices), torch.no_grad():
-                    cfg_prompt_probe = self._predict(accelerator, transformer, batch, inputs, conditioning="prompt")
+                if field:
+                    base_prompt = frozen_field_branch("prompt")
+                    base_empty = frozen_field_branch("empty")
+                if staged:
+                    with torch.random.fork_rng(devices=devices), torch.no_grad():
+                        probe = self._predict(accelerator, transformer, batch, inputs, conditioning="prompt")
             finally:
                 if auxiliary_block_swap:
                     transformer.switch_block_swap_for_training()
-            with torch.random.fork_rng(devices=cfg_fork_devices):
-                cfg_empty_graph = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
-            cfg_empty_partial = cfg_consistency_loss(
-                H3ModelPrediction(
-                    None if cfg_prompt_probe.video is None else cfg_prompt_probe.video.detach(),
-                    None if cfg_prompt_probe.audio is None else cfg_prompt_probe.audio.detach(),
-                ),
-                cfg_empty_graph,
-                cfg_base_prompt,
-                base_sigma,
-                video_scales=self._cfg_consistency_video_scales,
-                audio_scales=self._cfg_consistency_audio_scales,
-                video_mask=effective_video_mask,
-                audio_mask=effective_audio_mask,
-                video_sample_weight=video_sample_weight,
-                audio_sample_weight=audio_sample_weight,
-                balance=args.h3_loss_balance,
-                mask_normalization=args.h3_loss_mask_normalization,
-                video_weight=video_weight,
-                audio_weight=audio_weight,
+            with torch.random.fork_rng(devices=devices):
+                empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
+            if staged:
+                probe = detached_prediction(probe)
+                options = dict(
+                    video_mask=effective_video_mask,
+                    audio_mask=effective_audio_mask,
+                    video_sample_weight=video_sample_weight,
+                    audio_sample_weight=audio_sample_weight,
+                    balance=args.h3_loss_balance,
+                    mask_normalization=args.h3_loss_mask_normalization,
+                    video_weight=video_weight,
+                    audio_weight=audio_weight,
+                )
+                partial = 0.0
+                if field:
+                    preserved = guidance_field_preservation_loss(probe, empty, base_prompt, base_empty, **options)
+                    partial = float(args.h3_field_preservation_weight) * preserved.loss
+                if cfg:
+                    consistency = cfg_consistency_loss(
+                        probe,
+                        empty,
+                        base_prompt,
+                        base_sigma,
+                        video_scales=self._cfg_consistency_video_scales,
+                        audio_scales=self._cfg_consistency_audio_scales,
+                        **options,
+                    )
+                    partial = partial + (cfg_consistency_weight / cfg_consistency_prob) * consistency.loss
+                self._internal_backward(accelerator, partial * auxiliary_backward_scale)
+                empty = detached_prediction(empty)
+            return base_prompt, base_empty, empty
+
+        if field_preservation_active:
+            field_base_prompt, field_base_empty, field_adapted_empty = auxiliary_fields(
+                field=True, cfg=share_fields, staged=auxiliary_block_swap or (share_fields and staged_cfg)
             )
-            self._internal_backward(
-                accelerator,
-                (cfg_consistency_weight / cfg_consistency_prob) * cfg_empty_partial.loss * auxiliary_backward_scale,
-            )
-            cfg_adapted_empty = H3ModelPrediction(
-                None if cfg_empty_graph.video is None else cfg_empty_graph.video.detach(),
-                None if cfg_empty_graph.audio is None else cfg_empty_graph.audio.detach(),
-            )
-            del cfg_prompt_probe, cfg_empty_graph
+        if share_fields:
+            cfg_base_prompt, cfg_adapted_empty = field_base_prompt, field_adapted_empty
         elif cfg_consistency_active:
-            with torch.random.fork_rng(devices=[accelerator.device] if accelerator.device.type == "cuda" else []):
-                cfg_adapted_empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
+            _, _, cfg_adapted_empty = auxiliary_fields(field=False, cfg=True, staged=staged_cfg)
 
         def repair_null_anchor_loss(student):
             return (

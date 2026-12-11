@@ -4673,3 +4673,30 @@ def test_plain_rollout_resumes_mid_pool_and_replays_decisions_and_noise(tmp_path
     resumed._register_rollout_inactive_state_hooks(args, loader)
     loader.load_hooks[0]([], tmp_path)
     assert [draw(resumed) for _ in range(8)] == expected
+
+
+def test_measured_curve_reuses_bounds_and_device_tensors(tmp_path, monkeypatch):
+    from musubi_tuner.minimax_h3_train_network import interpolate_curve, load_measured_variance_curve
+
+    grid, weights = load_measured_variance_curve(str(_curve_file(tmp_path)), 4.0)["video"]
+    query = torch.tensor([-1.0, 0.4, 0.6, 1.1])
+    transfers = []
+    original = torch.Tensor.to
+
+    def counted(tensor, *args, **kwargs):
+        if tensor is grid or tensor is weights:
+            transfers.append(id(tensor))
+        return original(tensor, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "to", counted)
+        patch.setattr(torch.Tensor, "__float__", lambda *_: pytest.fail("curve bounds read during interpolation"))
+        first = interpolate_curve(grid, weights, query)
+        second = interpolate_curve(grid, weights, query)
+    assert transfers == [id(grid), id(weights)]
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
+    q = query.clamp(float(grid[0]), float(grid[-1]))
+    hi = torch.searchsorted(grid, q).clamp(1, grid.numel() - 1)
+    lo = hi - 1
+    expected = weights[lo] + (q - grid[lo]) / (grid[hi] - grid[lo]) * (weights[hi] - weights[lo])
+    torch.testing.assert_close(first, expected, rtol=0, atol=0)

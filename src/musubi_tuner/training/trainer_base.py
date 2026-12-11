@@ -687,7 +687,9 @@ class NetworkTrainer:
         dtype: torch.dtype,
         *,
         return_noisy: bool = True,
+        return_schedule_indices: bool = False,
     ):
+        indices = None
         batch_size = noise.shape[0]
 
         if timesteps is not None:
@@ -906,10 +908,14 @@ class NetworkTrainer:
             timesteps = noise_scheduler.timesteps[indices].to(device=device)  # 1 to 1000
 
             # Add noise according to flow matching.
-            sigmas = get_sigmas(noise_scheduler, timesteps, device, n_dim=latents.ndim, dtype=dtype)
-            noisy_model_input = sigmas * noise + (1.0 - sigmas) * latents if return_noisy else None
+            noisy_model_input = None
+            if return_noisy:
+                sigmas = get_sigmas(noise_scheduler, timesteps, device, n_dim=latents.ndim, dtype=dtype, indices=indices)
+                noisy_model_input = sigmas * noise + (1.0 - sigmas) * latents
 
         # print(f"actual timesteps: {timesteps}")
+        if return_schedule_indices:
+            return noisy_model_input, timesteps, indices
         return noisy_model_input, timesteps
 
     def show_timesteps(self, args: argparse.Namespace):

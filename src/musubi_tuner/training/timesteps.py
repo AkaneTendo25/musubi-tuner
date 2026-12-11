@@ -55,7 +55,12 @@ def compute_density_for_timestep_sampling(
     return u
 
 
-def get_sigmas(noise_scheduler, timesteps, device, n_dim=4, dtype=torch.float32):
+def get_sigmas(noise_scheduler, timesteps, device, n_dim=4, dtype=torch.float32, *, indices=None):
+    if indices is not None:
+        table = noise_scheduler.sigmas
+        selected = table.index_select(0, indices.to(table.device)).to(device=device, dtype=dtype)
+        return selected.reshape(-1, *([1] * (n_dim - 1)))
+
     sigmas = noise_scheduler.sigmas.to(device=device, dtype=dtype)
     schedule_timesteps = noise_scheduler.timesteps.to(device)
     timesteps = timesteps.to(device)

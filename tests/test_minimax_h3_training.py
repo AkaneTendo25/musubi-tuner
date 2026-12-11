@@ -8972,6 +8972,8 @@ def test_batched_pool_focus_modality_and_gradients_match_serial(pooled, mixed):
 
 @pytest.mark.parametrize("independent", [False, True])
 def test_batched_timestep_weights_and_optional_masks_reach_each_item(independent):
+    from unittest.mock import Mock
+
     residuals = torch.full((2,), 3.0, requires_grad=True)
 
     class ConstantBackend:
@@ -8991,6 +8993,7 @@ def test_batched_timestep_weights_and_optional_masks_reach_each_item(independent
     args.h3_shift_video = 1.0
     sigmas = iter([torch.tensor([0.25]), torch.tensor([1.0])])
     trainer._base_sigma = lambda *args: next(sigmas)
+    trainer._sample_weight = Mock(wraps=trainer._sample_weight)
     video, batch = _long_video_batch(2, 2, latent_frames=2, lh=2, lw=2)
     batch["timesteps"] = None  # Exercise shared sampling without a bucket pool.
     video.zero_()
@@ -9010,6 +9013,8 @@ def test_batched_timestep_weights_and_optional_masks_reach_each_item(independent
         0,
     )
     loss.backward()
+    if independent:
+        assert trainer._sample_weight.call_count == 2
     weights = torch.tensor([16.0, 0.5 * (1.0 if independent else 16.0)])
     torch.testing.assert_close(loss, 9.0 * weights.mean())
     torch.testing.assert_close(residuals.grad, 3.0 * weights)
@@ -9308,3 +9313,76 @@ def test_guidance_collectives_ignore_local_caption_dropout_and_sigma(monkeypatch
             0,
         )
         assert calls == [(torch.bool, ()), (torch.float32, (1,))]
+
+
+def test_h3_scheduler_uses_sampled_indices_without_search(monkeypatch):
+    from musubi_tuner.training import trainer_base
+
+    trainer = MiniMaxH3NetworkTrainer()
+    args = create_parser().parse_args(["--sdpa"])
+    args.timestep_sampling = "sigma"
+    args.min_timestep, args.max_timestep = 100, 900
+    scheduler = FlowMatchDiscreteScheduler(shift=1.0, reverse=True, solver="euler")
+    latents = torch.zeros(2, 4, 2, 2, 2)
+    monkeypatch.setattr(trainer_base, "compute_density_for_timestep_sampling", lambda **kw: torch.tensor([0.125, 0.75]))
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "nonzero", lambda *a: pytest.fail("schedule search"))
+        patch.setattr(torch.Tensor, "item", lambda *a: pytest.fail("host sync"))
+        sigma = trainer._sample_step_sigma(
+            args, _FakeAccelerator(), {"timesteps": None}, latents, latents, scheduler, torch.bfloat16, False
+        )
+    torch.testing.assert_close(sigma, scheduler.sigmas[[200, 700]].float(), atol=0, rtol=0)
+
+
+def test_h3_static_packing_reuses_only_geometry(monkeypatch):
+    from unittest.mock import Mock
+    from musubi_tuner.minimax_h3 import integration
+
+    transformer = _PackedRowRecorder()
+    backend = _NativeTrainingBackend(transformer, mode="ref2va")
+    batch = _ref2va_conditioning_batch()
+    builder = Mock(wraps=integration.build_ref2va_packed_sequence)
+    monkeypatch.setattr(integration, "build_ref2va_packed_sequence", builder)
+    backend._reference_plan = Mock(wraps=backend._reference_plan)
+
+    def prepare(owner, value, **kwargs):
+        with torch.random.fork_rng():
+            return owner._prepare_training_forward(
+                transformer,
+                batch,
+                torch.full((1, 4, 2, 4, 4), value),
+                torch.full((1, 2, 6, 3), value),
+                torch.tensor([value]),
+                torch.tensor([value + 0.1]),
+                **kwargs,
+            ).kwargs
+
+    first = prepare(backend, 0.2)
+    batch[H3_TEXT_HIDDEN_KEY] = [torch.randn(3, 8)]
+    batch[H3_REFERENCE_VIDEO_ROWS_KEY][0].add_(2)
+    second = prepare(backend, 0.6)
+    assert builder.call_count == backend._reference_plan.call_count == 1
+    assert first["video_indices"] is second["video_indices"]
+    for key in ("timestep", "video_hidden_states", "audio_hidden_states", "encoder_hidden_states"):
+        assert not torch.equal(first[key], second[key])
+    fresh = prepare(_NativeTrainingBackend(transformer, mode="ref2va"), 0.6)
+    torch.testing.assert_close(second, fresh, rtol=0, atol=0)
+    batch[H3_EMPTY_TEXT_HIDDEN_KEY] = batch[H3_TEXT_HIDDEN_KEY]
+    batch[H3_EMPTY_TEXT_TOKEN_TAGS_KEY] = batch[H3_TEXT_TOKEN_TAGS_KEY]
+    prepare(backend, 0.6, conditioning="empty")
+    batch[H3_TEXT_HIDDEN_KEY] = [torch.randn(4, 8)]
+    batch[H3_TEXT_TOKEN_TAGS_KEY] = [torch.tensor([1, 0, 1, 1])]
+    prepare(backend, 0.6)
+    for name in (H3_TEXT_HIDDEN_KEY, H3_TEXT_TOKEN_TAGS_KEY):
+        batch[reference_variant_key(name, "video")] = batch[name]
+    prepare(backend, 0.6, reference_modality="video")
+    batch["video_loss_mask"] = torch.ones(2, 4, 4)
+    prepare(backend, 0.6)
+    batch["video_loss_mask"].zero_()
+    prepare(backend, 0.6)
+    assert builder.call_count == 7
+    batch[H3_TEXT_TOKEN_TAGS_KEY][0][0] = 0
+    prepare(backend, 0.6)
+    batch = dict(batch)
+    prepare(backend, 0.6)
+    assert builder.call_count == 9

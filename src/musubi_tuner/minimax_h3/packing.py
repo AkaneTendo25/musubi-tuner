@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import functools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -50,6 +50,19 @@ class MiniMaxH3PackedSequence:
     text_indices: torch.Tensor
     num_condition_video_rows: int = 0
     num_condition_audio_rows: int = 0
+
+    def on_device(self, device: torch.device) -> "MiniMaxH3PackedSequence":
+        """Transfer all static tensors together, leaving the CPU layout intact."""
+        if self.token_tags.device == device:
+            return self
+        return replace(
+            self,
+            token_tags=self.token_tags.to(device),
+            position_ids=self.position_ids.to(device),
+            video_indices=self.video_indices.to(device),
+            audio_indices=self.audio_indices.to(device),
+            text_indices=self.text_indices.to(device),
+        )
 
 
 @dataclass(frozen=True)

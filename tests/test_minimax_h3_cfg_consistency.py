@@ -13,8 +13,10 @@ from musubi_tuner.minimax_h3.cache import (
     H3_CONDITIONING_TASK_KEY,
     H3_EMPTY_TEXT_HIDDEN_KEY,
     H3_EMPTY_TEXT_TOKEN_TAGS_KEY,
+    H3_QWEN_CONTROL_VISUALS_KEY,
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
+    qwen_control_dropout_key,
 )
 from musubi_tuner.minimax_h3.integration import _NativeTrainingBackend
 from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer, MiniMaxH3TransformerConfig
@@ -679,3 +681,81 @@ def test_cfg_consistency_cli_defaults_validation_and_metadata(tmp_path):
     trainer.handle_model_specific_args(rt_args)
     assert trainer._cfg_consistency_video_scales == (1.07, 2.09, 3.31, 3.59)
     assert trainer._cfg_consistency_audio_scales == (1.16, 1.69, 2.04, 2.07)
+
+
+@pytest.mark.parametrize("mode", ["joint", "staged", "swap"])
+def test_cfg_field_shared_forwards_match_separate_gradients(mode):
+    class Overlay:
+        enabled = True
+
+        def set_enabled(self, enabled):
+            self.enabled = enabled
+
+    def run(separate):
+        transformer, network = _build_tiny_model()
+        args = create_parser().parse_args(["--sdpa", "--seed", "42"])
+        args.h3_cfg_consistency_weight = 0.35
+        args.h3_field_preservation_weight = 0.6
+        args.h3_cfg_consistency_staged = mode == "staged"
+        trainer = _make_trainer(args, transformer)
+        if mode == "swap":
+            trainer.blocks_to_swap = 1
+            transformer.switch_block_swap_for_inference = lambda: None
+            transformer.switch_block_swap_for_training = lambda: None
+        overlay = Overlay()
+        if separate == "overlay":
+            trainer._overlay_network = overlay
+        elif separate == "runtime":
+            trainer._runtime_base_networks = [overlay]
+        elif separate == "dropout":
+            args.network_dropout = 0.1
+        elif separate == "conditioning":
+            args.h3_qwen_control_dropout_rate = 1.0
+        calls = []
+        predict = trainer._predict
+
+        def counted(*args, **kwargs):
+            calls.append((kwargs["conditioning"], network.is_enabled(), torch.is_grad_enabled(), overlay.enabled))
+            return predict(*args, **kwargs)
+
+        trainer._predict = counted
+        batch, video, noise = _av_packed_batch(batch_size=1)
+        if separate == "conditioning":
+            # Force the alternate presentation without changing the model inputs
+            # or consuming a generator seed before the noise draw.
+            batch[H3_QWEN_CONTROL_VISUALS_KEY] = [torch.tensor(1)]
+            for key in (H3_TEXT_HIDDEN_KEY, H3_TEXT_TOKEN_TAGS_KEY, H3_EMPTY_TEXT_HIDDEN_KEY, H3_EMPTY_TEXT_TOKEN_TAGS_KEY):
+                batch[qwen_control_dropout_key(key)] = batch[key]
+        loss, _ = trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=0,
+        )
+        loss.backward()
+        grads = {name: p.grad.clone() for name, p in network.named_parameters() if p.grad is not None}
+        assert grads
+        return loss.detach(), grads, calls
+
+    loss, grads, calls = run(None)
+    assert calls.count(("prompt", False, False, True)) == 1
+    assert calls.count(("empty", True, True, True)) == 1
+    assert calls.count(("prompt", True, False, True)) == int(mode != "joint")
+    for guard in ("overlay", "runtime", "dropout", "conditioning"):
+        reference, expected, separate = run(guard)
+        assert [enabled for branch, adapted, _, enabled in separate if branch == "prompt" and not adapted] == [
+            guard in ("dropout", "conditioning"),
+            True,
+        ]
+        assert separate.count(("empty", True, True, True)) == 2
+        assert separate.count(("prompt", True, False, True)) == {"joint": 0, "staged": 1, "swap": 2}[mode]
+        torch.testing.assert_close(loss, reference, rtol=0, atol=0)
+        torch.testing.assert_close(grads, expected)

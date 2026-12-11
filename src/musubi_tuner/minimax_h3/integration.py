@@ -1558,6 +1558,21 @@ class _PreparedTrainingForward:
     text_source: torch.Tensor | None = None
 
 
+def _layout_metadata(value):
+    """Retain only static metadata. Unversioned inference tensors force a miss."""
+    if isinstance(value, torch.Tensor):
+        if value.is_inference():
+            return object()
+        return value, value._version, value.shape, value.dtype, value.device
+    if isinstance(value, (tuple, list)):
+        return tuple(_layout_metadata(item) for item in value)
+    return value
+
+
+def _target_signature(value):
+    return None if value is None else (value.shape, value.dtype, value.device)
+
+
 class _NativeTrainingBackend:
     supports_paired_conditioning = True
     # --h3_reference_route; the trainer overrides it on the instance. ``dual`` is
@@ -1594,6 +1609,8 @@ class _NativeTrainingBackend:
         # One warning per run: keyframe anchors and cached keyframe visuals are
         # independent, so a divergence is reported once and never repeated.
         self._keyframe_visual_mismatch_warned = False
+        self._packing_batch_id = None
+        self._packing_entries = {}
 
     def get_training_transformer(self) -> torch.nn.Module:
         return self.transformer
@@ -1723,6 +1740,149 @@ class _NativeTrainingBackend:
             predictions.append(H3ModelPrediction(video=video, audio=audio))
         return predictions
 
+    def _validate_presentation(self, batch, config, text_hidden, text_tags, hidden_key, tags_key, condition_video_anchors):
+        conditioning_task = self._one_conditioning_item(batch, H3_CONDITIONING_TASK_KEY, expected_ndim=0)
+        cached_caption_cap = batch.get(H3_MAX_CAPTION_TOKENS_KEY)
+        if cached_caption_cap is None:
+            if self.max_caption_tokens:
+                raise ValueError("legacy H3 text cache lacks caption-token cap identity; re-cache conditioning")
+        else:
+            cached_caption_cap = self._one_conditioning_item(batch, H3_MAX_CAPTION_TOKENS_KEY, expected_ndim=0)
+            if cached_caption_cap.dtype != torch.long or int(cached_caption_cap) != self.max_caption_tokens:
+                raise ValueError("H3 text cache uses a different h3_max_caption_tokens value; re-cache conditioning")
+        cached_text_visual_max_pixels = batch.get(H3_TEXT_VISUAL_MAX_PIXELS_KEY)
+        if cached_text_visual_max_pixels is None:
+            if self.text_visual_max_pixels:
+                raise ValueError("legacy H3 text cache lacks Qwen visual-pixel identity; re-cache conditioning")
+        else:
+            cached_text_visual_max_pixels = self._one_conditioning_item(batch, H3_TEXT_VISUAL_MAX_PIXELS_KEY, expected_ndim=0)
+            if (
+                cached_text_visual_max_pixels.dtype != torch.long
+                or int(cached_text_visual_max_pixels) != self.text_visual_max_pixels
+            ):
+                raise ValueError("H3 text cache uses a different h3_text_visual_max_pixels value; re-cache conditioning")
+        # The Qwen3-VL half of the route is baked into the text cache, so the
+        # cache records it and training must request the same route.
+        reference_route = self.reference_route
+        validate_reference_route(reference_route)
+        cached_route = "dual"
+        if H3_REFERENCE_ROUTE_KEY in batch:
+            cached_route_id = int(self._one_conditioning_item(batch, H3_REFERENCE_ROUTE_KEY, expected_ndim=0))
+            cached_route = next((name for name, value in H3_REFERENCE_ROUTE_IDS.items() if value == cached_route_id), None)
+        if cached_route != reference_route:
+            raise ValueError(
+                f"H3 text cache was written with --h3_reference_route {cached_route}, but training requested "
+                f"{reference_route}; re-cache text conditioning with the requested route"
+            )
+        qwen_images_presented = route_presents_qwen_images(reference_route)
+        dit_rows_kept = route_keeps_dit_rows(reference_route)
+        if self.mode in ("ref2va", "ref2va_omni"):
+            cached_reference_size = batch.get(H3_REFERENCE_IMAGE_SHORT_EDGE_KEY)
+            if cached_reference_size is None:
+                if self.reference_image_short_edge != REFERENCE_IMAGE_SHORT_EDGE:
+                    raise ValueError(
+                        "Legacy H3 Ref2VA text cache has no reference-image size identity; "
+                        "re-cache text conditioning for a non-default reference_image_short_edge"
+                    )
+            else:
+                cached_reference_size = self._one_conditioning_item(batch, H3_REFERENCE_IMAGE_SHORT_EDGE_KEY, expected_ndim=0)
+                if cached_reference_size.dtype != torch.long or int(cached_reference_size) != self.reference_image_short_edge:
+                    raise ValueError(
+                        f"H3 Ref2VA text cache uses reference short edge {int(cached_reference_size)}, "
+                        f"but training requested {self.reference_image_short_edge}; re-cache text conditioning"
+                    )
+            cached_size_mode = batch.get(H3_REFERENCE_IMAGE_SIZE_MODE_KEY)
+            cached_max_pixels = batch.get(H3_REFERENCE_IMAGE_MAX_PIXELS_KEY)
+            expected_size_mode = 0 if self.reference_image_size_mode == "short_edge" else 1
+            if cached_size_mode is None or cached_max_pixels is None:
+                if self.reference_image_size_mode != REFERENCE_IMAGE_SIZE_MODE or self.reference_image_max_pixels:
+                    raise ValueError("legacy H3 Ref2VA text cache lacks reference sizing identity; re-cache conditioning")
+            else:
+                cached_size_mode = self._one_conditioning_item(batch, H3_REFERENCE_IMAGE_SIZE_MODE_KEY, expected_ndim=0)
+                cached_max_pixels = self._one_conditioning_item(batch, H3_REFERENCE_IMAGE_MAX_PIXELS_KEY, expected_ndim=0)
+                if int(cached_size_mode) != expected_size_mode or int(cached_max_pixels) != self.reference_image_max_pixels:
+                    raise ValueError("H3 Ref2VA text cache uses a different reference sizing strategy; re-cache conditioning")
+            cached_video_short_edge = batch.get(H3_REFERENCE_VIDEO_SHORT_EDGE_KEY)
+            cached_video_max_pixels = batch.get(H3_REFERENCE_VIDEO_MAX_PIXELS_KEY)
+            if cached_video_short_edge is None or cached_video_max_pixels is None:
+                if (
+                    self.reference_video_short_edge != REFERENCE_VIDEO_SHORT_EDGE
+                    or self.reference_video_max_pixels != REFERENCE_VIDEO_MAX_PIXELS
+                ):
+                    raise ValueError("legacy H3 Ref2VA text cache lacks reference-video sizing identity; re-cache conditioning")
+            else:
+                cached_video_short_edge = self._one_conditioning_item(batch, H3_REFERENCE_VIDEO_SHORT_EDGE_KEY, expected_ndim=0)
+                cached_video_max_pixels = self._one_conditioning_item(batch, H3_REFERENCE_VIDEO_MAX_PIXELS_KEY, expected_ndim=0)
+                if (
+                    int(cached_video_short_edge) != self.reference_video_short_edge
+                    or int(cached_video_max_pixels) != self.reference_video_max_pixels
+                ):
+                    raise ValueError("H3 Ref2VA text cache uses different reference-video sizing; re-cache conditioning")
+            cached_video_fps = batch.get(H3_REFERENCE_VIDEO_FPS_KEY)
+            if cached_video_fps is None:
+                if self.reference_video_fps != REFERENCE_VIDEO_FPS:
+                    raise ValueError("legacy H3 Ref2VA text cache lacks reference-video fps identity; re-cache conditioning")
+            else:
+                cached_video_fps = self._one_conditioning_item(batch, H3_REFERENCE_VIDEO_FPS_KEY, expected_ndim=0)
+                if float(cached_video_fps) != float(self.reference_video_fps):
+                    raise ValueError(
+                        f"H3 Ref2VA text cache uses reference_video_fps={float(cached_video_fps)}, "
+                        f"but training requested {float(self.reference_video_fps)}; re-cache conditioning"
+                    )
+        if text_hidden.ndim != 3 or text_hidden.shape[-1] != config.text_dim:
+            raise ValueError(f"H3 {hidden_key} must have shape [batch, tokens, {config.text_dim}]")
+        if text_tags.dtype != torch.long or text_tags.shape != (text_hidden.shape[1],):
+            raise ValueError(f"H3 {tags_key} must be int64 with one tag per text token")
+        if bool(((text_tags < int(MiniMaxH3TokenTag.VIDEO)) | (text_tags > int(MiniMaxH3TokenTag.TEXT))).any()):
+            raise ValueError("MiniMax H3 text cache contains invalid Ref2VA modality tags")
+        if conditioning_task.dtype != torch.long:
+            raise ValueError(f"H3 {H3_CONDITIONING_TASK_KEY} must be int64")
+        task_id = int(conditioning_task.detach().cpu())
+        task_by_id = {value: key for key, value in H3_CONDITIONING_TASK_IDS.items()}
+        task = task_by_id.get(task_id)
+        if self.mode == "ref2va":
+            accepted_tasks = {"ref2va"}
+        elif self.mode == "ref2va_omni":
+            accepted_tasks = {"ref2va_omni"}
+        else:
+            accepted_tasks = {"t2va", "i2va", "fl2va", "l2va"}
+        if task not in accepted_tasks:
+            expected = ", ".join(f"--task {name}" for name in sorted(accepted_tasks))
+            raise ValueError(f"MiniMax H3 {self.mode} training requires {expected} conditioning; re-cache text outputs")
+        if condition_video_anchors and task not in ("t2va", "ref2va", "ref2va_omni"):
+            raise ValueError("H3 custom keyframe anchors require T2VA or Ref2VA conditioning caches")
+        has_vision = bool((text_tags == int(MiniMaxH3TokenTag.VIDEO)).any())
+        # EXPERIMENTAL Qwen control visuals produce ordinary VIDEO-tagged text
+        # rows, indistinguishable from keyframe or reference spans by tag alone.
+        # The cache therefore carries an explicit marker, and it is the only thing
+        # that tells a T2VA presentation with control spans apart from a stale
+        # keyframe cache. No DiT rows are involved either way.
+        # EXPERIMENTAL keyframe visuals are the second marked population: target
+        # frames shown to Qwen so custom anchors are visible to the conditioner.
+        # They too produce VIDEO-tagged text rows and no DiT rows, so the T2VA
+        # acceptance check ORs the two markers.
+        cached_keyframe_visuals = ()
+        if H3_KEYFRAME_VISUALS_KEY in batch:
+            cached_keyframe_visuals = tuple(
+                int(value) for value in self._one_conditioning_item(batch, H3_KEYFRAME_VISUALS_KEY, expected_ndim=1)
+            )
+        aligned_guide_count = 0
+        if H3_ALIGNED_GUIDE_COUNT_KEY in batch:
+            aligned_guide_count = int(self._one_conditioning_item(batch, H3_ALIGNED_GUIDE_COUNT_KEY, expected_ndim=0))
+        text_only_ref2va = task == "ref2va" and not has_vision and not aligned_guide_count and qwen_images_presented
+        if text_only_ref2va and self._cached_reference_kinds(batch) is None:
+            raise ValueError("MiniMax H3 Ref2VA training requires a reference presentation; re-cache with --task ref2va")
+
+        return (
+            task,
+            qwen_images_presented,
+            dit_rows_kept,
+            has_vision,
+            cached_keyframe_visuals,
+            aligned_guide_count,
+            text_only_ref2va,
+        )
+
     def _prepare_training_forward(
         self,
         transformer: torch.nn.Module,
@@ -1837,117 +1997,91 @@ class _NativeTrainingBackend:
             text_hidden = torch.stack([value[0] for value in text_presentations])
         else:
             text_hidden = text_hidden[None]
-        conditioning_task = self._one_conditioning_item(batch, H3_CONDITIONING_TASK_KEY, expected_ndim=0)
-        cached_caption_cap = batch.get(H3_MAX_CAPTION_TOKENS_KEY)
-        if cached_caption_cap is None:
-            if self.max_caption_tokens:
-                raise ValueError("legacy H3 text cache lacks caption-token cap identity; re-cache conditioning")
+        # At most eight presentations of the current batch. Metadata tensors
+        # key by identity and mutation version, never by a device-side comparison.
+        # Payloads (including reference rows) are read afresh below.
+        if self._packing_batch_id != id(batch):
+            self._packing_entries.clear()
+            self._packing_batch_id = id(batch)
+        metadata_keys = (
+            tags_key,
+            H3_CONDITIONING_TASK_KEY,
+            H3_MAX_CAPTION_TOKENS_KEY,
+            H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+            H3_REFERENCE_ROUTE_KEY,
+            H3_REFERENCE_IMAGE_SHORT_EDGE_KEY,
+            H3_REFERENCE_IMAGE_SIZE_MODE_KEY,
+            H3_REFERENCE_IMAGE_MAX_PIXELS_KEY,
+            H3_REFERENCE_VIDEO_SHORT_EDGE_KEY,
+            H3_REFERENCE_VIDEO_MAX_PIXELS_KEY,
+            H3_REFERENCE_VIDEO_FPS_KEY,
+            H3_KEYFRAME_VISUALS_KEY,
+            H3_ALIGNED_GUIDE_COUNT_KEY,
+            H3_VIDEO_GEOMETRY_KEY,
+            H3_ONE_FRAME_TARGET_INDEX_KEY,
+            H3_ONE_FRAME_TARGET_INDICES_KEY,
+            H3_ONE_FRAME_CONTROL_INDICES_KEY,
+            "video_loss_mask",
+            "audio_loss_mask",
+        )
+        reference_metadata = (
+            H3_REFERENCE_KINDS_KEY,
+            H3_REFERENCE_VIDEO_SHAPES_KEY,
+            H3_REFERENCE_AUDIO_LENGTHS_KEY,
+            H3_REFERENCE_ALIGNED_KEY,
+            H3_REFERENCE_VIDEO_SOURCE_FPS_KEY,
+        )
+        key = (
+            self.mode,
+            self.reference_route,
+            self.max_caption_tokens,
+            self.text_visual_max_pixels,
+            self.reference_image_short_edge,
+            self.reference_image_size_mode,
+            self.reference_image_max_pixels,
+            self.reference_video_short_edge,
+            self.reference_video_max_pixels,
+            self.reference_video_fps,
+            self.reference_video_stride_rope,
+            tuple(getattr(config, "patch_size", ())),
+            config.text_dim,
+            torch.is_inference_mode_enabled(),
+            conditionings,
+            reference_modality,
+            qwen_control_dropout,
+            has_qwen_controls,
+            _target_signature(text_hidden),
+            text_rows_padded_to,
+            _target_signature(video_hidden_states),
+            _target_signature(audio_hidden_states),
+            extension_route,
+            extension_video_frames,
+            extension_audio_latents,
+            tuple((type(anchor), anchor) for anchor in condition_video_anchors),
+            tuple(guide_geometries),
+            spatial_density_scale,
+            _target_signature(extension_video_context),
+            _target_signature(extension_audio_context),
+            _layout_metadata(observed_video_rows),
+            _layout_metadata(observed_audio_rows),
+            tuple((name, _layout_metadata(batch[name])) for name in metadata_keys if name in batch),
+            tuple((name, _layout_metadata(value)) for name, value in batch.items() if name.startswith(reference_metadata)),
+        )
+        # Teacher references derive geometry directly from dynamic target tensors.
+        if H3_TEACHER_REFERENCE_VIDEO_KEY in batch:
+            static = {}
         else:
-            cached_caption_cap = self._one_conditioning_item(batch, H3_MAX_CAPTION_TOKENS_KEY, expected_ndim=0)
-            if cached_caption_cap.dtype != torch.long or int(cached_caption_cap) != self.max_caption_tokens:
-                raise ValueError("H3 text cache uses a different h3_max_caption_tokens value; re-cache conditioning")
-        cached_text_visual_max_pixels = batch.get(H3_TEXT_VISUAL_MAX_PIXELS_KEY)
-        if cached_text_visual_max_pixels is None:
-            if self.text_visual_max_pixels:
-                raise ValueError("legacy H3 text cache lacks Qwen visual-pixel identity; re-cache conditioning")
-        else:
-            cached_text_visual_max_pixels = self._one_conditioning_item(batch, H3_TEXT_VISUAL_MAX_PIXELS_KEY, expected_ndim=0)
-            if (
-                cached_text_visual_max_pixels.dtype != torch.long
-                or int(cached_text_visual_max_pixels) != self.text_visual_max_pixels
-            ):
-                raise ValueError("H3 text cache uses a different h3_text_visual_max_pixels value; re-cache conditioning")
-        # The Qwen3-VL half of the route is baked into the text cache, so the
-        # cache records it and training must request the same route.
-        reference_route = self.reference_route
-        validate_reference_route(reference_route)
-        cached_route = "dual"
-        if H3_REFERENCE_ROUTE_KEY in batch:
-            cached_route_id = int(self._one_conditioning_item(batch, H3_REFERENCE_ROUTE_KEY, expected_ndim=0))
-            cached_route = next((name for name, value in H3_REFERENCE_ROUTE_IDS.items() if value == cached_route_id), None)
-        if cached_route != reference_route:
-            raise ValueError(
-                f"H3 text cache was written with --h3_reference_route {cached_route}, but training requested "
-                f"{reference_route}; re-cache text conditioning with the requested route"
+            if len(self._packing_entries) >= 8 and key not in self._packing_entries:
+                self._packing_entries.pop(next(iter(self._packing_entries)))
+            static = self._packing_entries.setdefault(key, {})
+        if "presentation" not in static:
+            static["presentation"] = self._validate_presentation(
+                batch, config, text_hidden, text_tags, hidden_key, tags_key, condition_video_anchors
             )
-        qwen_images_presented = route_presents_qwen_images(reference_route)
-        dit_rows_kept = route_keeps_dit_rows(reference_route)
+        (task, qwen_images_presented, dit_rows_kept, has_vision, cached_keyframe_visuals, aligned_guide_count, text_only_ref2va) = (
+            static["presentation"]
+        )
         reference_sparse_layout = None
-        if self.mode in ("ref2va", "ref2va_omni"):
-            cached_reference_size = batch.get(H3_REFERENCE_IMAGE_SHORT_EDGE_KEY)
-            if cached_reference_size is None:
-                if self.reference_image_short_edge != REFERENCE_IMAGE_SHORT_EDGE:
-                    raise ValueError(
-                        "Legacy H3 Ref2VA text cache has no reference-image size identity; "
-                        "re-cache text conditioning for a non-default reference_image_short_edge"
-                    )
-            else:
-                cached_reference_size = self._one_conditioning_item(batch, H3_REFERENCE_IMAGE_SHORT_EDGE_KEY, expected_ndim=0)
-                if cached_reference_size.dtype != torch.long or int(cached_reference_size) != self.reference_image_short_edge:
-                    raise ValueError(
-                        f"H3 Ref2VA text cache uses reference short edge {int(cached_reference_size)}, "
-                        f"but training requested {self.reference_image_short_edge}; re-cache text conditioning"
-                    )
-            cached_size_mode = batch.get(H3_REFERENCE_IMAGE_SIZE_MODE_KEY)
-            cached_max_pixels = batch.get(H3_REFERENCE_IMAGE_MAX_PIXELS_KEY)
-            expected_size_mode = 0 if self.reference_image_size_mode == "short_edge" else 1
-            if cached_size_mode is None or cached_max_pixels is None:
-                if self.reference_image_size_mode != REFERENCE_IMAGE_SIZE_MODE or self.reference_image_max_pixels:
-                    raise ValueError("legacy H3 Ref2VA text cache lacks reference sizing identity; re-cache conditioning")
-            else:
-                cached_size_mode = self._one_conditioning_item(batch, H3_REFERENCE_IMAGE_SIZE_MODE_KEY, expected_ndim=0)
-                cached_max_pixels = self._one_conditioning_item(batch, H3_REFERENCE_IMAGE_MAX_PIXELS_KEY, expected_ndim=0)
-                if int(cached_size_mode) != expected_size_mode or int(cached_max_pixels) != self.reference_image_max_pixels:
-                    raise ValueError("H3 Ref2VA text cache uses a different reference sizing strategy; re-cache conditioning")
-            cached_video_short_edge = batch.get(H3_REFERENCE_VIDEO_SHORT_EDGE_KEY)
-            cached_video_max_pixels = batch.get(H3_REFERENCE_VIDEO_MAX_PIXELS_KEY)
-            if cached_video_short_edge is None or cached_video_max_pixels is None:
-                if (
-                    self.reference_video_short_edge != REFERENCE_VIDEO_SHORT_EDGE
-                    or self.reference_video_max_pixels != REFERENCE_VIDEO_MAX_PIXELS
-                ):
-                    raise ValueError("legacy H3 Ref2VA text cache lacks reference-video sizing identity; re-cache conditioning")
-            else:
-                cached_video_short_edge = self._one_conditioning_item(batch, H3_REFERENCE_VIDEO_SHORT_EDGE_KEY, expected_ndim=0)
-                cached_video_max_pixels = self._one_conditioning_item(batch, H3_REFERENCE_VIDEO_MAX_PIXELS_KEY, expected_ndim=0)
-                if (
-                    int(cached_video_short_edge) != self.reference_video_short_edge
-                    or int(cached_video_max_pixels) != self.reference_video_max_pixels
-                ):
-                    raise ValueError("H3 Ref2VA text cache uses different reference-video sizing; re-cache conditioning")
-            cached_video_fps = batch.get(H3_REFERENCE_VIDEO_FPS_KEY)
-            if cached_video_fps is None:
-                if self.reference_video_fps != REFERENCE_VIDEO_FPS:
-                    raise ValueError("legacy H3 Ref2VA text cache lacks reference-video fps identity; re-cache conditioning")
-            else:
-                cached_video_fps = self._one_conditioning_item(batch, H3_REFERENCE_VIDEO_FPS_KEY, expected_ndim=0)
-                if float(cached_video_fps) != float(self.reference_video_fps):
-                    raise ValueError(
-                        f"H3 Ref2VA text cache uses reference_video_fps={float(cached_video_fps)}, "
-                        f"but training requested {float(self.reference_video_fps)}; re-cache conditioning"
-                    )
-        if text_hidden.ndim != 3 or text_hidden.shape[-1] != config.text_dim:
-            raise ValueError(f"H3 {hidden_key} must have shape [batch, tokens, {config.text_dim}]")
-        if text_tags.dtype != torch.long or text_tags.shape != (text_hidden.shape[1],):
-            raise ValueError(f"H3 {tags_key} must be int64 with one tag per text token")
-        if bool(((text_tags < int(MiniMaxH3TokenTag.VIDEO)) | (text_tags > int(MiniMaxH3TokenTag.TEXT))).any()):
-            raise ValueError("MiniMax H3 text cache contains invalid Ref2VA modality tags")
-        if conditioning_task.dtype != torch.long:
-            raise ValueError(f"H3 {H3_CONDITIONING_TASK_KEY} must be int64")
-        task_id = int(conditioning_task.detach().cpu())
-        task_by_id = {value: key for key, value in H3_CONDITIONING_TASK_IDS.items()}
-        task = task_by_id.get(task_id)
-        if self.mode == "ref2va":
-            accepted_tasks = {"ref2va"}
-        elif self.mode == "ref2va_omni":
-            accepted_tasks = {"ref2va_omni"}
-        else:
-            accepted_tasks = {"t2va", "i2va", "fl2va", "l2va"}
-        if task not in accepted_tasks:
-            expected = ", ".join(f"--task {name}" for name in sorted(accepted_tasks))
-            raise ValueError(f"MiniMax H3 {self.mode} training requires {expected} conditioning; re-cache text outputs")
-        if condition_video_anchors and task not in ("t2va", "ref2va", "ref2va_omni"):
-            raise ValueError("H3 custom keyframe anchors require T2VA or Ref2VA conditioning caches")
         if task in ("ref2va", "ref2va_omni"):
             # Masked and per-row-sigma conditioning only pin rows inside the
             # target block, which the Ref2VA layout carries unchanged behind its
@@ -1973,21 +2107,6 @@ class _NativeTrainingBackend:
                     f"H3 {task.upper()} caches cannot represent {', '.join(requested_t2va_only)}; "
                     "disable that conditioning option, or use FL2VA training with --task t2va caches"
                 )
-        has_vision = bool((text_tags == int(MiniMaxH3TokenTag.VIDEO)).any())
-        # EXPERIMENTAL Qwen control visuals produce ordinary VIDEO-tagged text
-        # rows, indistinguishable from keyframe or reference spans by tag alone.
-        # The cache therefore carries an explicit marker, and it is the only thing
-        # that tells a T2VA presentation with control spans apart from a stale
-        # keyframe cache. No DiT rows are involved either way.
-        # EXPERIMENTAL keyframe visuals are the second marked population: target
-        # frames shown to Qwen so custom anchors are visible to the conditioner.
-        # They too produce VIDEO-tagged text rows and no DiT rows, so the T2VA
-        # acceptance check ORs the two markers.
-        cached_keyframe_visuals = ()
-        if H3_KEYFRAME_VISUALS_KEY in batch:
-            cached_keyframe_visuals = tuple(
-                int(value) for value in self._one_conditioning_item(batch, H3_KEYFRAME_VISUALS_KEY, expected_ndim=1)
-            )
         if task == "t2va" and has_vision and not (has_qwen_controls or cached_keyframe_visuals):
             raise ValueError("MiniMax H3 T2VA training requires text-only conditioning; re-cache with --task t2va")
         if condition_video_anchors and cached_keyframe_visuals and not self._keyframe_visual_mismatch_warned:
@@ -2009,13 +2128,6 @@ class _NativeTrainingBackend:
                 )
         if task in ("i2va", "fl2va", "l2va") and not has_vision and qwen_images_presented:
             raise ValueError(f"MiniMax H3 {task.upper()} training requires keyframe vision rows; re-cache with --task {task}")
-        aligned_guide_count = 0
-        if H3_ALIGNED_GUIDE_COUNT_KEY in batch:
-            aligned_guide_count = int(self._one_conditioning_item(batch, H3_ALIGNED_GUIDE_COUNT_KEY, expected_ndim=0))
-        text_only_ref2va = task == "ref2va" and not has_vision and not aligned_guide_count and qwen_images_presented
-        if text_only_ref2va and self._cached_reference_kinds(batch) is None:
-            raise ValueError("MiniMax H3 Ref2VA training requires a reference presentation; re-cache with --task ref2va")
-
         patch_size = tuple(config.patch_size)
         model_device = present.device
         if video_hidden_states is None:
@@ -2023,7 +2135,9 @@ class _NativeTrainingBackend:
             if geometry.shape != (2,):
                 raise ValueError(f"H3 {H3_VIDEO_GEOMETRY_KEY} must contain latent height and width")
             latent_frames = 0
-            latent_height, latent_width = (int(value) for value in geometry.detach().cpu())
+            if "geometry" not in static:
+                static["geometry"] = tuple(int(value) for value in geometry.detach().cpu())
+            latent_height, latent_width = static["geometry"]
             video_width = config.in_channels * int(np.prod(patch_size))
             video_rows = torch.empty((1, 0, video_width), device=model_device, dtype=present.dtype)
         else:
@@ -2060,6 +2174,13 @@ class _NativeTrainingBackend:
             if one_frame_target_indices is not None:
                 one_frame_placement_indices = tuple(one_frame_control_indices)
             one_frame_control_indices, one_frame_rows = (), None
+
+        def packed_layout(builder, *args, **kwargs):
+            if "layout" not in static:
+                cpu = builder(*args, **kwargs)
+                static["layout"] = cpu, cpu.on_device(model_device), bool((cpu.token_tags < 0).any())
+            return static["layout"]
+
         if self.mode in ("ref2va", "ref2va_omni"):
             references, reference_video, reference_audio = self._reference_cache(
                 batch,
@@ -2069,6 +2190,7 @@ class _NativeTrainingBackend:
                 device=model_device,
                 dtype=video_rows.dtype,
                 reference_modality=reference_modality,
+                static=static,
             )
             # Only the selected references determine what Qwen should see. An
             # AV video becomes audio-only before any route discards DiT rows.
@@ -2087,7 +2209,8 @@ class _NativeTrainingBackend:
                 raise ValueError(
                     "H3 latent and text caches disagree about aligned external guides; re-cache both latents and conditioning"
                 )
-            layout = build_ref2va_packed_sequence(
+            layout, device_layout, has_padding = packed_layout(
+                build_ref2va_packed_sequence,
                 text_tags,
                 references,
                 num_latent_frames=latent_frames,
@@ -2240,7 +2363,7 @@ class _NativeTrainingBackend:
                 per_row = True
 
             timestep, timestep_indices = build_row_timesteps(
-                layout,
+                device_layout if row_video_timestep.device == model_device else layout,
                 row_video_timestep,
                 row_audio_timestep,
                 condition_video_timestep,
@@ -2263,8 +2386,11 @@ class _NativeTrainingBackend:
                     is_visual_reference = torch.zeros(layout.sequence_length, dtype=torch.bool)
                     is_visual_reference[visual_indices] = True
                     permutation = torch.cat((visual_indices, torch.arange(layout.sequence_length)[~is_visual_reference]))
-                    layout = permute_packed_sequence(layout, permutation)
-                    timestep_indices = timestep_indices.index_select(0, permutation.to(timestep_indices.device))
+                    if "permuted" not in static:
+                        permuted = permute_packed_sequence(layout, permutation)
+                        static["permuted"] = permuted, permuted.on_device(model_device), permutation.to(model_device)
+                    layout, device_layout, device_permutation = static["permuted"]
+                    timestep_indices = timestep_indices.index_select(0, device_permutation.to(timestep_indices.device))
                     reference_start = 0
                 else:
                     reference_start = int(visual_indices[0])
@@ -2295,7 +2421,8 @@ class _NativeTrainingBackend:
                 if not one_frame_control_indices and dit_rows_kept:
                     raise ValueError("H3 one-frame FL2VA cache is missing ordered controls; re-cache latents")
                 anchors = ()
-            layout = build_t2va_packed_sequence(
+            layout, device_layout, has_padding = packed_layout(
+                build_t2va_packed_sequence,
                 text_tags,
                 num_latent_frames=latent_frames,
                 latent_height=latent_height,
@@ -2340,7 +2467,7 @@ class _NativeTrainingBackend:
                     )
                 row_video_timestep = video_row_schedule.to(device=model_device, dtype=torch.float32)
             timestep, timestep_indices = build_row_timesteps(
-                layout,
+                device_layout if row_video_timestep.device == model_device else layout,
                 row_video_timestep,
                 audio_timestep,
                 condition_video_timestep,
@@ -2390,7 +2517,8 @@ class _NativeTrainingBackend:
             if extension_audio_latents:
                 context_audio_rows = pack_audio_latents(extension_audio_context)
 
-            layout = build_t2va_packed_sequence(
+            layout, device_layout, has_padding = packed_layout(
+                build_t2va_packed_sequence,
                 text_tags,
                 num_latent_frames=latent_frames,
                 latent_height=latent_height,
@@ -2489,7 +2617,7 @@ class _NativeTrainingBackend:
                 per_row = True
 
             timestep, timestep_indices = build_row_timesteps(
-                layout,
+                device_layout if row_video_timestep.device == model_device else layout,
                 row_video_timestep,
                 row_audio_timestep,
                 condition_video_timestep,
@@ -2552,16 +2680,16 @@ class _NativeTrainingBackend:
                 "encoder_hidden_states": padded_text_hidden.to(model_device),
                 "timestep": timestep.to(model_device),
                 "timestep_indices": timestep_indices.to(model_device),
-                "token_tags": layout.token_tags.to(model_device),
+                "token_tags": device_layout.token_tags,
                 # Resolved from the packer's CPU-side tags so ``_prepare`` does
                 # not pay a device round-trip for a predicate the host already
                 # knows; with text padding active it is True exactly for the
                 # items whose prompt fell short of the batch maximum.
-                "token_tags_have_padding": bool((layout.token_tags < 0).any()),
-                "position_ids": layout.position_ids.to(model_device),
-                "video_indices": layout.video_indices.to(model_device),
-                "audio_indices": layout.audio_indices.to(model_device),
-                "text_indices": layout.text_indices.to(model_device),
+                "token_tags_have_padding": has_padding,
+                "position_ids": device_layout.position_ids,
+                "video_indices": device_layout.video_indices,
+                "audio_indices": device_layout.audio_indices,
+                "text_indices": device_layout.text_indices,
                 "reference_sparse_layout": reference_sparse_layout,
             },
             decode=decode,
@@ -2664,6 +2792,7 @@ class _NativeTrainingBackend:
         device: torch.device,
         dtype: torch.dtype,
         reference_modality: Literal["av", "video", "audio"] = "av",
+        static: dict | None = None,
     ) -> tuple[tuple[MiniMaxH3ReferenceGeometry, ...], torch.Tensor, torch.Tensor]:
         if H3_TEACHER_REFERENCE_VIDEO_KEY in batch:
             if reference_modality != "av":
@@ -2737,11 +2866,38 @@ class _NativeTrainingBackend:
         if present_keys != reference_keys:
             missing = ", ".join(sorted(reference_keys - present_keys))
             raise KeyError(f"H3 Ref2VA cache has a partial reference bundle; missing {missing}")
+        video_rows = self._one_conditioning_item(batch, video_rows_key, expected_ndim=2)
+        audio_rows = self._one_conditioning_item(batch, audio_rows_key, expected_ndim=2)
+        if static is None:
+            static = {}
+        if "references" not in static:
+            static["references"] = self._reference_plan(
+                batch, patch_size, reference_modality, kinds_key, video_shapes_key, audio_lengths_key, aligned_key, source_fps_key
+            )
+        references, expected_video_rows, expected_audio_rows, video_slices, audio_slices = static["references"]
+        if video_rows.shape != (expected_video_rows, video_width):
+            raise ValueError(
+                f"H3 Ref2VA video cache has shape {tuple(video_rows.shape)}, expected {(expected_video_rows, video_width)}"
+            )
+        if audio_rows.shape != (expected_audio_rows, audio_width):
+            raise ValueError(
+                f"H3 Ref2VA audio cache has shape {tuple(audio_rows.shape)}, expected {(expected_audio_rows, audio_width)}"
+            )
+        if reference_modality != "av":
+            video_rows = (
+                torch.cat([video_rows[s] for s in video_slices]) if video_slices else video_rows.new_empty((0, video_width))
+            )
+            audio_rows = (
+                torch.cat([audio_rows[s] for s in audio_slices]) if audio_slices else audio_rows.new_empty((0, audio_width))
+            )
+        return references, video_rows.to(device=device, dtype=dtype), audio_rows.to(device=device, dtype=dtype)
+
+    def _reference_plan(
+        self, batch, patch_size, reference_modality, kinds_key, video_shapes_key, audio_lengths_key, aligned_key, source_fps_key
+    ):
         kinds = self._one_conditioning_item(batch, kinds_key, expected_ndim=1).to(torch.long)
         video_shapes = self._one_conditioning_item(batch, video_shapes_key, expected_ndim=2).to(torch.long)
         audio_lengths = self._one_conditioning_item(batch, audio_lengths_key, expected_ndim=1).to(torch.long)
-        video_rows = self._one_conditioning_item(batch, video_rows_key, expected_ndim=2)
-        audio_rows = self._one_conditioning_item(batch, audio_rows_key, expected_ndim=2)
         if aligned_key in batch:
             aligned = self._one_conditioning_item(batch, aligned_key, expected_ndim=1).to(torch.bool)
             if aligned.shape != kinds.shape:
@@ -2785,24 +2941,16 @@ class _NativeTrainingBackend:
         )
         expected_video_rows = sum(reference.num_video_rows(patch_size) for reference in references)
         expected_audio_rows = sum(reference.num_audio_rows for reference in references)
-        if video_rows.shape != (expected_video_rows, video_width):
-            raise ValueError(
-                f"H3 Ref2VA video cache has shape {tuple(video_rows.shape)}, expected {(expected_video_rows, video_width)}"
-            )
-        if audio_rows.shape != (expected_audio_rows, audio_width):
-            raise ValueError(
-                f"H3 Ref2VA audio cache has shape {tuple(audio_rows.shape)}, expected {(expected_audio_rows, audio_width)}"
-            )
+        selected_video_rows = []
+        selected_audio_rows = []
         if reference_modality != "av":
             selected_references = []
-            selected_video_rows = []
-            selected_audio_rows = []
             video_offset = audio_offset = 0
             for reference in references:
                 video_count = reference.num_video_rows(patch_size)
                 audio_count = reference.num_audio_rows
-                video_chunk = video_rows[video_offset : video_offset + video_count]
-                audio_chunk = audio_rows[audio_offset : audio_offset + audio_count]
+                video_chunk = slice(video_offset, video_offset + video_count)
+                audio_chunk = slice(audio_offset, audio_offset + audio_count)
                 video_offset += video_count
                 audio_offset += audio_count
                 kind = reference_variant_kind(H3ReferenceKind(reference.kind), reference_modality, has_audio=audio_count > 0)
@@ -2822,9 +2970,7 @@ class _NativeTrainingBackend:
             # sample to T2VA while the cached variant text still says Ref2VA.
             if not references:
                 raise ValueError(f"H3 stochastic {reference_modality}-reference variant keeps no reference")
-            video_rows = torch.cat(selected_video_rows) if selected_video_rows else video_rows.new_empty((0, video_width))
-            audio_rows = torch.cat(selected_audio_rows) if selected_audio_rows else audio_rows.new_empty((0, audio_width))
-        return references, video_rows.to(device=device, dtype=dtype), audio_rows.to(device=device, dtype=dtype)
+        return references, expected_video_rows, expected_audio_rows, selected_video_rows, selected_audio_rows
 
     @staticmethod
     def _one_conditioning_item(batch: dict, key: str, *, expected_ndim: int) -> torch.Tensor:
