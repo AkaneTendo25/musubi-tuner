@@ -7,6 +7,7 @@ from safetensors.torch import load_file
 from torch.utils.checkpoint import checkpoint
 from transformers import Adafactor
 
+from musubi_tuner.minimax_h3.training import prepare_joint_noisy_inputs
 from musubi_tuner.minimax_h3_train import MiniMaxH3FullFinetuneModule, MiniMaxH3Trainer, create_parser
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, TrainableBlockRingOffloader
 
@@ -311,7 +312,13 @@ def test_multi_timestep_per_clip_reuses_cache_and_draws_fresh_noise(monkeypatch)
     latent = torch.zeros(1, 4, 2, 4, 4)
     noise = torch.zeros_like(latent)
     tags = torch.arange(5)
-    batch = {"latents": latent, "text": [tags]}
+    batch = {
+        "latents": latent,
+        "latents_audio": torch.randn(1, 8, 4),
+        "video_loss_mask": torch.ones_like(latent),
+        "metadata": tags[None],
+        "text": [tags],
+    }
     received = {}
 
     def record(self, args, accelerator, transformer, network, batch, latents, noise, *rest):
@@ -321,6 +328,18 @@ def test_multi_timestep_per_clip_reuses_cache_and_draws_fresh_noise(monkeypatch)
     monkeypatch.setattr(MiniMaxH3Trainer.__bases__[0], "process_batch", record)
     monkeypatch.setattr(torch, "randn_like", lambda x: torch.full_like(x, 2.0))
     assert trainer.process_batch(args, None, None, None, batch, latent, noise, None, None, None, None, 0) == "packed"
+    assert received["latents"].data_ptr() == latent.data_ptr()
+    for key, source in batch.items():
+        if isinstance(source, torch.Tensor):
+            shared = received["batch"][key]
+            assert shared.data_ptr() == source.data_ptr() and shared.stride(0) == 0
+            assert torch.equal(shared, torch.cat([source, source]))
+    assert received["noise"].stride(0) > 0
+    sigma = torch.tensor([0.25, 0.75])
+    actual = prepare_joint_noisy_inputs(received["latents"], None, received["noise"], None, sigma)
+    expected = prepare_joint_noisy_inputs(torch.cat([latent, latent]), None, received["noise"], None, sigma)
+    assert torch.equal(actual.video, expected.video) and torch.equal(actual.video_target, expected.video_target)
+    assert actual.video.stride(0) > 0 and not torch.equal(actual.video[0], actual.video[1])
     assert received["latents"].shape[0] == 2
     assert torch.equal(received["latents"][0], received["latents"][1])
     assert received["batch"]["text"] == [tags, tags]

@@ -390,6 +390,11 @@ def load_text_conditioner(
     return processor, model
 
 
+_MAX_PRESENTATIONS = 8
+_MAX_PADDED_TOKENS = 16384
+_MAX_VISUAL_ROWS = 65536
+
+
 class MiniMaxH3ConditioningEncoder:
     def __init__(
         self,
@@ -679,7 +684,7 @@ class MiniMaxH3ConditioningEncoder:
             "empty": False,
         }
 
-    def _run_presentation_jobs(self, jobs: list[dict[str, Any]], chunk_size: int = 8) -> list[torch.Tensor]:
+    def _run_presentation_jobs(self, jobs: list[dict[str, Any]], chunk_size: int = _MAX_PRESENTATIONS) -> list[torch.Tensor]:
         """Run several presentations through Qwen3-VL in padded batched forwards.
 
         Each item's cached presentations (main, null twin, modality variants,
@@ -974,18 +979,39 @@ class MiniMaxH3ConditioningEncoder:
     ) -> tuple[dict[str, torch.Tensor], ...]:
         dtype_name = dtype_to_str(self.output_dtype)
         results = []
+        presentations = []
+        pending = []
+        width = visual_rows = 0
+
+        def flush() -> None:
+            nonlocal width, visual_rows
+            if pending:
+                hiddens = self._run_presentation_jobs([entry[-1] for entry in pending])
+                for (owner, hidden_key, tags_key, job), hidden in zip(pending, hiddens, strict=True):
+                    owner[f"varlen_{hidden_key}_{dtype_name}"] = hidden
+                    owner[f"varlen_{tags_key}_int64"] = job["tags"]
+                pending.clear()
+                width = visual_rows = 0
+
         for item in batch:
-            # One item's presentations (main, null, DOP, modality variants,
-            # control-dropout twins) are encoded as deferred jobs and flushed
-            # through a single padded batch at the end; the vision memo is safe
-            # only while this item's prepared references are alive, so it is
-            # scoped to the item.
+            # Only completed jobs cross item boundaries. Vision memo keys are item-local.
             vision_cache: dict = {}
-            pending: list[tuple[str, str, dict[str, Any]]] = []
+            owner = {}
+            presentations.append(owner)
 
             def enqueue(hidden_key: str, tags_key: str, *args: Any, **kwargs: Any) -> None:
+                nonlocal width, visual_rows
                 job = self._build_presentation(*args, vision_cache=vision_cache, **kwargs)
-                pending.append((hidden_key, tags_key, job))
+                length = len(job["token_ids"])
+                rows = sum(len(job[key]) for key in ("pixel_values", "pixel_values_videos") if job.get(key) is not None)
+                # An oversized singleton still gets the normal Qwen attempt and OOM diagnostic.
+                if (len(pending) + 1) * max(width, length) > _MAX_PADDED_TOKENS or visual_rows + rows > _MAX_VISUAL_ROWS:
+                    flush()
+                pending.append((owner, hidden_key, tags_key, job))
+                width = max(width, length)
+                visual_rows += rows
+                if len(pending) == _MAX_PRESENTATIONS:
+                    flush()
 
             all_references = (
                 prepare_references(
@@ -1125,9 +1151,8 @@ class MiniMaxH3ConditioningEncoder:
                         references,
                         null_instruction=True,
                     )
-            hiddens = self._run_presentation_jobs([job for _, _, job in pending])
-            for (hidden_key, tags_key, job), hidden in zip(pending, hiddens):
-                tensors[f"varlen_{hidden_key}_{dtype_name}"] = hidden
-                tensors[f"varlen_{tags_key}_int64"] = job["tags"]
             results.append(tensors)
+        flush()
+        for tensors, owner in zip(results, presentations, strict=True):
+            tensors.update(owner)
         return tuple(results)

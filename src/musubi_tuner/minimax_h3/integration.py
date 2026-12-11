@@ -3340,24 +3340,29 @@ class _NativeLatentEncoder:
                     if self.video_encoder is None:
                         raise ValueError("MiniMax H3 visual latent caching requires --vae")
 
-                    def encode_indices(chunk: list[int]) -> None:
-                        pixels = None
-                        latents = None
+                    def attempt(chunk: list[int]) -> dict[int, torch.Tensor] | None:
                         try:
                             pixels = torch.cat([self._video_pixels(batch[index].content) for index in chunk], dim=0)
                             with torch.inference_mode():
                                 encode = self.video_encoder.encode_image if is_image else self.video_encoder.encode
                                 latents = encode(pixels)
-                            for index, latent in zip(chunk, latents):
-                                grouped_latents[index] = latent.to(self.output_dtype)
+                            return {index: latent.to(self.output_dtype) for index, latent in zip(chunk, latents)}
                         except torch.OutOfMemoryError:
                             if len(chunk) == 1:
                                 raise
-                            pixels = None
-                            latents = None
-                            midpoint = len(chunk) // 2
-                            encode_indices(chunk[:midpoint])
-                            encode_indices(chunk[midpoint:])
+                            return None
+
+                    def encode_indices(chunk: list[int]) -> None:
+                        encoded = attempt(chunk)
+                        if encoded is not None:
+                            grouped_latents.update(encoded)
+                            return
+                        # The failed frame, including any partially converted outputs, is gone.
+                        gc.collect()
+                        clean_memory_on_device(next(self.video_encoder.parameters()).device)
+                        midpoint = len(chunk) // 2
+                        encode_indices(chunk[:midpoint])
+                        encode_indices(chunk[midpoint:])
 
                     # Bound encoder input and activation size independently of the dataset bucket size.
                     for start in range(0, len(indices), 4):

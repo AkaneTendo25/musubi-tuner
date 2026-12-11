@@ -9918,12 +9918,19 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             video_latents = item_batch.get("latents", latents[index : index + 1] if latents.ndim == 5 else None)
             if video_latents is None:
                 return None
-            video_latents = video_latents.to(device=accelerator.device, dtype=dit_dtype)
-            audio_latents = (
-                item_batch[H3_AUDIO_LATENTS_KEY].to(device=accelerator.device, dtype=dit_dtype)
-                if H3_AUDIO_LATENTS_KEY in item_batch
-                else None
-            )
+            # A zero batch stride identifies a repeated clean clip. Reuse its
+            # device conversion only for that layout, never for distinct samples.
+            video_source = batch.get("latents", latents)
+            if independent and index and isinstance(video_source, torch.Tensor) and video_source.stride(0) == 0:
+                video_latents = items[0][1]
+            else:
+                video_latents = video_latents.to(device=accelerator.device, dtype=dit_dtype)
+            audio_latents = item_batch.get(H3_AUDIO_LATENTS_KEY)
+            audio_source = batch.get(H3_AUDIO_LATENTS_KEY)
+            if independent and index and isinstance(audio_source, torch.Tensor) and audio_source.stride(0) == 0:
+                audio_latents = items[0][2]
+            elif audio_latents is not None:
+                audio_latents = audio_latents.to(device=accelerator.device, dtype=dit_dtype)
             if index and (
                 video_latents.shape != items[0][1].shape
                 or (audio_latents is None) != (items[0][2] is None)

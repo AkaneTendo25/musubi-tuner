@@ -3270,7 +3270,8 @@ def test_native_latent_encoder_uses_direct_image_vae_path_and_omits_audio():
     assert set(tensors) == {"latents_1x2x2_float32"}
 
 
-def test_native_latent_encoder_bounds_image_batches_and_splits_on_oom():
+@pytest.mark.parametrize("limit,expected", [(2, [4, 2, 2]), (1, [4, 2, 1, 1, 2, 1, 1])])
+def test_native_latent_encoder_bounds_image_batches_and_splits_on_oom(limit, expected):
     class VideoEncoder(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -3278,8 +3279,9 @@ def test_native_latent_encoder_bounds_image_batches_and_splits_on_oom():
             self.calls = []
 
         def encode_image(self, pixels):
+            assert sys.exc_info() == (None, None, None)
             self.calls.append(pixels.shape[0])
-            if pixels.shape[0] > 2:
+            if pixels.shape[0] > limit:
                 raise torch.OutOfMemoryError("simulated VAE OOM")
             return torch.zeros(pixels.shape[0], 24, 1, 2, 2)
 
@@ -3298,7 +3300,7 @@ def test_native_latent_encoder_bounds_image_batches_and_splits_on_oom():
     results = encoder.encode_latents(items)
 
     assert len(results) == 9
-    assert video_encoder.calls == [4, 2, 2, 4, 2, 2, 1]
+    assert video_encoder.calls == expected * 2 + [1]
     assert all(result["latents_1x2x2_float32"].shape == (24, 1, 2, 2) for result in results)
 
 

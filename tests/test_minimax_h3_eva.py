@@ -71,6 +71,54 @@ def test_centered_svd_rejects_insufficient_rank(rows, rank):
         centered_right_vectors(rows, rank)
 
 
+@pytest.mark.parametrize("slots,capacity", [(2, 8192), (32, 800), (32, 128)])
+def test_capture_reuses_valid_indices_and_bounds_transfers(tmp_path, monkeypatch, slots, capacity):
+    model = _model()
+    capture = H3EVACapture(tmp_path / "rows", model, _network(model), rows_per_forward=3, seed=41)
+    capture._pool_slots = slots
+    capture._pool_bytes = capacity
+    reference = torch.Generator().manual_seed(41)
+    tags = _inputs()["token_tags"]
+    valid = (tags >= 0).nonzero(as_tuple=True)[0]
+    calls = []
+    nonzero = torch.Tensor.nonzero
+
+    def counted(self, *args, **kwargs):
+        calls.append(self)
+        return nonzero(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "nonzero", counted)
+    for step in range(2):
+        expected = {}
+        with capture.forward({}):
+            capture._transformer_pre_hook(None, (), {"token_tags": tags})
+            for name, spec in capture.specs.items():
+                value = torch.randn(len(tags), spec["in_features"])
+                indices = valid[torch.randperm(len(valid), generator=reference)[:3]]
+                expected[name] = (value[indices], indices)
+                capture._adapter_hook(name)(None, (value,))
+                assert len(capture._pending) <= capture._pool_slots
+                assert capture._pending_bytes <= capture._pool_bytes
+        assert len(calls) == step + 1 and not capture._pending
+        shard = load_file(capture.directory / f"{step:06d}.safetensors")
+        for name, (rows, indices) in expected.items():
+            assert torch.equal(shard[f"{name}.rows"], rows)
+            assert torch.equal(shard[f"{name}.indices"], indices)
+    assert torch.equal(reference.get_state(), capture.generator.get_state())
+    capture.close()
+
+
+def test_capture_rejects_nonfinite_group_before_save(tmp_path):
+    model = _model()
+    capture = H3EVACapture(tmp_path / "rows", model, _network(model), rows_per_forward=3, seed=41)
+    name = next(iter(capture.specs))
+    with pytest.raises(ValueError, match="non-finite"), capture.forward({}):
+        capture._transformer_pre_hook(None, (), {"token_tags": torch.ones(3)})
+        capture._adapter_hook(name)(None, (torch.full((3, capture.specs[name]["in_features"]), torch.nan),))
+    assert not capture.events and not capture._pending and capture.rows is None
+    capture.close()
+
+
 def test_capture_real_h3_inputs_build_load_and_first_update(tmp_path):
     torch.manual_seed(7)
     original = _model().eval()

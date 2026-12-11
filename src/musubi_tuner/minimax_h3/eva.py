@@ -53,6 +53,11 @@ class H3EVACapture:
         self.events = []
         self.rows = None
         self.valid = None
+        self.valid_indices = None
+        self._pending = []
+        self._pending_bytes = 0
+        self._stream = None
+        self._pool = None
         self.specs = {}
         modules = {"lora_unet_" + name.replace(".", "_"): module for name, module in transformer.named_modules()}
         adapters = network.unet_loras
@@ -91,8 +96,58 @@ class H3EVACapture:
         if tags.ndim == 2 and tags.shape[0] != 1:
             raise ValueError("EVA capture requires a single-item batch")
         self.valid = tags.detach().reshape(-1).cpu() >= 0
-        if not bool(self.valid.any()):
+        self.valid_indices = self.valid.nonzero(as_tuple=True)[0]
+        if not self.valid_indices.numel():
             raise ValueError("EVA capture found no valid packed-token rows")
+
+    # One reusable pinned slab, including the small CPU -> GPU index transfers.
+    _pool_bytes = 32 << 20
+    _pool_slots = 32
+
+    def _flush_rows(self, *, discard=False):
+        pooled = self._stream is not None
+        if pooled:
+            self._stream.synchronize()
+        self._stream = None
+        self._pending_bytes = 0
+        pending, self._pending = self._pending, []
+        if discard:
+            return
+        for name in pending:
+            rows, indices = self.rows[name]
+            if not torch.isfinite(rows).all():
+                raise ValueError(f"EVA adapter input contains non-finite rows: {name}")
+            if pooled:
+                self.rows[name] = (torch.empty_like(rows, pin_memory=False).copy_(rows), indices)
+
+    def _queue_rows(self, name, value, indices):
+        stream = torch.cuda.current_stream(value.device) if value.is_cuda else None
+        index_bytes = indices.nbytes
+        row_bytes = indices.numel() * value.shape[1] * value.element_size()
+        size = (index_bytes + row_bytes + 7) // 8 * 8
+        if self._pending and (
+            self._stream != stream or len(self._pending) >= self._pool_slots or self._pending_bytes + size > self._pool_bytes
+        ):
+            self._flush_rows()
+        # A single unusually large selection must not grow the pinned pool.
+        if stream is None or size > self._pool_bytes:
+            rows = value.index_select(0, indices.to(value.device)).cpu()
+        else:
+            if self._pool is None:
+                self._pool = torch.empty(self._pool_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+            self._stream = stream
+            start = self._pending_bytes
+            split = start + index_bytes
+            pinned_indices = self._pool[start:split].view(indices.dtype)
+            pinned_indices.copy_(indices)
+            selected = value.index_select(0, pinned_indices.to(value.device, non_blocking=True))
+            rows = self._pool[split : split + row_bytes].view(value.dtype).view_as(selected)
+            rows.copy_(selected, non_blocking=True)
+        self.rows[name] = (rows, indices)
+        self._pending.append(name)
+        self._pending_bytes += min(size, self._pool_bytes)
+        if size >= self._pool_bytes:
+            self._flush_rows()
 
     def _adapter_hook(self, name):
         def capture(_module, args):
@@ -107,14 +162,10 @@ class H3EVACapture:
                 value = value[0]
             if value.ndim != 2 or value.shape != (self.valid.numel(), self.specs[name]["in_features"]):
                 raise ValueError(f"EVA adapter input does not match the packed H3 sequence: {name}")
-            valid_indices = self.valid.nonzero(as_tuple=True)[0]
+            valid_indices = self.valid_indices
             count = min(self.rows_per_forward, valid_indices.numel())
             choice = torch.randperm(valid_indices.numel(), generator=self.generator)[:count]
-            indices = valid_indices[choice]
-            selected = value.index_select(0, indices.to(value.device)).cpu().contiguous()
-            if not torch.isfinite(selected).all():
-                raise ValueError(f"EVA adapter input contains non-finite rows: {name}")
-            self.rows[name] = (selected, indices.contiguous())
+            self._queue_rows(name, value, valid_indices[choice].contiguous())
 
         return capture
 
@@ -126,6 +177,7 @@ class H3EVACapture:
         self.valid = None
         try:
             yield
+            self._flush_rows()
             missing = self.specs.keys() - self.rows.keys()
             if self.valid is None or missing:
                 raise ValueError(f"EVA capture did not observe every adapter: {sorted(missing)[:3]}")
@@ -137,6 +189,8 @@ class H3EVACapture:
             save_file(tensors, str(self.directory / filename))
             self.events.append({"file": filename, "valid_rows": int(self.valid.sum()), **provenance})
         finally:
+            self._flush_rows(discard=True)
+            self.valid_indices = None
             self.rows = None
             self.valid = None
 
@@ -157,6 +211,7 @@ class H3EVACapture:
         for handle in self.handles:
             handle.remove()
         self.handles.clear()
+        self._pool = None
 
 
 def build_eva_weights(

@@ -30,6 +30,27 @@ def test_immiscible_selects_identity_swap_or_identity_on_tie(dtype):
     assert _match_immiscible_noise(video[:1], single) is single
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_immiscible_matches_fp32_near_boundaries_and_random_pairs(dtype):
+    generator = torch.Generator().manual_seed(43)
+    for width in (7, 137, 262147):
+        for case in ("random", "tie", "close", "offset"):
+            x, n = torch.randn(2, 2, 1, 1, 1, width, generator=generator).to(dtype)
+            if case == "tie":
+                x[1] = x[0]
+            elif case == "close":
+                n[1] = n[0]
+                n[1, ..., 0] += torch.finfo(dtype).eps * 4
+            elif case == "offset":
+                x.fill_(1024)
+                x[1, ..., 0] += 1024 * torch.finfo(dtype).eps
+                n = x.flip(0)
+            identity = (x.float() - n.float()).flatten(1).norm(dim=1).sum()
+            swapped = (x.float() - n.flip(0).float()).flatten(1).norm(dim=1).sum()
+            expected = n.flip(0) if swapped < identity else n
+            assert torch.equal(_match_immiscible_noise(x, n), expected), (width, case)
+
+
 def test_immiscible_uses_euclidean_not_squared_distance():
     video = _video([[0, 0], [10, 0]])
     noise = _video([[1, 0], [-2, 9]])

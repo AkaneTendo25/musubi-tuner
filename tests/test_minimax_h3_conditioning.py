@@ -113,6 +113,40 @@ class _TextModel(torch.nn.Module):
         return SimpleNamespace(last_hidden_state=torch.ones(shape, dtype=torch.bfloat16))
 
 
+@pytest.mark.parametrize("include_empty", [False, True])
+def test_cross_item_presentations_match_sequential(monkeypatch, include_empty):
+    class Echo(_TextModel):
+        def forward(self, input_ids, **kwargs):
+            result = super().forward(input_ids, **kwargs)
+            result.last_hidden_state = input_ids.float().unsqueeze(-1)
+            return result
+
+    model = Echo()
+    encoder = MiniMaxH3ConditioningEncoder(_Processor(), model, torch.float32, "t2va")
+    batch = [SimpleNamespace(caption=caption) for caption in ("one two three", "one", "one two")]
+    expected = [encoder.encode_conditioning([item], include_empty=include_empty)[0] for item in batch]
+    model.calls.clear()
+    actual = encoder.encode_conditioning(batch, include_empty=include_empty)
+    assert [ids.shape[0] for ids, _ in model.calls] == [6 if include_empty else 3]
+    for result, reference in zip(actual, expected, strict=True):
+        assert list(result) == list(reference)
+        for key in result:
+            assert torch.equal(result[key], reference[key])
+    monkeypatch.setattr(h3_conditioning, "_MAX_PADDED_TOKENS", 1)
+    model.calls.clear()
+    encoder.encode_conditioning(batch)
+    assert [ids.shape[0] for ids, _ in model.calls] == [1, 1, 1]
+
+
+def test_cross_item_visual_budget(monkeypatch):
+    model = _TextModel()
+    encoder = MiniMaxH3ConditioningEncoder(_Processor(), model, torch.bfloat16, "fl2va")
+    item = SimpleNamespace(caption="prompt", content=np.zeros((5, 32, 32, 3), dtype=np.uint8))
+    monkeypatch.setattr(h3_conditioning, "_MAX_VISUAL_ROWS", 4)
+    encoder.encode_conditioning([item] * 3)
+    assert [ids.shape[0] for ids, _ in model.calls] == [2, 1]
+
+
 def test_presentation_batch_splits_on_oom():
     class OOMTextModel(_TextModel):
         def __init__(self):

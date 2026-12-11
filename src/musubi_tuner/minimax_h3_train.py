@@ -42,11 +42,40 @@ def _match_immiscible_noise(video: torch.Tensor, noise: torch.Tensor) -> torch.T
     if video.shape[0] == 1:
         return noise
 
-    data = video.float().flatten(1)
-    draws = noise.float().flatten(1)
-    identity = (data - draws).norm(dim=1).sum()
-    swapped = (data - draws.flip(0)).norm(dim=1).sum()
-    return torch.where(swapped < identity, noise.flip(0), noise)
+    # Tile the feature dimension so even low-precision clips need only bounded
+    # FP32 scratch. Dot products avoid autocast/TF32 matrix multiplication.
+    data, draws = video.flatten(1), noise.flatten(1)
+    tile = 1 << 18
+    totals = torch.zeros(8, device=video.device, dtype=torch.float32)
+    for start in range(0, data.shape[1], tile):
+        a, b = data[:, start : start + tile].float().unbind()
+        c, d = draws[:, start : start + tile].float().unbind()
+        totals.add_(torch.stack([a.dot(a), b.dot(b), c.dot(c), d.dot(d), a.dot(c), a.dot(d), b.dot(c), b.dot(d)]))
+    del a, b, c, d
+    scales = totals[:2, None] + totals[None, 2:4]
+    distances = (scales - 2 * totals[4:].view(2, 2)).clamp_min_(0).sqrt_()
+    identity = distances[0, 0] + distances[1, 1]
+    swapped = distances[0, 1] + distances[1, 0]
+    # Cancellation can turn either a tie or a small advantage into its opposite.
+    # Resolve ambiguous costs with the original FP32 reduction, one row at a
+    # time. Keep the decision on device (no scalar readback on CUDA).
+    uncertainty = scales * (64 * torch.finfo(torch.float32).eps)
+    margin = (uncertainty / distances.maximum(uncertainty.sqrt())).sum()
+    ambiguous = ~((identity - swapped).abs() > margin)
+    swap = swapped < identity
+    if video.device.type != "cpu" or torch.equal(ambiguous, torch.ones_like(ambiguous)):
+        # Eager CUDA evaluates both choices to avoid a host synchronization.
+        # Reuse a single row for all four reductions, never a batch-sized buffer.
+        row = torch.empty(data.shape[1], dtype=torch.float32, device=data.device)
+
+        def direct(i, j):
+            row.copy_(data[i])
+            return row.sub_(draws[j].float() if draws.dtype == torch.float64 else draws[j]).norm()
+
+        direct_swap = direct(0, 1) + direct(1, 0) < direct(0, 0) + direct(1, 1)
+        swap = torch.where(ambiguous, direct_swap, swap)
+    order = torch.arange(2, device=noise.device) ^ swap.long()
+    return noise.index_select(0, order)
 
 
 def parse_block_spec(spec: str) -> set[int]:
@@ -460,15 +489,17 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         if getattr(args, "h3_multi_timestep_per_clip", False):
             if latents.ndim != 5 or latents.shape[0] != 1:
                 raise ValueError("--h3_multi_timestep_per_clip requires one video clip per dataset batch")
+            # The plain objective slices these read-only fields before packing.
+            # Only the draws and the derived noisy states need independent storage.
             batch = {
-                key: torch.cat((value, value))
+                key: value.expand(2, *value.shape[1:])
                 if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == 1
                 else value * 2
                 if isinstance(value, (list, tuple)) and len(value) == 1
                 else value
                 for key, value in batch.items()
             }
-            latents = torch.cat((latents, latents))
+            latents = latents.expand(2, *latents.shape[1:])
             noise = torch.cat((noise, torch.randn_like(noise)))
         if getattr(args, "block_swap_trainable_ring", False) and args.gradient_accumulation_steps > 1:
             # Inside accelerator.accumulate, the fused optimizer steps only on sync.
