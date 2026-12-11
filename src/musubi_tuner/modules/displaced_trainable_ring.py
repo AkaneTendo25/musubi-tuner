@@ -20,6 +20,7 @@ class DisplacedRing(TrainableBlockRingOffloader):
         self._reset_events()
 
     def _reset_events(self):
+        super()._reset_events()
         self.slot_load_event = [None] * self.B
         self.slot_writeback_event = [None] * self.B
         self.master_read_event = {}
@@ -72,8 +73,7 @@ class DisplacedRing(TrainableBlockRingOffloader):
         slot = rank % self.B
         if self.in_slot[slot] != self.stream_idx[rank]:
             raise RuntimeError(f"unexpected backward owner at rank {rank}: {self.in_slot}")
-        self.free_event[slot] = torch.cuda.current_stream(self.device).record_event()
-        self._evict(slot, writeback=True, retain_owner=rank < self.B)
+        self._evict(slot, backward=True, retain_owner=rank < self.B)
         if prefetch and rank >= 2:
             target = rank - 2
             target_slot = target % self.B

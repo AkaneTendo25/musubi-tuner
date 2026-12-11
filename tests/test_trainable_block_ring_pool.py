@@ -157,6 +157,159 @@ def test_single_nonterminal_replay_flushes_update_without_spurious_forward_write
     assert [flat._version - old for flat, old in zip(masters, versions)] == [1 if rank == replay_rank else 0 for rank in range(6)]
 
 
+def _forward(model, ring):
+    for index in range(len(model.blocks)):
+        ring.wait_for_block(index)
+        ring.submit_move_blocks_forward(model.blocks, index)
+
+
+@pytest.mark.parametrize("ring_class,size", [(TrainableBlockRingOffloader, 2), (DisplacedRing, 3)])
+@pytest.mark.parametrize("delta", [1, 4])
+@torch.no_grad()
+def test_differential_residency_matches_full_refill(cpu_ring, ring_class, size, delta, monkeypatch):
+    config = dict(num_blocks=10, ring_size=size, ring_class=ring_class)
+    model, ring, _, _ = cpu_ring(**config, blocks_to_swap=5)
+    masters = dict(ring.cpu_flat)
+    parameter_ids = [id(p) for p in model.parameters()]
+    copy = torch.Tensor.copy_
+    transfers = []
+
+    def observe(dst, src, **kwargs):
+        transfers.append((dst.data_ptr(), src.data_ptr()))
+        return copy(dst, src, **kwargs)
+
+    for swap in (5 - delta, 5):
+        _forward(model, ring)
+        for index in reversed(ring.stream_idx):
+            ring.wait_for_block(index)
+            model.blocks[index].weight.add_(10)
+        ring.finish_truncated_backward()
+        for index in ring._promoted_flats:
+            model.blocks[index].bias.add_(20)
+        expected = {key: value.clone() for key, value in model.state_dict().items()}
+        old = dict(zip(ring.in_slot, ring.ring_flat))
+        window = list(range(10 - swap - size, 10 - swap))
+        overlap = set(old).intersection(window)
+        assert len(overlap) == max(0, size - delta)
+        transfers.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "copy_", observe)
+            patch.setattr(torch.cuda, "synchronize", lambda *_: pytest.fail("device-wide sync"))
+            ring.set_trainable_residency(swap)
+
+        assert ring.in_slot == window
+        assert ring._phase == "forward" and ring._last_wait_rank is None
+        assert [id(p) for p in model.parameters()] == parameter_ids
+        assert len(transfers) == delta
+        for index in overlap:
+            assert ring.ring_flat[ring.rank[index]] is old[index]
+            assert all(old[index].data_ptr() not in pair and masters[index].data_ptr() not in pair for pair in transfers)
+
+        # Compare bindings and master values to a fresh ring refilled from the
+        # complete logical state, including the formerly resident prefix.
+        reference, fresh, _, _ = cpu_ring(**config, blocks_to_swap=swap)
+        fresh.checkpoint_to_cpu()
+        reference.load_state_dict(expected)
+        fresh.checkpoint_restore_devices()
+        assert ring.rank == fresh.rank and ring.in_slot == fresh.in_slot
+        ref_state = reference.state_dict()
+        assert all(torch.equal(value, ref_state[key]) for key, value in model.state_dict().items())
+        for index in ring.stream_idx:
+            assert ring.cpu_flat[index] is masters[index]
+            for actual, wanted in zip(ring._views(ring.cpu_flat[index]), fresh._views(fresh.cpu_flat[index])):
+                assert torch.equal(actual, wanted)
+
+
+@pytest.mark.parametrize("ring_class,size", [(TrainableBlockRingOffloader, 2), (DisplacedRing, 3)])
+@torch.no_grad()
+def test_residency_keeps_pending_replay_in_new_window(cpu_ring, ring_class, size):
+    model, ring, _, _ = cpu_ring(num_blocks=8, blocks_to_swap=4, ring_size=size, ring_class=ring_class)
+    _forward(model, ring)
+    index = ring.stream_idx[size]
+    ring.wait_for_block(index)
+    model.blocks[index].weight.add_(50)
+    expected = model.blocks[index].weight.clone()
+    slot = ring.ring_flat[0]
+    version = ring.cpu_flat[index]._version
+    ring.set_trainable_residency(3)
+    assert ring.ring_flat[-1] is slot
+    assert ring.cpu_flat[index]._version == version + 1
+    assert torch.equal(ring._views(ring.cpu_flat[index])[0], expected)
+    _forward(model, ring)
+    ring.wait_for_block(index)
+    assert torch.equal(model.blocks[index].weight, expected)
+
+
+@pytest.mark.parametrize("ring_class,size", [(TrainableBlockRingOffloader, 2), (DisplacedRing, 3)])
+@torch.no_grad()
+def test_residency_retry_after_partial_slot_overwrite(cpu_ring, ring_class, size, monkeypatch):
+    model, ring, expected, _ = cpu_ring(num_blocks=8, blocks_to_swap=4, ring_size=size, ring_class=ring_class)
+    _forward(model, ring)  # tail owners will be recycled for the new window
+    copy = torch.Tensor.copy_
+
+    def fail_copy(dst, src, **kwargs):
+        copy(dst, src, **kwargs)
+        raise RuntimeError("interrupted copy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "copy_", fail_copy)
+        with pytest.raises(RuntimeError, match="interrupted copy"):
+            ring.set_trainable_residency(3)
+
+    assert ring.blocks_to_swap == 4
+    assert all(torch.equal(value, expected[key]) for key, value in model.state_dict().items())
+    ring.set_trainable_residency(3)
+    _forward(model, ring)
+    assert all(torch.equal(value, expected[key]) for key, value in model.state_dict().items())
+
+
+@pytest.mark.parametrize("ring_class,size", [(TrainableBlockRingOffloader, 2), (DisplacedRing, 3)])
+@torch.no_grad()
+def test_accumulation_fences_readers_and_writes_only_updates(cpu_ring, ring_class, size, monkeypatch):
+    from musubi_tuner.minimax_h3_train import MiniMaxH3Trainer
+
+    model, ring, _, _ = cpu_ring(num_blocks=7, blocks_to_swap=6 - size, ring_size=size, ring_class=ring_class)
+    versions = {i: flat._version for i, flat in ring.cpu_flat.items()}
+    trainer = MiniMaxH3Trainer()
+    args = SimpleNamespace(block_swap_trainable_ring=True, gradient_accumulation_steps=2)
+    network = SimpleNamespace(transformer=model)
+    accelerator = SimpleNamespace(unwrap_model=lambda model: model, sync_gradients=False)
+    monkeypatch.setattr(MiniMaxH3Trainer.__bases__[0], "process_batch", lambda *args: _forward(model, ring))
+
+    def batch(sync):
+        accelerator.sync_gradients = sync
+        trainer.process_batch(args, accelerator, model, network, {}, None, None, None, None, None, None, 0)
+
+    batch(False)
+    # Give the compute stream distinct events and check that each reused
+    # slot waits on its backward reader before the next prefetch.
+    events = []
+    waits = []
+
+    def record():
+        events.append(object())
+        return events[-1]
+
+    compute = SimpleNamespace(record_event=record, wait_event=lambda event: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: compute)
+    monkeypatch.setattr(ring.copy_stream, "wait_event", waits.append)
+    for index in reversed(ring.stream_idx):
+        ring.wait_for_block(index)
+    assert len(events) == ring.S - 1  # rank zero is still pending
+    assert all(event in waits for event in events[: ring.S - size])
+    batch(True)  # retires rank zero under the old policy
+    assert all(flat._version == versions[i] for i, flat in ring.cpu_flat.items())
+
+    for index in reversed(ring.stream_idx[1:]):
+        ring.wait_for_block(index)
+        model.blocks[index].weight.add_(100)
+    batch(False)  # truncated updating backward
+    for rank, index in enumerate(ring.stream_idx):
+        flat = ring.cpu_flat[index]
+        assert flat._version - versions[index] == int(rank > 0)
+        assert torch.equal(ring._views(flat)[0], torch.arange(3, dtype=torch.bfloat16) + index + (100 if rank else 0))
+
+
 def test_residency_round_trip_keeps_parameters_and_common_masters(cpu_ring):
     model, ring, _, allocations = cpu_ring(pool_blocks=3)
     parameter = model.blocks[1].weight

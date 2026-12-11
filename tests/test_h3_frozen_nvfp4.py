@@ -1,5 +1,7 @@
 """CPU coverage for frozen NVFP4 LoRA block weights."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
@@ -13,7 +15,8 @@ from musubi_tuner.utils.lora_utils import load_safetensors_with_lora_and_fp8
 
 
 @pytest.mark.parametrize("rows,width", [(7, 32), (13, 48), (128, 256)])
-def test_odd_rectangular_forward_and_overwritten_ring_backward(rows, width):
+@pytest.mark.parametrize("streamed", [False, True])
+def test_frozen_payload_lifetime(monkeypatch, rows, width, streamed):
     torch.manual_seed(7)
     weight = torch.randn(rows, width, dtype=torch.bfloat16)
     source = nn.Linear(width, rows, bias=False, device="meta")
@@ -24,11 +27,25 @@ def test_odd_rectangular_forward_and_overwritten_ring_backward(rows, width):
     layer = prepare_linear(source, packed.clone())
     assert type(layer) is nn.Linear and layer.weight.dtype == torch.uint8 and not layer.weight.requires_grad
     assert layer in LoRAStreamOffloader._swap_modules(None, layer)
+    if streamed:
+        # Exercise the actual module marker, flat views, rebind and slot overwrite.
+        other = prepare_linear(nn.Linear(width, rows, bias=False), torch.full_like(packed, 255))
+        copier = SimpleNamespace(reset=lambda: None, submit=lambda key, dst, src, event: dst.copy_(src))
+        monkeypatch.setattr("musubi_tuner.modules.custom_offloading_utils._StagedCopier", lambda *args, **kwargs: copier)
+        ring = LoRAStreamOffloader("test", [layer, other], 2, 2, False, torch.device("cuda"), ring_size=1, use_pinned_memory=False)
+        ring.device = torch.device("cpu")
+        ring.prepare_block_devices_before_forward([layer, other])
     inputs = torch.randn(4, width, dtype=torch.bfloat16, requires_grad=True)
     actual = layer(inputs)
+    (saved,) = actual.grad_fn.saved_tensors
+    assert (saved.data_ptr() != layer.weight.data_ptr()) == streamed
     assert torch.equal(actual, F.linear(inputs, decoded))
     grad = torch.randn_like(actual)
-    layer.weight.data.fill_(255)
+    if streamed:
+        slot = layer.weight
+        ring._load(1, 0)
+        assert layer.weight is not slot and other.weight is slot
+        assert torch.all(slot == 255)
     assert torch.equal(torch.autograd.grad(actual, inputs, grad)[0], grad @ decoded)
 
 

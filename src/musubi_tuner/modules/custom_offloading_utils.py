@@ -613,6 +613,8 @@ class TrainableBlockRingOffloader:
     payload back to its CPU master before the slot is reused.
     """
 
+    _backward_writeback_enabled = True
+
     def __init__(
         self,
         block_type: str,
@@ -754,17 +756,27 @@ class TrainableBlockRingOffloader:
         # so only the most recent backward wait can still own dirty weights.
         return self._last_wait_rank if self._phase == "backward" else None
 
-    def _evict(self, slot: int, *, writeback: bool, retain_owner: bool = False) -> None:
+    def set_backward_writeback_enabled(self, enabled: bool) -> None:
+        """Set the fused update policy at the start of an accumulation microstep."""
+        # A truncated replay still belongs to the preceding microstep.
+        self.finish_truncated_backward()
+        self._backward_writeback_enabled = enabled
+
+    def _evict(self, slot: int, *, writeback: bool = False, retain_owner: bool = False, backward: bool = False) -> None:
         block_idx = self.in_slot[slot]
         if block_idx is None:
             return
         pending = self._pending_backward_rank
-        dirty = pending is not None and block_idx == self.stream_idx[pending]
-        if dirty and not writeback:
-            # Unscheduled reuse has no compute fence from _finish_backward_rank.
+        pending_owner = pending is not None and block_idx == self.stream_idx[pending]
+        if backward or (pending_owner and not writeback):
+            # Both scheduled retirement and unscheduled reuse must fence dX,
+            # even when accumulation leaves the CPU master current.
             self.free_event[slot] = torch.cuda.current_stream(self.device).record_event()
-        self._evict_owner(slot, block_idx, writeback=writeback or dirty, retain_owner=retain_owner)
-        if dirty:
+            writeback = self._backward_writeback_enabled
+            if retain_owner and not writeback:
+                self.load_event[block_idx] = self.free_event[slot]
+        self._evict_owner(slot, block_idx, writeback=writeback, retain_owner=retain_owner)
+        if pending_owner:
             self._last_wait_rank = None
 
     def _evict_owner(self, slot: int, block_idx: int, *, writeback: bool, retain_owner: bool) -> None:
@@ -926,15 +938,12 @@ class TrainableBlockRingOffloader:
 
     def _finish_backward_rank(self, rank: int, *, prefetch: bool = True) -> None:
         slot = rank % self.B
-        self.free_event[slot] = torch.cuda.current_stream(self.device).record_event()
+        retain = rank < self.B and self.in_slot[slot] == self.stream_idx[rank]
+        self._evict(slot, backward=True, retain_owner=retain)
         if prefetch and rank >= self.B:
-            self._load(rank - self.B, slot, writeback_owner=True)
-        elif self.in_slot[slot] == self.stream_idx[rank]:
-            self._evict(slot, writeback=True, retain_owner=rank < self.B)
-        else:
-            self._evict(slot, writeback=True)
-            if prefetch and rank < self.B:
-                self._load(rank, slot)
+            self._load(rank - self.B, slot)
+        elif prefetch and not retain:
+            self._load(rank, slot)
 
     def set_forward_only(self, forward_only: bool) -> None:
         self.finish_truncated_backward()
@@ -943,6 +952,10 @@ class TrainableBlockRingOffloader:
 
     def synchronize(self) -> None:
         self.copy_stream.synchronize()
+
+    def _reset_events(self) -> None:
+        self.free_event = [None] * self.B
+        self.load_event.clear()
 
     def checkpoint_to_cpu(self) -> list[int | None]:
         """Drain work and retire every owner before checkpoint reads/writes.
@@ -986,34 +999,70 @@ class TrainableBlockRingOffloader:
         if any(index not in self._promoted_flats for index in demote):
             raise ValueError("trainable residency can only restore previously streamed blocks")
 
-        owners = self.checkpoint_to_cpu()
+        # Retire the only possible outstanding update, keeping its allocation
+        # available even if a truncated replay ended beyond the first B ranks.
+        pending = self._pending_backward_rank
+        if pending is not None:
+            self._evict(pending % self.B, backward=True, retain_owner=True)
+        self.synchronize()
+
+        # Reindex physical buffers by block, not old rank % B. A promoted
+        # owner can keep its slot as resident storage, and a demoted resident
+        # can become a slot directly after refreshing its pinned master.
+        window = stream_idx[: self.B]
+        wanted = set(promote) | set(window)
+        devices = {index: self._promoted_flats[index][1] for index in demote}
+        spare = []
+        for owner, flat in zip(self.in_slot, self.ring_flat):
+            if owner in wanted:
+                devices[owner] = flat
+            else:
+                spare.append(flat)
+
+        # Allocate before overwriting any old slot so OOM leaves it usable.
+        missing = sorted(wanted - devices.keys())
+        for index in missing:
+            devices[index] = spare.pop() if spare else torch.empty_like(self.ring_flat[0])
+
+        boundary = torch.cuda.current_stream(self.device)
+        for slot, owner in enumerate(self.in_slot):
+            if self.free_event[slot] is not None:
+                boundary.wait_event(self.free_event[slot])
+            if owner is not None and owner not in wanted:
+                # Its master is current. Invalidate the binding before reuse
+                # so a failed copy cannot leave a stale owner on retry.
+                self._bind(owner, self.cpu_flat[owner])
+                self.in_slot[slot] = None
+                self.load_event.pop(owner, None)
         try:
-            promoted = {
-                index: (self.cpu_flat[index], self.cpu_flat[index].to(self.device, non_blocking=True, copy=True))
-                for index in promote
-            }
             for index in demote:
                 host, device = self._promoted_flats[index]
                 host.copy_(device, non_blocking=True)
-            torch.cuda.current_stream(self.device).synchronize()
-        except Exception:
-            torch.cuda.current_stream(self.device).synchronize()
-            self.checkpoint_restore_devices(owners)
-            raise
+            for index in missing:
+                devices[index].copy_(self.cpu_flat[index], non_blocking=True)
+        finally:
+            # All old copy streams have drained. Complete only the boundary
+            # stream before releasing storage and discarding old slot fences.
+            boundary.synchronize()
 
-        for index, (host, device) in promoted.items():
-            self._bind(index, device)
-            self._promoted_flats[index] = (host, device)
-            del self.cpu_flat[index]
+        for index in missing:
+            self._bind(index, devices[index])
+        for index in promote:
+            self._promoted_flats[index] = (self.cpu_flat.pop(index), devices[index])
         for index in demote:
             host, _ = self._promoted_flats.pop(index)
             self.cpu_flat[index] = host
-            self._bind(index, host)
+            if index not in wanted:
+                self._bind(index, host)
         self.blocks_to_swap = blocks_to_swap
         self.stream_idx = stream_idx
         self.rank = {index: rank for rank, index in enumerate(stream_idx)}
         self.S = len(stream_idx)
-        self.checkpoint_restore_devices()
+        self.ring_flat = [devices[index] for index in window]
+        self.in_slot = window
+        self._reset_events()
+        self._phase = "forward"
+        self._last_wait_rank = None
 
     def offload_to_cpu(self, blocks: list[nn.Module]) -> None:
         if self._promoted_flats:

@@ -69,7 +69,7 @@ def decode_weight(payload, rows, width, dtype):
 
 class _FrozenLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inputs, payload, bias, rows, width):
+    def forward(ctx, inputs, payload, bias, rows, width, streamed):
         if torch.is_autocast_enabled(inputs.device.type):
             dtype = torch.get_autocast_dtype(inputs.device.type)
             inputs = inputs.to(dtype)
@@ -78,7 +78,9 @@ class _FrozenLinear(torch.autograd.Function):
         ctx.shape = inputs.shape
         ctx.rows, ctx.width = rows, width
         if ctx.needs_input_grad[0]:
-            ctx.save_for_backward(payload.clone())
+            # A ring slot can be overwritten before dX, even if the module
+            # has since been rebound. Resident frozen payloads are immutable.
+            ctx.save_for_backward(payload.clone() if streamed else payload)
         output = F.linear(inputs, decode_weight(payload, rows, width, inputs.dtype), bias)
         return output
 
@@ -90,11 +92,12 @@ class _FrozenLinear(torch.autograd.Function):
             weight = decode_weight(payload, ctx.rows, ctx.width, grad_output.dtype)
             grad_input = (grad_output.reshape(-1, ctx.rows) @ weight).reshape(ctx.shape)
         grad_bias = grad_output.reshape(-1, ctx.rows).sum(0) if ctx.needs_input_grad[2] else None
-        return grad_input, None, grad_bias, None, None
+        return grad_input, None, grad_bias, None, None, None
 
 
 def _forward(module, inputs):
-    return _FrozenLinear.apply(inputs, module.weight, module.bias, module.out_features, module.in_features)
+    streamed = getattr(module, "_musubi_h2d_streamed_weight", False)
+    return _FrozenLinear.apply(inputs, module.weight, module.bias, module.out_features, module.in_features, streamed)
 
 
 def prepare_linear(module, payload):

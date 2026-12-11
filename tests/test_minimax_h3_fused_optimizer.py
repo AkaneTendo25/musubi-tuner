@@ -65,12 +65,12 @@ def test_fused_rejects_fp16_and_runtime_scaler(trainer_cls):
         trainer._install_fused_optimizer(args, accelerator, None)
 
 
-def _batch(trainer, args, accelerator, tokens):
+def _batch(trainer, args, accelerator, tokens, *, pooled=True):
     trainer.dit_dtype = torch.float32
     video = torch.ones(len(tokens), 4, 2, 4, 4)
     batch = {
         "latents": video,
-        "timesteps": [0.5] * len(tokens),
+        "timesteps": [0.5] * len(tokens) if pooled else None,
         H3_TEXT_HIDDEN_KEY: [torch.ones(count, 8) for count in tokens],
         H3_TEXT_TOKEN_TAGS_KEY: [torch.ones(count, dtype=torch.long) for count in tokens],
         H3_CONDITIONING_TASK_KEY: [torch.tensor(H3_CONDITIONING_TASK_IDS["t2va"]) for _ in tokens],
@@ -131,7 +131,8 @@ def test_text_groups_share_one_update(monkeypatch, fused_lora):
     monkeypatch.setattr(lora, "_BATCHED_MASKLESS_ROW_LIMIT", 0)
     groups = []
 
-    def batched(transformer, calls, padded_to):
+    def batched(transformer, calls, padded_to, *, independent_timesteps):
+        assert independent_timesteps
         assert not optimizer.state and weight.item() == 2.0
         if groups:
             assert weight.grad is not None
@@ -172,11 +173,13 @@ def test_fused_dense_rejects_multiple_backwards_before_first_forward(monkeypatch
         _batch(trainer, args, Accelerator(cpu=True), tokens)
 
 
-@pytest.mark.parametrize("two_sigma", [False, True])
-def test_fused_dense_allows_one_batched_backward(two_sigma):
+@pytest.mark.parametrize("two_sigma,pooled", [(False, False), (False, True), (True, False)])
+def test_fused_dense_allows_one_batched_backward(two_sigma, pooled):
     trainer = dense.MiniMaxH3Trainer()
     args = dense.create_parser().parse_args(["--sdpa", "--h3_multi_timestep_per_clip" if two_sigma else "--h3_batched_microbatch"])
     trainer._validate_full_finetune_args(args)
+    if not pooled:
+        trainer._base_sigma = lambda *args: torch.tensor([0.5])
     accelerator = Accelerator(cpu=True)
     weight = torch.nn.Parameter(torch.tensor([2.0]))
     optimizer = accelerator.prepare(_optimizer([weight]))
@@ -188,8 +191,8 @@ def test_fused_dense_allows_one_batched_backward(two_sigma):
         return [H3ModelPrediction(video=call["video_hidden_states"] * weight, audio=None) for call in calls]
 
     trainer.backend = SimpleNamespace(predict_training_batched=batched)
-    loss, _ = _batch(trainer, args, accelerator, [2] if two_sigma else [2, 2])
-    assert forwards == [(2, two_sigma)]
+    loss, _ = _batch(trainer, args, accelerator, [2] if two_sigma else [2, 2], pooled=pooled)
+    assert forwards == [(2, two_sigma or pooled)]
     assert not optimizer.state
     trainer.backward_loss(accelerator, loss)
     assert weight.grad is None and optimizer.state[weight]["step"] == 1

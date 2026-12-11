@@ -470,6 +470,10 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             }
             latents = torch.cat((latents, latents))
             noise = torch.cat((noise, torch.randn_like(noise)))
+        if getattr(args, "block_swap_trainable_ring", False) and args.gradient_accumulation_steps > 1:
+            # Inside accelerator.accumulate, the fused optimizer steps only on sync.
+            ring = accelerator.unwrap_model(network).transformer.offloader
+            ring.set_backward_writeback_enabled(accelerator.sync_gradients)
         short_residency = getattr(args, "h3_short_batch_swap", None)
         if short_residency is not None:
             short_swap, max_latent_frames = short_residency
