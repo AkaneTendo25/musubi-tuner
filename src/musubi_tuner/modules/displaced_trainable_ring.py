@@ -25,10 +25,7 @@ class DisplacedRing(TrainableBlockRingOffloader):
         self.master_read_event = {}
         self.master_writeback_event = {}
 
-    def _evict(self, slot, *, writeback, retain_owner=False):
-        block_idx = self.in_slot[slot]
-        if block_idx is None:
-            return
+    def _evict_owner(self, slot, block_idx, *, writeback, retain_owner):
         if writeback:
             with torch.cuda.stream(self.writeback_stream):
                 for event in (self.slot_load_event[slot], self.free_event[slot], self.master_read_event.get(block_idx)):
@@ -95,15 +92,6 @@ class DisplacedRing(TrainableBlockRingOffloader):
         if not self._prepared:
             self._reset_events()
         return super().prepare_block_devices_before_forward(blocks)
-
-    def set_forward_only(self, forward_only):
-        self.synchronize()
-        if forward_only and self._phase == "backward" and self._last_wait_rank == 0:
-            self._finish_backward_rank(0)
-            self.synchronize()
-        self.forward_only = forward_only
-        self._phase = "forward"
-        self._last_wait_rank = None
 
     def checkpoint_to_cpu(self):
         torch.cuda.synchronize(self.device)

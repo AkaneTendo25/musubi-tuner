@@ -1672,6 +1672,10 @@ class MiniMaxH3Transformer(nn.Module):
         """
         if not self.blocks_to_swap:
             return None
+        if getattr(self.offloader, "recompute_requires_wait", False):
+            # With no resident prefix, a new forward at rank zero can look
+            # exactly like the next replay of a truncated dense backward.
+            self.offloader.finish_truncated_backward(self.blocks)
         begin = getattr(self.offloader, "begin_backward_arms", None)
         if begin is not None:
             begin()

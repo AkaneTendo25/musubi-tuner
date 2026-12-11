@@ -10077,13 +10077,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # never re-prepares mid-training, so without this its gate would stay
         # poisoned for the rest of the run. The previous step's backward is done
         # by the time we get here, so nothing pending is ever discarded.
-        reset_backward_arms = getattr(getattr(transformer, "offloader", None), "reset_backward_arms", None)
+        offloader = getattr(transformer, "offloader", None)
+        reset_backward_arms = getattr(offloader, "reset_backward_arms", None)
         if callable(reset_backward_arms):
             reset_backward_arms()
-        # A backward that stopped above the first swapped blocks (nothing upstream
-        # trainable, e.g. frozen leading blocks) left them on the CPU; finish its
-        # moves before this forward.
-        finish_truncated_backward = getattr(getattr(transformer, "offloader", None), "finish_truncated_backward", None)
+        # A frozen prefix can leave classic swaps outstanding or the final
+        # fused update in a trainable ring slot. Finish either before reuse.
+        finish_truncated_backward = getattr(offloader, "finish_truncated_backward", None)
         if callable(finish_truncated_backward):
             finish_truncated_backward(transformer.blocks)
         batch_size = int(latents.shape[0])

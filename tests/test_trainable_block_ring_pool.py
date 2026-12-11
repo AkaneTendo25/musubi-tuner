@@ -8,6 +8,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, TrainableBlockRingOffloader, create_offloader
+from musubi_tuner.modules.displaced_trainable_ring import DisplacedRing
 from musubi_tuner.training.h3_dense_state import DenseStateHooks, logical_state
 from musubi_tuner.utils.safetensors_utils import mem_eff_save_file
 
@@ -53,11 +54,11 @@ def cpu_ring(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *args: None)
     monkeypatch.setattr("musubi_tuner.modules.custom_offloading_utils._clean_memory_on_device", lambda device: None)
 
-    def build(pool_blocks=1, num_blocks=8, blocks_to_swap=6, ring_size=1):
+    def build(pool_blocks=1, num_blocks=8, blocks_to_swap=6, ring_size=1, ring_class=TrainableBlockRingOffloader):
         transformer = torch.nn.Module()
         transformer.blocks = torch.nn.ModuleList([Block(i) for i in range(num_blocks)])
         before = {name: value.clone() for name, value in transformer.state_dict().items()}
-        ring = TrainableBlockRingOffloader(
+        ring = ring_class(
             "test",
             transformer.blocks,
             num_blocks,
@@ -73,6 +74,54 @@ def cpu_ring(monkeypatch):
         return transformer, ring, before, allocations
 
     return build
+
+
+@pytest.mark.parametrize("ring_class,size", [(TrainableBlockRingOffloader, 2), (DisplacedRing, 3)])
+@pytest.mark.parametrize("boundary", ["full", "explicit", "forward", "evict", "tail", "eval", "all_streamed"])
+@torch.no_grad()
+def test_backward_writeback_once_per_updated_master(cpu_ring, ring_class, size, boundary):
+    count = 6 if boundary == "all_streamed" else 7
+    model, ring, _, _ = cpu_ring(num_blocks=count, blocks_to_swap=6 - size, ring_size=size, ring_class=ring_class)
+    blocks = model.blocks
+    assert ring.stream_idx == list(range(count - 6, count))
+    # Each master has its own storage. A real copy_ increments its version even
+    # if an accidental second writeback would leave the values unchanged.
+    versions = [flat._version for flat in ring.cpu_flat.values()]
+
+    def forward():
+        if boundary == "all_streamed":
+            from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer
+
+            model.blocks_to_swap = ring.blocks_to_swap
+            MiniMaxH3Transformer._begin_backward_arms(model)
+        for index in range(len(blocks)):
+            ring.wait_for_block(index)
+            ring.wait_for_block(index)  # initial call through the checkpoint closure
+            ring.submit_move_blocks_forward(blocks, index)
+
+    forward()
+    stop = {"full": 0, "tail": 5, "all_streamed": 1}.get(boundary, size)
+    for rank in range(5, stop - 1, -1):
+        index = ring.stream_idx[rank]
+        ring.wait_for_block(index)
+        blocks[index].weight.add_(100)
+
+    if boundary == "full":
+        ring.wait_for_block(0)  # reverse traversal reached the resident prefix
+    if boundary in ("explicit", "full", "tail"):
+        ring.finish_truncated_backward(blocks)
+        ring.finish_truncated_backward(blocks)
+    elif boundary == "evict":
+        ring._load(0, 0, writeback_owner=False)
+    elif boundary == "eval":
+        ring.set_forward_only(True)
+    forward()
+
+    masters = list(ring.cpu_flat.values())
+    assert [ring._views(flat)[0][0].item() for flat in masters] == [
+        index + (100 if rank >= stop else 0) for rank, index in enumerate(ring.stream_idx)
+    ]
+    assert [flat._version - old for flat, old in zip(masters, versions)] == [0] * stop + [1] * (6 - stop)
 
 
 def test_residency_round_trip_keeps_parameters_and_common_masters(cpu_ring):

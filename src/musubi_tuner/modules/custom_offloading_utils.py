@@ -748,10 +748,26 @@ class TrainableBlockRingOffloader:
                     return False
         return True
 
+    @property
+    def _pending_backward_rank(self) -> int | None:
+        # Reverse traversal retires the previous rank before starting another,
+        # so only the most recent backward wait can still own dirty weights.
+        return self._last_wait_rank if self._phase == "backward" else None
+
     def _evict(self, slot: int, *, writeback: bool, retain_owner: bool = False) -> None:
         block_idx = self.in_slot[slot]
         if block_idx is None:
             return
+        pending = self._pending_backward_rank
+        dirty = pending is not None and block_idx == self.stream_idx[pending]
+        if dirty and not writeback:
+            # Unscheduled reuse has no compute fence from _finish_backward_rank.
+            self.free_event[slot] = torch.cuda.current_stream(self.device).record_event()
+        self._evict_owner(slot, block_idx, writeback=writeback or dirty, retain_owner=retain_owner)
+        if dirty:
+            self._last_wait_rank = None
+
+    def _evict_owner(self, slot: int, block_idx: int, *, writeback: bool, retain_owner: bool) -> None:
         with torch.cuda.stream(self.copy_stream):
             free_event = self.free_event[slot]
             if free_event is not None:
@@ -786,6 +802,7 @@ class TrainableBlockRingOffloader:
 
     def prepare_block_devices_before_forward(self, blocks: list[nn.Module]) -> None:
         if self._prepared:
+            self.finish_truncated_backward(blocks)
             self.copy_stream.synchronize()
             for rank in range(min(self.B, self.S)):
                 self._load(rank, rank)
@@ -855,29 +872,34 @@ class TrainableBlockRingOffloader:
         torch.cuda.current_stream(self.device).wait_stream(self.copy_stream)
         _clean_memory_on_device(self.device)
 
+    def finish_truncated_backward(self, blocks: list[nn.Module] | None = None) -> None:
+        """Schedule the final fused update even if no earlier rank will replay."""
+        del blocks  # Same interface as ModelOffloader. Ring bindings are persistent.
+        pending = self._pending_backward_rank
+        if pending is not None:
+            self._finish_backward_rank(pending)
+        self._phase = "forward"
+        self._last_wait_rank = None
+
     def wait_for_block(self, block_idx: int) -> None:
         rank = self.rank.get(block_idx)
         if rank is None:
-            if self._phase == "backward" and self._last_wait_rank == 0 and block_idx < self.stream_idx[0]:
-                self._finish_backward_rank(0)
-                self._last_wait_rank = None
-            if block_idx == 0:
-                self._phase = "forward"
-                self._last_wait_rank = None
+            if self._phase != "forward":
+                self.finish_truncated_backward()
             return
 
-        if self.forward_only and self._last_wait_rank is not None and rank < self._last_wait_rank:
-            self._phase = "forward"
+        previous = self._last_wait_rank
+        if self._phase == "forward_done":
+            # Only a wait AFTER submission is a replay. The checkpoint closure
+            # also waits during forward, before submission. Backward may stop
+            # at the very first replay, with no descending pair of waits.
+            self._phase = "backward" if rank == self.S - 1 else "forward"
             self._last_wait_rank = None
-        elif self._phase == "backward" and self._last_wait_rank == 0 and rank == 0:
-            self._finish_backward_rank(0)
-            self._phase = "forward"
-            self._last_wait_rank = None
-        elif self._phase == "forward" and self._last_wait_rank is not None and rank < self._last_wait_rank:
+        elif self._phase == "backward" and (previous is None or rank > previous or rank == previous == 0):
+            self.finish_truncated_backward()
+        elif not self.forward_only and previous is not None and rank < previous:
             self._phase = "backward"
-            self._finish_backward_rank(self._last_wait_rank)
-        elif self._phase == "backward" and self._last_wait_rank is not None and rank < self._last_wait_rank:
-            self._finish_backward_rank(self._last_wait_rank)
+            self._finish_backward_rank(previous)
 
         slot = rank % self.B
         if self.in_slot[slot] != block_idx:
@@ -896,6 +918,8 @@ class TrainableBlockRingOffloader:
         self.free_event[slot] = torch.cuda.current_stream(self.device).record_event()
         if rank + self.B < self.S:
             self._load(rank + self.B, slot)
+        elif rank == self.S - 1 and not self.forward_only:
+            self._phase = "forward_done"
 
     def _finish_backward_rank(self, rank: int) -> None:
         slot = rank % self.B
@@ -909,13 +933,9 @@ class TrainableBlockRingOffloader:
             self._load(rank, slot)
 
     def set_forward_only(self, forward_only: bool) -> None:
-        self.copy_stream.synchronize()
-        if forward_only and self._phase == "backward" and self._last_wait_rank == 0:
-            self._finish_backward_rank(0)
-            self.copy_stream.synchronize()
+        self.finish_truncated_backward()
+        self.synchronize()
         self.forward_only = forward_only
-        self._phase = "forward"
-        self._last_wait_rank = None
 
     def synchronize(self) -> None:
         self.copy_stream.synchronize()
@@ -994,6 +1014,9 @@ class TrainableBlockRingOffloader:
     def offload_to_cpu(self, blocks: list[nn.Module]) -> None:
         if self._promoted_flats:
             self.set_trainable_residency(self.blocks_to_swap + len(self._promoted_flats))
+        if self._pending_backward_rank is not None:
+            slot = self._pending_backward_rank % self.B
+            self.free_event[slot] = torch.cuda.current_stream(self.device).record_event()
         self.copy_stream.synchronize()
         for slot in range(self.B):
             self._evict(slot, writeback=True)
@@ -2299,13 +2322,7 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
         if not prefetch and not wait_prev:
             return None
 
-        def backward_hook(module, grad_input, grad_output):
-            # A fused pass invokes this block once per arm, so the hook fires once
-            # per TRAINABLE arm. Retiring the block on the first firing would
-            # rebind its weights to the CPU master while the remaining arms have
-            # yet to recompute it under gradient checkpointing.
-            if not self.retire_backward_arm(block_index):
-                return
+        def retire():
             if prefetch:
                 # consumed block_index in backward: free its slot and prefetch B streaming-slots behind
                 j = self.rank[block_index]
@@ -2314,8 +2331,26 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
                     self._load(j - self.B, (j - self.B) % self.B, "bwd")  # same slot as rank j; evicts rank j
             if wait_prev:
                 self._wait_ctx = "bwd"
-                self.wait_for_block(block_index - 1)  # ensure the next block to run is ready
-                self._wait_ctx = "fwd"
+                try:
+                    self.wait_for_block(block_index - 1)
+                finally:
+                    self._wait_ctx = "fwd"
+
+        def backward_hook(module, grad_input, grad_output):
+            # A fused pass invokes this block once per arm, so the hook fires once
+            # per TRAINABLE arm. Retiring the block on the first firing would
+            # rebind its weights to the CPU master while the remaining arms have
+            # yet to recompute it under gradient checkpointing.
+            if not self.retire_backward_arm(block_index):
+                return
+            if all(grad is None for grad in grad_input):
+                # With frozen inputs PyTorch fires both hooks at the output,
+                # before checkpoint replay or even eager adapter backward.
+                # There is no input edge to wait on. Retire at graph completion
+                # without manufacturing gradients for a frozen prefix.
+                torch.autograd.Variable._execution_engine.queue_callback(retire)
+            else:
+                retire()
 
         return backward_hook
 
