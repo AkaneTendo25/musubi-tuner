@@ -25,6 +25,7 @@ import toml
 import torch
 from accelerate import Accelerator
 from PIL import Image
+from safetensors import safe_open
 from safetensors.torch import load as load_safetensors, load_file, save as save_safetensors, save_file
 
 from musubi_tuner import convert_lora
@@ -188,7 +189,7 @@ from musubi_tuner.training.accelerator_setup import collator_class
 from musubi_tuner.training.sampling_prompts import load_prompts, should_sample_images
 from musubi_tuner.training.trainer_base import LOSS_FOR_AVERAGE_KEY
 from musubi_tuner.training.validation import derive_validation_seed
-from musubi_tuner.utils import model_utils
+from musubi_tuner.utils import model_utils, train_utils
 from musubi_tuner.utils.device_utils import clean_memory_on_device
 
 logger = logging.getLogger(__name__)
@@ -2859,6 +2860,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._validation_multipliers = []
         self._adapter_ema = None
         self._adapter_ema_updates = 0
+        self._adapter_ema_last_step = None
         self._step_recipe: str | None = None
         self._step_qwen_control_dropout = False
         self._crepa: H3CREPA | None = None
@@ -5129,6 +5131,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError("--h3_validate_ema requires --h3_adapter_ema_decay above 0")
         self._adapter_ema = None
         self._adapter_ema_updates = 0
+        self._adapter_ema_last_step = None
         self._measured_variance_curve = None
         curve_path = getattr(args, "h3_measured_variance_weighting", None)
         weight_max = float(getattr(args, "h3_measured_variance_weight_max", 4.0))
@@ -5752,8 +5755,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         successful = sync_gradients and not bool(getattr(accelerator, "optimizer_step_was_skipped", False))
         if successful:
             self._update_privileged_teacher_ema(args, accelerator, network, global_step)
-        if sync_gradients:
             self._update_adapter_ema(args, accelerator, network, global_step)
+        if sync_gradients:
             self.snapshot_teacher(args, accelerator, network, transformer, global_step)
         self._step_h3_profiler(sync_gradients)
 
@@ -6001,6 +6004,81 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             return []
         return [(name, parameter) for name, parameter in named() if parameter.requires_grad]
 
+    def _register_adapter_ema_state_hooks(self, accelerator, network) -> None:
+        filename = f"h3_adapter_ema-rank{accelerator.process_index}.safetensors"
+
+        def save_state(_models, _weights, output_dir):
+            if self._adapter_ema is None:
+                return
+            metadata = {
+                "version": "1",
+                "updates": str(self._adapter_ema_updates),
+                "last_successful_step": json.dumps(self._adapter_ema_last_step),
+            }
+            path = Path(output_dir) / filename
+            tmp = path.with_suffix(".tmp")
+            save_file({k: v.detach().cpu().contiguous() for k, v in self._adapter_ema.items()}, tmp, metadata=metadata)
+            os.replace(tmp, path)
+
+        def load_state(_models, input_dir):
+            root = Path(input_dir)
+            path = root / filename
+            legacy = not path.is_file()
+            if legacy:
+                stem = root.name.removesuffix("-state")
+                path = root.with_name(f"{stem}-ema.safetensors")
+                if not path.is_file():
+                    path = root.with_name(f"{stem}_ema.safetensors")
+                if not path.is_file():
+                    logger.warning("No adapter EMA state or matching EMA checkpoint for %s. Starting a fresh EMA.", root)
+                    self._adapter_ema = None
+                    self._adapter_ema_updates = 0
+                    self._adapter_ema_last_step = None
+                    return
+
+            parameters = dict(self._adapter_parameters(accelerator, network))
+            with safe_open(path, framework="pt", device="cpu") as checkpoint:
+                metadata = checkpoint.metadata() or {}
+                if legacy:
+                    position = train_utils.load_resume_metadata(str(root)) or {}
+                    step = int(position.get("global_step") or metadata.get("ss_steps") or 0) or None
+                    if step is None and (match := re.search(r"-step([0-9]+)$", stem)):
+                        step = int(match[1]) or None
+                    # The first successful step initializes the shadow without a decay update.
+                    updates = max(1, (step or 0) - 1)
+                else:
+                    if metadata.get("version") != "1":
+                        raise ValueError(f"Unsupported adapter EMA state version in {path}")
+                    try:
+                        updates = int(metadata["updates"])
+                        step = json.loads(metadata["last_successful_step"])
+                    except (KeyError, ValueError) as exc:
+                        raise ValueError(f"Invalid adapter EMA counters in {path}") from exc
+                    if updates < 0 or (step is not None and (type(step) is not int or step < 1)):
+                        raise ValueError(f"Invalid adapter EMA counters in {path}")
+
+                # The native tensor names are the complete trainable parameter schema.
+                # Exported adapters may also contain buffers such as LoRA alpha.
+                keys = set(checkpoint.keys())
+                missing = parameters.keys() - keys
+                extra = keys - parameters.keys() if not legacy else set()
+                if missing or extra:
+                    raise ValueError(f"Adapter EMA key mismatch in {path}: missing={sorted(missing)}, unexpected={sorted(extra)}")
+                shadows = {}
+                for name, parameter in parameters.items():
+                    value = checkpoint.get_tensor(name)
+                    if value.shape != parameter.shape:
+                        raise ValueError(f"Adapter EMA shape mismatch for {name}: {value.shape} vs {parameter.shape}")
+                    shadows[name] = value.to(device=parameter.device, dtype=torch.float32, copy=True)
+            self._adapter_ema = shadows
+            self._adapter_ema_updates = updates
+            self._adapter_ema_last_step = step
+            if legacy:
+                logger.warning("Adapter EMA state missing. Restored legacy EMA from %s with estimated updates=%d", path, updates)
+
+        accelerator.register_save_state_pre_hook(save_state)
+        accelerator.register_load_state_pre_hook(load_state)
+
     def _update_adapter_ema(self, args, accelerator, network, global_step: int) -> None:
         """Track the trainable parameters' EMA; the save itself rides every checkpoint.
 
@@ -6032,6 +6110,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if shadows:
                     torch._foreach_mul_(shadows, effective_decay)
                     torch._foreach_add_(shadows, values, alpha=1.0 - effective_decay)
+            self._adapter_ema_last_step = global_step + 1
 
     @contextmanager
     def _adapter_ema_weights(self, accelerator, network):
@@ -6255,12 +6334,25 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
         sampler_state_path = "h3_timestep_sampler.json"
 
+        def restore_decision_rng(saved):
+            if saved is None:
+                return None
+            version, internal, gaussian = saved
+            generator = random.Random()
+            generator.setstate((version, tuple(internal), gaussian))
+            return generator
+
         def save_sampler_state(_models, _weights, output_dir):
             if accelerator.is_main_process:
                 state = {
                     "num_timestep_buckets": self.num_timestep_buckets,
                     "timestep_range_pool": self.timestep_range_pool,
                 }
+                # Both decision streams are synchronized across ranks.
+                if self._cfg_consistency_probability_generator is not None:
+                    state["cfg_consistency_rng"] = self._cfg_consistency_probability_generator.getstate()
+                if self._audio_preservation_probability_generator is not None:
+                    state["audio_preservation_rng"] = self._audio_preservation_probability_generator.getstate()
                 (Path(output_dir) / sampler_state_path).write_text(json.dumps(state), encoding="utf-8")
 
         def load_sampler_state(_models, input_dir):
@@ -6278,6 +6370,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if not isinstance(pool, list) or any(not isinstance(item, list) or len(item) != 2 for item in pool):
                 raise ValueError(f"invalid H3 timestep sampler state: {path}")
             self.timestep_range_pool = [(float(lower), float(upper)) for lower, upper in pool]
+            self._cfg_consistency_probability_generator = restore_decision_rng(state.get("cfg_consistency_rng"))
+            self._audio_preservation_probability_generator = restore_decision_rng(state.get("audio_preservation_rng"))
 
         accelerator.register_save_state_pre_hook(save_sampler_state)
         accelerator.register_load_state_pre_hook(load_sampler_state)
@@ -6760,6 +6854,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             self.install_runtime_base_weights(args, accelerator, transformer)
             self._register_runtime_base_state_hooks(args, accelerator)
             self.install_teacher_weights(args, accelerator, transformer)
+            if getattr(args, "h3_adapter_ema_decay", 0.0) and network is not None:
+                self._register_adapter_ema_state_hooks(accelerator, network)
             if self._reamplify_schedule is not None:
                 self._register_reamplify_state_hooks(args, accelerator, transformer, network)
             if getattr(args, "h3_rollout_supervision", False):
@@ -12029,6 +12125,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if cfg_consistency_term is not None:
             loss = loss + cfg_consistency_term
             metrics["loss/cfg_consistency"] = cfg_consistency_res.loss.detach()
+            metrics["loss/cfg_consistency_weighted"] = cfg_consistency_term.detach()
             if cfg_consistency_res.video_loss is not None:
                 metrics["loss/cfg_consistency_video"] = cfg_consistency_res.video_loss.detach()
             if cfg_consistency_res.audio_loss is not None:
@@ -12036,6 +12133,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             metrics["h3/cfg_consistency_active"] = 1.0
         if cfg_consistency_weight > 0:
             metrics.setdefault("loss/cfg_consistency", 0.0)
+            metrics.setdefault("loss/cfg_consistency_weighted", 0.0)
             metrics.setdefault("h3/cfg_consistency_active", 0.0)
         if repair_reference_student is not None and repair_caption_active and repair_reference_weight > 0:
             repair_reference_term = repair_reference_loss(repair_reference_student)
@@ -12131,6 +12229,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             metrics.update(self._crepa.status_metrics())
         if (
             base_preservation_term is not None
+            or cfg_consistency_term is not None
             or audio_preservation_term is not None
             or field_preservation_term is not None
             or guidance_rescaled
@@ -12146,6 +12245,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             or inactive_rollout_term is not None
         ):
             average_loss = loss
+            if cfg_consistency_term is not None:
+                average_loss = average_loss - cfg_consistency_term
             if base_preservation_term is not None:
                 average_loss = average_loss - base_preservation_term
             if audio_preservation_term is not None:

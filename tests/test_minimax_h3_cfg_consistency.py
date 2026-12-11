@@ -5,6 +5,7 @@ import math
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from musubi_tuner.minimax_h3.cache import (
     H3_AUDIO_LATENTS_KEY,
@@ -26,6 +27,8 @@ from musubi_tuner.minimax_h3_train_network import (
     create_parser,
 )
 from musubi_tuner.networks import lora_minimax_h3
+from musubi_tuner.training.trainer_base import LOSS_FOR_AVERAGE_KEY
+from musubi_tuner.utils import train_utils
 
 
 class _FakeAccelerator:
@@ -47,6 +50,29 @@ class _FakeAccelerator:
     @staticmethod
     def backward(loss):
         loss.backward()
+
+
+class _StateAccelerator(_FakeAccelerator):
+    process_index = 0
+    is_main_process = True
+
+    def __init__(self):
+        self.save_hooks = []
+        self.load_hooks = []
+
+    def register_save_state_pre_hook(self, hook):
+        self.save_hooks.append(hook)
+
+    def register_load_state_pre_hook(self, hook):
+        self.load_hooks.append(hook)
+
+    def save_state(self, path):
+        for hook in self.save_hooks:
+            hook([], [], path)
+
+    def load_state(self, path):
+        for hook in self.load_hooks:
+            hook([], path)
 
 
 def _tiny_config() -> MiniMaxH3TransformerConfig:
@@ -105,6 +131,144 @@ def _make_trainer(args, transformer):
     trainer.dit_dtype = torch.float32
     trainer.backend = _NativeTrainingBackend(transformer)
     return trainer
+
+
+def _ema_trainer(network):
+    trainer = MiniMaxH3NetworkTrainer()
+    accelerator = _StateAccelerator()
+    args = create_parser().parse_args(["--sdpa", "--h3_adapter_ema_decay", "0.95", "--h3_validate_ema"])
+    trainer.handle_model_specific_args(args)
+    trainer.extra_trainable_params(args, accelerator, network, None, [])
+    return trainer, accelerator, args
+
+
+def test_adapter_ema_resume_matches_continuous_training(tmp_path):
+    def advance(run, network, start, stop):
+        trainer, accelerator, args = run
+        for step in range(start, stop):
+            with torch.no_grad():
+                network.weight.fill_(step + 1)
+            accelerator.optimizer_step_was_skipped = step == 3
+            trainer.on_post_optimizer_step(args, accelerator, network, None, True, step)
+
+    network = torch.nn.Linear(2, 1, bias=False)
+    continuous = _ema_trainer(network)
+    advance(continuous, network, 0, 4)
+    continuous[1].save_state(tmp_path)
+    fresh = torch.nn.Linear(2, 1, bias=False)
+    fresh.load_state_dict(network.state_dict())
+    resumed = _ema_trainer(fresh)
+    trainer, accelerator, _ = resumed
+    accelerator.load_state(tmp_path)
+    assert trainer._adapter_ema_last_step == 3
+    assert trainer._adapter_ema_updates == 2
+    for stop in (4, 9):
+        advance(continuous, network, 4, stop)
+        advance(resumed, fresh, 4, stop)
+        expected = continuous[0]._adapter_ema["weight"]
+        assert trainer._adapter_ema_updates == continuous[0]._adapter_ema_updates
+        assert trainer._adapter_ema_last_step == continuous[0]._adapter_ema_last_step
+        assert trainer._adapter_ema["weight"].dtype == torch.float32
+        assert torch.equal(trainer._adapter_ema["weight"], expected)
+        with trainer._adapter_ema_weights(accelerator, fresh) as swapped:
+            assert swapped and torch.equal(fresh.weight, expected)
+        assert torch.equal(fresh.weight, network.weight)
+
+    for bad, reason in [(torch.nn.Linear(2, 1), "key"), (torch.nn.Linear(3, 1, bias=False), "shape")]:
+        with pytest.raises(ValueError, match=f"Adapter EMA {reason} mismatch"):
+            _ema_trainer(bad)[1].load_state(tmp_path)
+
+
+@pytest.mark.parametrize("suffix", ["-ema", "_ema", None])
+def test_adapter_ema_legacy_resume(tmp_path, suffix):
+    state = tmp_path / "arm-step00000010-state"
+    state.mkdir()
+    if suffix == "-ema":
+        train_utils.save_resume_metadata(str(state), 10, 10, 1)
+    network = torch.nn.Linear(2, 1, bias=False)
+    trainer, accelerator, args = _ema_trainer(network)
+    weights = {"weight": torch.full((1, 2), 3.0, dtype=torch.bfloat16), "alpha": torch.tensor(1.0)}
+    save_file(weights, tmp_path / "arm-step00000011-ema.safetensors")
+    if suffix:
+        save_file(weights, tmp_path / f"arm-step00000010{suffix}.safetensors")
+    accelerator.load_state(state)
+    if not suffix:
+        assert trainer._adapter_ema is None
+        return
+    assert trainer._adapter_ema_updates == 9
+    assert trainer._adapter_ema_last_step == 10
+    torch.testing.assert_close(trainer._adapter_ema["weight"], weights["weight"].float())
+    with torch.no_grad():
+        network.weight.fill_(1)
+    trainer._update_adapter_ema(args, accelerator, network, 10)
+    torch.testing.assert_close(trainer._adapter_ema["weight"], torch.full_like(network.weight, 2.1))
+
+
+def test_cfg_and_audio_decisions_resume(tmp_path):
+    def setup():
+        args = create_parser().parse_args(["--sdpa", "--seed", "42"])
+        transformer, _ = _build_tiny_model()
+        trainer = _make_trainer(args, transformer)
+        accelerator = _StateAccelerator()
+        trainer.num_timestep_buckets = None
+        trainer.timestep_range_pool = []
+        trainer.on_transformer_loaded(args, accelerator, transformer)
+        trainer._cfg_consistency_seed = trainer._audio_preservation_seed = args.seed
+        return trainer, accelerator
+
+    def draw(trainer, accelerator, count):
+        return [
+            (trainer._cfg_consistency_active(accelerator, 0.5), trainer._audio_preservation_active(accelerator, 0.5))
+            for _ in range(count)
+        ]
+
+    expected = draw(*setup(), 10)
+    trainer, accelerator = setup()
+    first = draw(trainer, accelerator, 5)
+    accelerator.save_state(tmp_path)
+    trainer, accelerator = setup()
+    accelerator.load_state(tmp_path)
+    assert first + draw(trainer, accelerator, 5) == expected
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("preservation", [0.0, 0.5])
+def test_cfg_average_excludes_weighted_auxiliaries(staged, preservation):
+    def run(weight):
+        transformer, network = _build_tiny_model()
+        args = create_parser().parse_args(["--sdpa", "--seed", "42"])
+        args.h3_cfg_consistency_weight = weight
+        args.h3_cfg_consistency_probability = 0.25
+        args.h3_cfg_consistency_staged = staged
+        args.h3_base_preservation_loss_weight = preservation if weight else 0.0
+        trainer = _make_trainer(args, transformer)
+        trainer._cfg_consistency_active = lambda *_: True
+        batch, video, noise = _av_packed_batch()
+        return trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=0,
+        )
+
+    clean, _ = run(0.0)
+    total, metrics = run(0.5)
+    raw = metrics["loss/cfg_consistency"]
+    weighted = metrics["loss/cfg_consistency_weighted"]
+    assert raw > 0
+    torch.testing.assert_close(weighted, 2 * raw)
+    if preservation:
+        assert metrics["loss/base_preservation"] > 0
+    torch.testing.assert_close(total, clean + weighted + metrics.get("loss/base_preservation", 0.0))
+    assert metrics[LOSS_FOR_AVERAGE_KEY] == pytest.approx(clean.item())
 
 
 def test_parse_cfg_consistency_scales():

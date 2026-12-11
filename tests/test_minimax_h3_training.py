@@ -2588,6 +2588,10 @@ def test_standard_bucket_manager_rejects_dino_cache_from_another_model(tmp_path)
 def test_h3_timestep_bucket_pool_round_trips_through_accelerator_state_hooks(tmp_path):
     class Transformer:
         @staticmethod
+        def set_attention_cache_blocks(value):
+            assert value == 0
+
+        @staticmethod
         def set_gradient_checkpointing_blocks(_value):
             pass
 
