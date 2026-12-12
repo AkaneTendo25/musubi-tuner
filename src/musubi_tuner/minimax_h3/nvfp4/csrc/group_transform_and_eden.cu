@@ -214,7 +214,8 @@ __global__ void eden_convert_scales_kernel(__nv_fp8_e4m3* scales_fp8, float* glo
     int col = 8*(threadIdx.x + blockIdx.x * blockDim.x);
     int row = threadIdx.y + blockIdx.y * 64;
     if (col >= cols || row >= rows) return;
-    uint4 rng = philox<10>(seed, threadIdx.x, blockIdx.x);
+    // Each draw covers four columns of a row pair (row, row + 32) via low/high halves.
+    uint4 rng = philox<10>(seed, col, row);
     cudaGridDependencySynchronize();
 
     float max_scale = __uint_as_float(*max_scale_ptr);
@@ -253,7 +254,7 @@ __global__ void eden_convert_scales_kernel(__nv_fp8_e4m3* scales_fp8, float* glo
     // with sf swizzling, row+32 corresponds to elements 4-7, so this works out
     dst_scales.store(scales_fp8 + cvt_quant_to_fp4_get_sf_out_offset(row, col, cols / 4));
 
-    rng = philox<10>(seed + 1, threadIdx.x, blockIdx.x);
+    rng = philox<10>(seed, col + 4, row);
     dst_scales[0] = stochastic_rounding(pre_sr[0][4], lo(rng.x));
     dst_scales[1] = stochastic_rounding(pre_sr[0][5], lo(rng.y));
     dst_scales[2] = stochastic_rounding(pre_sr[0][6], lo(rng.z));

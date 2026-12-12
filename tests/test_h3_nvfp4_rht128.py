@@ -20,6 +20,42 @@ def _source(name):
     return (Path(quant.__file__).parent / "csrc" / name).read_text(encoding="utf-8")
 
 
+def test_philox_counters_cover_active_launch_coordinates():
+    # Require an explicit launch/counter check for any new Philox caller.
+    calls = {}
+    for path in _build._CSRC.rglob("*"):
+        if path.suffix in {".cu", ".cuh", ".h", ".hpp", ".cpp"}:
+            source = re.sub(r"\s+", "", path.read_text(encoding="utf-8"))
+            if matches := re.findall(r"philox<[^>]+>\([^;]+\)", source):
+                calls[path.relative_to(_build._CSRC).as_posix()] = matches
+    assert calls == {
+        "round_eden_fp4.cu": ["philox<10>(seed,threadIdx.x,blockIdx.x)"],
+        "group_transform_and_eden.cu": ["philox<10>(seed,col,row)", "philox<10>(seed,col+4,row)"],
+    }
+    philox = _source("utils.cuh").split("uint4 philox(")[1].split("\n}")[0]
+    assert "uint32_t R0 = x;" in philox and "uint32_t L0 = y;" in philox
+
+    one_dim = _source("round_eden_fp4.cu")
+    assert "int block_size = 256;" in one_dim and "int n_blocks =" in one_dim
+    assert "eden_fp4_kernel<<<n_blocks, block_size, 0, stream>>>" in one_dim
+
+    conversion = _source("group_transform_and_eden.cu").split("void eden_convert_scales_kernel(")[1]
+    assert "int col = 8*(threadIdx.x + blockIdx.x * blockDim.x);" in conversion
+    assert "int row = threadIdx.y + blockIdx.y * 64;" in conversion
+    assert "config.blockDim = dim3(8, 32, 1);" in conversion
+    assert "config.gridDim = dim3(cuda::ceil_div(cols, 8*8), rows / 64, 1);" in conversion
+
+    # Separate uint32 counter words let us exhaust the Cartesian product by axis.
+    cols = 28672
+    grid_x = (cols + 63) // 64
+    xs = {8 * (tx + bx * 8) + offset for bx in range(grid_x) for tx in range(8) for offset in (0, 4)}
+    for rows in (7040, 75008):
+        grid_y = rows // 64
+        ys = {ty + by * 64 for by in range(grid_y) for ty in range(32)}
+        assert max(xs) < 2**32 and max(ys) < 2**32
+        assert len(xs) * len(ys) == grid_x * grid_y * 8 * 32 * 2
+
+
 def test_wide_rht_indexing_and_checked_narrowing():
     had = _source("had128_utils.cuh")
     eden = _source("rht128_eden.cu")
@@ -290,6 +326,42 @@ def test_cuda_four_six_invalid_groups_and_sliced_views():
     overflow = quant.quant_fp4(huge, **options)
     assert (overflow.micro_scales.view(torch.uint8) == 0x7F).all()
     assert torch.count_nonzero(overflow.fp4) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("rows", [1920, 7040])
+def test_cuda_eden_midpoint_rounding_across_rows(rows):
+    if torch.cuda.get_device_capability() not in _build._ARCHES:
+        pytest.skip("requires native NVFP4")
+    # A single impulse per unnormalized Hadamard group gives magnitude 102
+    # everywhere. EDEN's 102 / 6 = 17 is halfway between E4M3 values 16 and 18.
+    cols = 2048
+    x = torch.zeros(rows, cols, dtype=torch.bfloat16, device="cuda")
+    x[:, ::128] = 102
+    h = linear.get_hadamard_matrix(128, x.dtype, x.device)[:16].sign()
+    out = torch.empty(rows, cols // 2, dtype=torch.uint8, device=x.device)
+    scratch = x.new_empty(rows * cols // 16)
+    maximum = x.new_empty((), dtype=torch.uint32)
+    scale = x.new_empty((), dtype=torch.float32)
+
+    def convert(seed):
+        scales = x.new_empty((rows, cols // 16), dtype=torch.float8_e4m3fn)
+        # Set fp8_max to the scratch maximum so normalization preserves the midpoint.
+        torch.ops.h3nvfp4.rht128_eden(out, scales, scale, scratch, maximum, h, x, seed, 6.0, 17.0, False)
+        assert scale.item() == 1.0 and (scratch == 17).all()
+        return scales.view(torch.uint8)
+
+    bits = convert(123)
+    assert torch.equal(bits, convert(123))
+    assert not torch.equal(bits, convert(456))
+    values = linear.unblock(bits, rows, cols).view(torch.float8_e4m3fn).float().cpu()
+    assert ((values == 16) | (values == 18)).all()
+    # Check each Philox draw separately, including both low and high 16-bit lanes.
+    for half in values.reshape(rows, -1, 2, 4).unbind(2):
+        up = (half == 18).reshape(rows, -1)
+        assert torch.unique(up, dim=0).size(0) == rows
+        n = up.numel()
+        assert abs(up.sum().item() - n / 2) <= 5 * (n / 4) ** 0.5
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
