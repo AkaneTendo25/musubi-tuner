@@ -68,34 +68,27 @@ def test_custom_network_cannot_silently_ignore_malformed_sds(sds_value):
     assert calls == []
 
 
-@pytest.mark.parametrize("sync,skipped,expected", [(False, False, 0), (True, True, 0), (True, False, 1)])
-def test_basis_callback_runs_only_after_successful_accumulated_update(sync, skipped, expected):
-    node = next(
-        node
-        for node in ast.walk(_tree())
-        if isinstance(node, ast.If)
-        and any(isinstance(child, ast.Name) and child.id == "sds_optimizer_step" for child in ast.walk(node.test))
-    )
+@pytest.mark.parametrize(
+    "sync,skipped,enabled,expected",
+    [(False, False, True, 0), (True, True, True, 0), (True, False, True, 1), (True, False, False, 0)],
+)
+def test_basis_callback_runs_only_after_successful_accumulated_update(sync, skipped, enabled, expected):
     calls = []
-    optimizer = object()
-    namespace = {
-        "sds_optimizer_step": lambda value: calls.append(value),
-        "accelerator": SimpleNamespace(sync_gradients=sync, optimizer_step_was_skipped=skipped),
-        "optimizer": optimizer,
-    }
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(SOURCE), "exec"), namespace)
-    assert calls == [optimizer] * expected
-
-
-def test_plain_lora_never_runs_sds_callback():
-    node = next(
-        node
-        for node in ast.walk(_tree())
-        if isinstance(node, ast.If)
-        and any(isinstance(child, ast.Name) and child.id == "sds_optimizer_step" for child in ast.walk(node.test))
+    optimizer = SimpleNamespace(step=lambda: None, zero_grad=lambda **kwargs: None)
+    trainer = SimpleNamespace(skipped_optimizer_steps=0, on_post_optimizer_step=lambda *args: None)
+    _method("_run_optimizer_step")(
+        trainer,
+        SimpleNamespace(),
+        SimpleNamespace(sync_gradients=sync, optimizer_step_was_skipped=skipped),
+        None,
+        None,
+        optimizer,
+        SimpleNamespace(step=lambda: None),
+        calls.append if enabled else None,
+        0,
+        skip=False,
     )
-    namespace = {"sds_optimizer_step": None}
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), str(SOURCE), "exec"), namespace)
+    assert calls == [optimizer] * expected
 
 
 def test_sds_budget_uses_final_epoch_override_before_scheduler():

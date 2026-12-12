@@ -230,8 +230,8 @@ python minimax_h3_cache_latents.py \
 ```
 
 - Keep `--audio_vae` when any target or reference includes audio; omit it for image-only and video-only data.
-- For long audio clips, set `MUSUBI_TUNER_H3_AUDIO_VAE_CHUNK_STEPS=auto` (or a positive latent step count) to opt into exact-receptive-field halo chunking for both the audio VAE encoder (`200` core / `>= 12` halo steps, keeping causal attention full-sequence) and decoder (`256` core / `>= 32` halo steps). This bounds the per-chunk convolutional working set (while concatenated outputs and encoder causal attention still span the full sequence).
-- For Ref2VA latent caching with reference media, set `MUSUBI_TUNER_H3_LATENT_PREFETCH_WORKERS=auto` (or a positive thread count) to overlap CPU reference decoding and resizing with grouped target video VAE encoding on the caller's CUDA stream without changing output tensors (one-frame target-slot encodes run after prefetch).
+- To reduce convolution memory for long audio, set `MUSUBI_TUNER_H3_AUDIO_VAE_CHUNK_STEPS=auto` (200 latent steps per encoder chunk, 256 per decoder chunk) or set one positive chunk size for both. Encoder attention still spans the full clip.
+- To decode and resize Ref2VA references on the CPU while the GPU encodes target videos, set `MUSUBI_TUNER_H3_LATENT_PREFETCH_WORKERS=auto` (up to four workers) or specify a positive worker count. One-frame targets encode after prefetch.
 - Omit `--vae` only for audio-only targets with no visual references.
 - `--skip_existing` validates and reuses compatible caches. On a large, unchanged dataset add `--faster_check`; it fully validates `--faster_check_samples` items (default 8) first, but cannot detect a source file replaced in place.
 - `--vae_dtype` defaults to `float32` for H3 and sets the default stored latent dtype; the VAE retains its checkpoint precision. `--latent_cache_dtype {float32,float16,bfloat16}` overrides the stored dtype. A mismatch makes `--skip_existing` recache into the same filename.
@@ -919,6 +919,8 @@ versions.
 
 #### Compilation, kernels, and adapters
 
+Set `MUSUBI_TUNER_H3_PERF_WARN=1` to log unexpected fused-kernel fallbacks once per operation and reason.
+
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--compile` | off | Regionally compile all H3 blocks with the selected backend/mode. Compatible with full or partial gradient checkpointing and with block swap; swapped Linear calls stay eager. |
@@ -931,14 +933,14 @@ versions.
 | `--h3_lora_owned_2d` | off | Accumulate unit-scale standard LoRA into its 2-D up-projection output on eligible contiguous 3-D calls, including adapters restored with `--network_weights --dim_from_weights`. Supports BF16 autocast with FP32 adapter weights. Different output dtypes, dropout, split adapters, NoRA, compiled calls and Linear hooks use the regular path; incompatible with SDS-LoRA. |
 | `--h3_lora_token_refiner` | off | Also place LoRA adapters on the two text token-refiner blocks, adding eight adapter modules. |
 | `--h3_varlen_padding` | off | Pack key-validity-padded batches into one FlashAttention variable-length call; falls back for unsupported devices or dtypes, unavailable FlashAttention, and pairwise masks. |
-| `--fused_backward_pass` | off | Step and free each gradient during backward. Requires Adafactor, `--max_grad_norm 0`, and a single process; per-parameter hooks can slow LoRA-scale training. |
+| `--fused_backward_pass` | off | LoRA retains accumulated gradients until the final backward of each update. Requires Adafactor, `--max_grad_norm 0`, a single process and no FP16 GradScaler. |
 | `--adafactor_triton` | off | Use the Triton BF16 Adafactor fast path with `--fused_backward_pass` and manual learning rate. |
 
 #### Activation checkpointing and offload
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `--h3_swiglu_chunk_rows N` | `0` | Process each main-block feed-forward layer in sequence-row chunks to reduce peak VRAM. Start with `2048`; smaller values may save more memory but add overhead. Pair with `MUSUBI_TUNER_H3_SWIGLU_CHUNK_RECOMPUTE=1` to also recompute one chunk at a time during backward for extra long-sequence VRAM savings. Incompatible with `--compile`. |
+| `--h3_swiglu_chunk_rows N` | `0` | Split main-block feed-forward layers into chunks of N sequence rows to reduce peak VRAM. Start with `2048`. Set `MUSUBI_TUNER_H3_SWIGLU_CHUNK_RECOMPUTE=1` to trade extra backward computation for lower activation memory. Incompatible with `--compile`. |
 | `--h3_gradient_checkpointing_cpu_offload_pin_memory` | off | Pin CPU-offloaded checkpoint activations to speed up transfers. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload` and substantial free system RAM. |
 | `--h3_reusable_activation_offload` | off | Reuse pinned CPU checkpoint buffers and prefetch them for backward. Requires `--gradient_checkpointing --gradient_checkpointing_cpu_offload` and sufficient system RAM. |
 | `--h3_activation_offload_growth_mib` | `0` | With reusable offload, `4` or `8` bounds buffer growth in MiB; for physical savings above 16 MiB on PyTorch 2.13, add `pinned_max_cached_size_mb:16` to `PYTORCH_CUDA_ALLOC_CONF` before startup (affects pinned-memory caching process-wide). |
@@ -1064,9 +1066,10 @@ rejected instead of silently restarting at step zero. Add `--autoresume` to sele
 
 For stock H3 LoRA, `--network_args loraplus_lr_ratio=2` gives the B/up weights twice the A/down learning rate.
 In the H3 Training dashboard's Advanced mode, enter `loraplus_lr_ratio=2` in **Extra network args**.
-Omitting the ratio puts both in one optimizer group; `1` keeps separate groups at the same rate, and `0` excludes B
-from the optimizer. Keep the same ratio and network construction arguments when resuming: the saved optimizer restores
-its own group learning rates. Older states created with `--network_weights --dim_from_weights` ignored this argument;
+Omit the ratio for one optimizer group or use `1` for separate groups at the same rate. Ratios must be finite and
+non-negative. Use `0` only with existing nonzero B weights to train A alone. A zero-initialized, frozen B blocks
+gradients to A. Keep the same ratio and network construction arguments when resuming.
+Older states created with `--network_weights --dim_from_weights` ignored this argument;
 omit it when resuming those states, even if it appeared in the original command, to preserve their optimizer groups.
 
 Experimental fixed-rank [EVA](https://arxiv.org/abs/2410.07170) initializes LoRA A from centered activation SVD and
@@ -1537,9 +1540,10 @@ coordinate; video and audio then receive their own shifts. Image validation appl
 the resolution-aware shift for `krea2_shift`, the explicit `--h3_image_flow_shift`, or no shift for an unshifted
 image sampler. TensorBoard receives `val/loss`, `val/loss/video`, `val/loss/audio`, and `val/loss/bin_NN`. CREPA
 and base-preservation are excluded. Guidance distillation is applied during validation whenever
-`--h3_guidance_distillation_scale` is set, so the cached empty-text conditioning must be present. With `--weighting_scheme`
-active, sample weights fold into both the numerator and the denominator; `val/loss` pools those sums across bins with the
-modality balance weights, while `val/loss/video` and `val/loss/audio` are plain means that ignore them.
+`--h3_guidance_distillation_scale` is set, so the cached empty-text conditioning must be present. Timestep weights scale the squared errors
+without changing the denominator. This applies to both the combined and per-modality losses. Only the combined
+loss uses the video and audio balance weights. Recompute weighted validation baselines when upgrading from a
+version that divided by the sum of timestep weights.
 
 When generated or reference modalities are randomized during training, validation evaluates every enabled task deterministically
 and prefixes metrics with `joint`, `v2a`, `a2v`, and, when applicable, `ref_av`, `ref_video`, or `ref_audio`. This adds validation
@@ -1875,7 +1879,7 @@ manual-learning-rate Adafactor arguments; if you replace `--optimizer_args`, inc
 ### Full-FT constraints and incompatibilities
 
 - **`--h3_quartet2_ffn`:** BF16 full fine-tuning only (`--mixed_precision bf16 --full_bf16`; rejects `--full_fp16` and LoRA/adapter weights). Incompatible with `--fp8_base`, `--h3_fp8_scaled_mm`, `--int8_convrot_base`, `--h3_convrot_int8`, `--h3_int8_attention`, `--compile_fullgraph`, `--h3_swiglu_chunk_rows`, `--h3_checkpoint_keep mlp`, `--h3_freeze_blocks`, and `--h3_freeze_params` patterns matching any main-block `fc1` or `fc2` weight.
-- **`--h3_attention_mxfp8`:** Full fine-tuning only; rejects `--h3_checkpoint_keep` values `qkv`, `adaln`, or `mlp` (`none` and `attention` are allowed). Requires an SM120 CUDA GPU and the PyTorch Triton runtime (`forward_dx_tma_qkv_dw` additionally requires Triton `TensorDescriptor.from_tensor` support).
+- **`--h3_attention_mxfp8`:** Full fine-tuning only; rejects `--h3_checkpoint_keep` values `qkv`, `adaln`, or `mlp` (`none` and `attention` are allowed). Requires an SM120 CUDA GPU and the PyTorch Triton runtime (`forward_dx_tma_qkv_dw` additionally requires Triton `TensorDescriptor.from_tensor` support). Set `MUSUBI_TUNER_H3_MXFP8_WEIGHT_CACHE_MIB` before launch to use up to that many MiB of VRAM for reusing packed weights during checkpoint replay (default `0`, disabled).
 - **`--h3_multi_timestep_per_clip`:** Full fine-tuning only with batch size 1 (`[1, C, T, H, W]` video clip) and `--gradient_accumulation_steps 1`. Incompatible with `--h3_immiscible`, `--num_timestep_buckets`, `--h3_projection_scale`, `--h3_timestep_focus_probability`, `--h3_sparse_teacher_loss_weight`, and `--h3_sparse_router`.
 - **`--h3_immiscible`:** Full fine-tuning only, batch size 1 or 2 with matching floating-point `[B, C, T, H, W]` video latents and noise on the same device (batch size 1 is a no-op). Incompatible with `--h3_multi_timestep_per_clip`.
 
@@ -2083,22 +2087,19 @@ It cannot combine with `--h3_adapter_prompt_only` or classic block swap plus `--
 
 #### Reverse-distillation CFG-consistency
 
-`--h3_cfg_consistency_weight W` adds an opt-in reverse-distillation consistency loss with a trainable empty
-branch: it minimizes `||(A(empty) + s(sigma) * (A(prompt) - A(empty)) - g_base(prompt)) / s(sigma)||^2`
-against the frozen base prompted prediction `g_base(prompt)`. Cache text with `--cache_guidance_empty`.
-`0` (default) disables the term.
+For adapter training, cache text with `--cache_guidance_empty` and set `--h3_cfg_consistency_weight W` above zero.
+This trains the guided combination of the adapter’s prompted and empty predictions to match the frozen base’s prompted prediction.
+The default weight is `0` (off). The term is excluded from `loss/average`.
 
-- `--h3_cfg_consistency_probability P`: probability in `(0, 1]` of evaluating the term on a step
-  (one synchronized draw per batch, gated locally on prompted items; active losses are scaled by `1 / P` so expected
-  magnitude stays invariant).
-- `--h3_cfg_consistency_video_scale` / `--h3_cfg_consistency_audio_scale`: comma-separated schedules `s(base_sigma) >= 1.0`
-  evaluated piecewise-linearly across equal-width `base_sigma` bin centers (defaults: `1.07,2.09,3.31,3.59` for video
-  and `1.16,1.69,2.04,2.07` for audio).
-- `--h3_cfg_consistency_staged`: stages the empty-branch backward before the prompted forward so two live autograd
-  graphs are not held simultaneously in VRAM (also enabled automatically under classic `--blocks_to_swap`).
-- Requires adapter training (unsupported for full fine-tuning). Incompatible with merged `--base_weights`
-  (use `--h3_base_weights_runtime_attach` or `--h3_overlay_weights`), `--h3_adapter_prompt_only`,
-  `--h3_reusable_activation_offload`, and in staged mode incompatible with `--fused_backward_pass`.
+- `--h3_cfg_consistency_probability P` (default `1`) selects batches with probability `0 < P <= 1`.
+  Only prompted items contribute. Selected losses are weighted by `W / P`.
+- `--h3_cfg_consistency_video_scale` (default `1.07,2.09,3.31,3.59`) and `--h3_cfg_consistency_audio_scale`
+  (default `1.16,1.69,2.04,2.07`) set guidance scales of at least 1. Values interpolate linearly between
+  evenly spaced `base_sigma` bin centers.
+- `--h3_cfg_consistency_staged` runs the empty backward first to reduce peak VRAM. Classic block swap enables
+  staging automatically. Fused LoRA Adafactor waits for the final backward before updating weights.
+- Incompatible with `--h3_adapter_prompt_only`, `--h3_reusable_activation_offload`, and merged `--base_weights`.
+  Use `--h3_base_weights_runtime_attach` or `--h3_overlay_weights` for removable weights.
 
 #### Orthogonal projection target
 
@@ -2372,7 +2373,7 @@ field metrics need `--h3_validation_field_probe` or `--h3_validation_rollout_pro
 | `loss/guidance_null_anchor`, `loss/rollout_null_anchor` | anchor weights above 0 | Data-state and rollout-state null anchor terms. | small, stable |
 | `loss/base_preservation`, `loss/dop` | `--h3_base_preservation_loss_weight`, `--h3_dop_loss_weight` | Base-preservation and Differential Output Preservation terms. | — |
 | `loss/audio_preservation` | `--h3_audio_preservation_loss_weight` | Scaled audio base-preservation MSE (`h3/audio_preservation_active` marks active steps). | near 0 initially; small |
-| `loss/cfg_consistency`, `loss/cfg_consistency_video`, `loss/cfg_consistency_audio` | `--h3_cfg_consistency_weight` | Unweighted `1/s(sigma)`-normalized CFG-consistency MSE (`h3/cfg_consistency_active` marks active steps). | decreases smoothly; small |
+| `loss/cfg_consistency`, `loss/cfg_consistency_video`, `loss/cfg_consistency_audio` | `--h3_cfg_consistency_weight` | Mean squared error after dividing the guided prediction error by the guidance scale, before weighting by `W / P`. | Compare active batches using `h3/cfg_consistency_active`. |
 | `val/field_if_null_pinned` | field probe | Field length the adapter would have if its empty branch were held at the base's. | diagnostic only |
 | `h3/sigma_video`, `h3/sigma_audio` | always | Mean shifted sigma of the step's draw per modality. | matches the schedule |
 | `h3/*_active`, `h3/caption_dropped`, `h3/no_active_target` | the corresponding flag | 1.0 on steps where that path fired (guidance branch, base preservation, DOP, null anchor, rollout, caption or control dropout); `no_active_target` flags a step with nothing to supervise. | means track the configured probabilities; `no_active_target` never |

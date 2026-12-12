@@ -64,7 +64,7 @@ def adapter_weights(tmp_path):
 
 @pytest.mark.parametrize("route", ["fresh", "weights", "dim_from_weights"])
 @pytest.mark.parametrize("module", ["networks.lora_minimax_h3", "musubi_tuner.networks.lora_minimax_h3"])
-@pytest.mark.parametrize("ratio", [None, "0.5", "1", "2"])
+@pytest.mark.parametrize("ratio", [None, "0", "0.5", "1", "2"])
 def test_loraplus_optimizer_groups(route, module, ratio, adapter_weights):
     _, network = _build(route, adapter_weights, ratio, module)
     groups, descriptions = network.prepare_optimizer_params(unet_lr=0.01)
@@ -77,6 +77,12 @@ def test_loraplus_optimizer_groups(route, module, ratio, adapter_weights):
         assert descriptions == ["unet"]
         assert grouped == [down | up]
         assert [group["lr"] for group in groups] == [0.01]
+    elif ratio == "0":
+        assert descriptions == ["unet"]
+        assert grouped == [down]
+        assert [group["lr"] for group in groups] == [0.01]
+        network.prepare_grad_etc(None)
+        assert all(not lora.lora_up.weight.requires_grad for lora in network.unet_loras)
     else:
         assert descriptions == ["unet", "unet plus"]
         assert grouped == [down, up]
@@ -89,7 +95,7 @@ def test_loraplus_invalid_ratio_uses_existing_float_validation(route, adapter_we
         _build(route, adapter_weights, "None")
 
 
-@pytest.mark.parametrize("ratio", [0, -1, float("nan"), float("inf")])
+@pytest.mark.parametrize("ratio", [-1, float("nan"), float("inf")])
 def test_invalid_loraplus_ratio_rejected_on_creation_resume_and_grouping(ratio, adapter_weights):
     for route in ("fresh", "weights", "dim_from_weights"):
         with pytest.raises(ValueError, match="loraplus_lr_ratio"):
@@ -153,7 +159,7 @@ def _resume(accelerator, state_dir):
 
 
 @pytest.mark.parametrize("route", ["fresh", "weights", "dim_from_weights"])
-@pytest.mark.parametrize("ratio", [None, "0.5", "1", "2"])
+@pytest.mark.parametrize("ratio", [None, "0", "0.5", "1", "2"])
 def test_accelerate_resume_restores_optimizer_and_continues(tmp_path, adapter_weights, route, ratio):
     model, network = _build(route, adapter_weights, ratio)
     accelerator, network, optimizer, scheduler = _prepare(network)
@@ -178,7 +184,7 @@ def test_accelerate_resume_restores_optimizer_and_continues(tmp_path, adapter_we
     assert [group["lr"] for group in resumed_optimizer.param_groups] == [group["lr"] for group in optimizer.param_groups]
 
 
-@pytest.mark.parametrize("ratio", ["0.5", "1", "2"])
+@pytest.mark.parametrize("ratio", ["0", "0.5", "1", "2"])
 def test_legacy_dim_from_weights_state_rejects_new_ratio_without_rewriting_optimizer(tmp_path, adapter_weights, ratio):
     # Older dim-derived networks ignored the ratio and therefore saved this one-group state.
     model, network = _build("dim_from_weights", adapter_weights)

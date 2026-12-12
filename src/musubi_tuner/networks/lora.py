@@ -1294,8 +1294,8 @@ class LoRANetwork(torch.nn.Module):
         if value is None:
             return None
         ratio = float(value)
-        if not math.isfinite(ratio) or ratio <= 0:
-            raise ValueError("loraplus_lr_ratio must be finite and greater than zero")
+        if not math.isfinite(ratio) or ratio < 0:
+            raise ValueError("loraplus_lr_ratio must be finite and non-negative")
         return ratio
 
     def set_loraplus_lr_ratio(self, loraplus_lr_ratio):
@@ -1304,7 +1304,8 @@ class LoRANetwork(torch.nn.Module):
 
     def prepare_optimizer_params(self, unet_lr: float = 1e-4, **kwargs):
         ratio = self._validate_loraplus_lr_ratio(kwargs.get("loraplus_lr_ratio", self.loraplus_lr_ratio))
-        self.requires_grad_(True)
+        self._freeze_lora_up = ratio == 0
+        self.prepare_grad_etc(None)
 
         all_params = []
         lr_descriptions = []
@@ -1357,6 +1358,10 @@ class LoRANetwork(torch.nn.Module):
 
     def prepare_grad_etc(self, unet):
         self.requires_grad_(True)
+        # Excluded weights would otherwise accumulate gradients outside optimizer.zero_grad().
+        if getattr(self, "_freeze_lora_up", False):
+            for lora in self.unet_loras:
+                lora.lora_up.requires_grad_(False)
 
     def on_epoch_start(self, unet):
         self.train()
