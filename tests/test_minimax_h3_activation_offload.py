@@ -439,7 +439,7 @@ def test_fp8_layout_survives_a_round_trip_through_a_flat_byte_buffer() -> None:
         assert packed.numel() == total
         # The recovered scale is the one the writer applied, so the magnitudes
         # match to fp8 resolution rather than being off by orders of magnitude.
-        assert restored.float().abs().max() == pytest.approx(tensor.float().abs().max(), rel=0.05)
+        assert restored.float().abs().max().item() == pytest.approx(tensor.float().abs().max().item(), rel=0.05)
         error = (restored.float() - tensor.float()).abs().max()
         assert error < 0.05 * tensor.float().abs().max()
         assert staged[scale_offset : scale_offset + 4].view(torch.float32).item() > 0
