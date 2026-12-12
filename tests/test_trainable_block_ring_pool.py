@@ -567,3 +567,26 @@ def test_h3_entry_parser_and_validation(monkeypatch):
     args.block_swap_pin_pool_blocks = 0
     with pytest.raises(ValueError, match="must be >= 1"):
         MiniMaxH3Trainer()._validate_full_finetune_args(args)
+
+
+@pytest.mark.parametrize("stop,defer", [(0, False), (0, True), (1, True)])
+@torch.no_grad()
+def test_h3_defer_only_completed_replay(cpu_ring, stop, defer):
+    from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer
+    from musubi_tuner.minimax_h3_train_network import _finish_previous_backward
+
+    model, ring, _, _ = cpu_ring(num_blocks=6, blocks_to_swap=2, ring_size=2)
+    model.blocks_to_swap = 2
+    model.offloader = ring
+    _forward(model, ring)
+    for index in reversed(ring.stream_idx[stop:]):
+        ring.wait_for_block(index)
+        model.blocks[index].weight.add_(1)
+    master = ring.cpu_flat[index]
+    version = master._version
+    expected = model.blocks[index].weight.clone()
+    _finish_previous_backward(model, defer)
+    assert master._version == version + int(not defer or stop != 0)
+    MiniMaxH3Transformer._begin_backward_arms(model)
+    assert master._version == version + 1
+    torch.testing.assert_close(ring._views(master)[0], expected)

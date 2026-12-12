@@ -313,6 +313,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 raise ValueError("--h3_apollo_mini requires Adafactor weight_decay=0") from None
             if weight_decay != 0:
                 raise ValueError("--h3_apollo_mini requires Adafactor weight_decay=0")
+        if getattr(args, "h3_defer_ring_writeback", False) and not args.block_swap_trainable_ring:
+            raise ValueError("--h3_defer_ring_writeback requires --block_swap_trainable_ring")
         if args.block_swap_trainable_ring and not (args.blocks_to_swap or 0):
             raise ValueError("--block_swap_trainable_ring requires --blocks_to_swap")
         if getattr(args, "h3_multi_timestep_per_clip", False):
@@ -708,6 +710,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 "ss_adafactor_triton": str(args.adafactor_triton),
                 "ss_h3_apollo_mini": str(bool(getattr(args, "h3_apollo_mini", False))),
                 "ss_block_swap_trainable_ring": str(args.block_swap_trainable_ring),
+                "ss_h3_defer_ring_writeback": str(getattr(args, "h3_defer_ring_writeback", False)),
                 "ss_h3_quartet2_ffn": str(bool(getattr(args, "h3_quartet2_ffn", False))),
                 "ss_h3_quartet2_backward": (
                     getattr(args, "h3_quartet2_backward", "nvfp4") if getattr(args, "h3_quartet2_ffn", False) else "disabled"
@@ -756,6 +759,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--block_swap_trainable_ring",
         action="store_true",
         help="stream trainable blocks through a coalesced pinned-memory GPU ring; requires fused backward",
+    )
+    parser.add_argument(
+        "--h3_defer_ring_writeback",
+        action="store_true",
+        help="delay a completed trainable ring's last writeback until the next block traversal",
     )
     parser.add_argument(
         "--h3_split_trainable_ring",

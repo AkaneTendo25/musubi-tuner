@@ -1281,6 +1281,19 @@ def _parse_h3_block_ranges(spec: str) -> tuple[int, ...]:
     return tuple(sorted(selected))
 
 
+def _finish_previous_backward(transformer, defer_ring_writeback: bool) -> None:
+    offloader = getattr(transformer, "offloader", None)
+    finish = getattr(offloader, "finish_truncated_backward", None)
+    if not callable(finish):
+        return
+    # Rank zero completed the reverse traversal. Only that slot may wait until
+    # _begin_backward_arms, before the next block access. Truncated traversals,
+    # classic swaps and accumulation policy changes still flush immediately.
+    if defer_ring_writeback and getattr(offloader, "_pending_backward_rank", None) == 0:
+        return
+    finish(transformer.blocks)
+
+
 def _parse_h3_lora_targets(spec: str | None) -> dict[str, tuple[int, ...] | None]:
     """Parse ``attention:0-13;mlp:3-5;audio`` into named target groups."""
     if spec is None:
@@ -10215,11 +10228,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         reset_backward_arms = getattr(offloader, "reset_backward_arms", None)
         if callable(reset_backward_arms):
             reset_backward_arms()
-        # A frozen prefix can leave classic swaps outstanding or the final
-        # fused update in a trainable ring slot. Finish either before reuse.
-        finish_truncated_backward = getattr(offloader, "finish_truncated_backward", None)
-        if callable(finish_truncated_backward):
-            finish_truncated_backward(transformer.blocks)
+        _finish_previous_backward(transformer, getattr(args, "h3_defer_ring_writeback", False))
         batch_size = int(latents.shape[0])
         if batch_size < 1:
             raise ValueError("MiniMax H3 training received an empty batch")

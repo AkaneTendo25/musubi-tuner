@@ -345,3 +345,67 @@ def test_multi_timestep_per_clip_reuses_cache_and_draws_fresh_noise(monkeypatch)
     assert received["batch"]["text"] == [tags, tags]
     assert received["noise"][0].eq(0).all() and received["noise"][1].eq(2).all()
     assert latent.shape[0] == 1 and len(batch["text"]) == 1
+
+
+def test_defer_ring_writeback_requires_trainable_ring():
+    args = create_parser().parse_args(["--sdpa", "--h3_defer_ring_writeback"])
+    with pytest.raises(ValueError, match="requires --block_swap_trainable_ring"):
+        MiniMaxH3Trainer()._validate_full_finetune_args(args)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA trainable ring")
+@pytest.mark.parametrize("layers,size", [(4, 2), (6, 2), (6, 3)])
+def test_h3_deferred_writeback_preserves_training_lifecycle(layers, size):
+    from test_minimax_h3_model import _tiny_config, _tiny_inputs
+    from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer
+    from musubi_tuner.minimax_h3_train_network import _finish_previous_backward
+
+    device = torch.device("cuda")
+    inputs = {k: v.to(device) for k, v in _tiny_inputs().items()}
+
+    def run(defer):
+        torch.manual_seed(21)
+        model = MiniMaxH3Transformer(_tiny_config(num_layers=layers))
+        model.enable_gradient_checkpointing()
+        model.set_gradient_checkpointing_swapped(True)
+        model.enable_block_swap(
+            2, BlockSwapConfig(device=device, supports_backward=True, trainable_ring=True, use_pinned_memory=True, ring_size=size)
+        )
+        model.move_to_device_except_swap_blocks(device)
+        model.prepare_block_swap_before_forward()
+        ring = model.offloader
+
+        @torch.no_grad()
+        def step(p):
+            p.add_(p.grad, alpha=-0.01)
+            p.grad = None
+
+        for param in model.parameters():
+            param.register_post_accumulate_grad_hook(step)
+
+        def train():
+            _finish_previous_backward(model, defer)
+            out = model(**inputs)
+            (out.video.square().mean() + out.audio.square().mean()).backward()
+            return out.video.detach().cpu()
+
+        results = [train(), train()]
+        model.eval()
+        model.switch_block_swap_for_inference()
+        with torch.no_grad():
+            results.extend(model(**inputs).video.cpu() for _ in range(2))
+        model.switch_block_swap_for_training()
+        model.train()
+        results.append(train())
+        owners = ring.checkpoint_to_cpu()
+        saved = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        with torch.no_grad():
+            for p in model.parameters():
+                p.zero_()
+        model.load_state_dict(saved)
+        ring.checkpoint_restore_devices(owners)
+        results.append(train())
+        ring.checkpoint_to_cpu()
+        return results, saved, {k: v.cpu().clone() for k, v in model.state_dict().items()}
+
+    torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)

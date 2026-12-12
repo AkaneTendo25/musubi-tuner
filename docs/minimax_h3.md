@@ -1886,6 +1886,7 @@ manual-learning-rate Adafactor arguments; if you replace `--optimizer_args`, inc
 | Option | Purpose |
 | --- | --- |
 | `--blocks_to_swap N` | Use backward-capable block swap for trainable weights. Increase `N` when the model weights do not fit; activations are a separate budget, served by gradient checkpointing and activation offload. Unlike LoRA block swap, do not add `--block_swap_h2d_only`. |
+| `--h3_defer_ring_writeback` | With `--block_swap_trainable_ring`, delay the last writeback of a complete backward pass until the next block traversal. This can reduce step time on short clips with `--h3_gradient_checkpointing_swapped`. Validation, checkpointing and accumulation boundaries still flush pending updates. |
 | `--block_swap_trainable_ring` | Use coalesced bidirectional block transfers and write updated weights back to pinned CPU masters. Requires block swap, gradient checkpointing, fused backward, and `--use_pinned_memory_for_block_swap`. |
 | `--h3_split_trainable_ring` | Use separate H2D and D2H streams with displaced prefetch. Requires `--block_swap_trainable_ring`, `--block_swap_ring_size 3` and at most 47 swapped blocks. |
 | `--block_swap_ring_size N` | Number of reusable GPU block buffers for the trainable ring; `2` enables double buffering. |
