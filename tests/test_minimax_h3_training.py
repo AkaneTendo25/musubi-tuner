@@ -9315,6 +9315,51 @@ def test_guidance_collectives_ignore_local_caption_dropout_and_sigma(monkeypatch
         assert calls == [(torch.bool, ()), (torch.float32, (1,))]
 
 
+def test_guidance_collectives_hoisted_once_per_step_across_batch_sizes(monkeypatch):
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+
+    def broadcast(tensor, src):
+        assert src == 0
+        calls.append((tensor.dtype, tensor.shape))
+        tensor.fill_(True if tensor.dtype == torch.bool else 3.0)
+
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+    for batch_size in (1, 2):
+        calls = []
+        args = create_parser().parse_args([])
+        args.h3_guidance_distillation_scale = 3.0
+        args.h3_guidance_null_anchor_weight = 0.7
+        args.h3_guidance_null_anchor_probability = 0.5
+        args.h3_guidance_null_anchor_sigma_min = 0.8
+        trainer = MiniMaxH3NetworkTrainer()
+        trainer.dit_dtype = torch.float32
+        trainer._guidance_scale_range = (2.0, 4.0)
+        trainer.backend = _StochasticPreservationBackend()
+        transformer = _ScaleTransformer()
+        video = torch.zeros(batch_size, 24, 2, 2, 2)
+        batch = {
+            "timesteps": [0.9] * batch_size,
+            H3_EMPTY_TEXT_HIDDEN_KEY: [torch.zeros(1, 5120) for _ in range(batch_size)],
+            H3_EMPTY_TEXT_TOKEN_TAGS_KEY: [torch.ones(1, dtype=torch.long) for _ in range(batch_size)],
+        }
+        trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            _ToggleNetwork(transformer),
+            batch,
+            video,
+            torch.ones_like(video),
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            0,
+        )
+        assert calls == [(torch.bool, ()), (torch.float32, (1,))]
+
+
 def test_h3_scheduler_uses_sampled_indices_without_search(monkeypatch):
     from musubi_tuner.training import trainer_base
 

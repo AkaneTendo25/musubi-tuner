@@ -144,3 +144,43 @@ def test_sparse_masked_prefix_and_inverted_table():
     assert (heads.tolist(), keys.tolist(), counts.tolist()) == ([0], [2], [2])
     assert queries.tolist() == [[0, 1] + [-1] * 14]
     assert incoming.tolist() == [[1, 0.25] + [0] * 14]
+
+
+def test_linear_lora_norm_handles_gram_cancellation_and_clips():
+    from musubi_tuner.networks.lora import linear_lora_norm_sq
+
+    class _TinyNet(nn.Module):
+        apply_max_norm_regularization = LoRANetwork.apply_max_norm_regularization
+
+        def __init__(self):
+            super().__init__()
+            base = nn.Linear(1, 1, bias=False)
+            self.adapter = LoRAModule("adapter", base, multiplier=1.0, lora_dim=2, alpha=2)
+            self.unet_loras = [self.adapter]
+            self.text_encoder_loras = []
+
+    net = _TinyNet()
+    with torch.no_grad():
+        net.adapter.lora_up.weight.copy_(torch.tensor([[1.0, 1.0]]))
+        net.adapter.lora_down.weight.copy_(torch.tensor([[1.0], [-1.0 + 2**-13]]))
+    expected = 2**-13
+    assert linear_lora_norm_sq(net.adapter.lora_up.weight, net.adapter.lora_down.weight).sqrt().item() == pytest.approx(
+        expected, rel=1e-5
+    )
+    limit = 2**-14
+    count, mean, maximum = net.apply_max_norm_regularization(limit, "cpu")
+    assert count == 1
+    assert (mean, maximum) == pytest.approx([limit, limit], rel=1e-5)
+    clipped_norm = (net.adapter.lora_up.weight @ net.adapter.lora_down.weight).norm().item()
+    assert clipped_norm == pytest.approx(limit, rel=1e-3)
+
+
+def test_lora_load_state_dict_normalizes_zero_alpha_to_rank():
+    base = nn.Linear(4, 4, bias=False)
+    module = LoRAModule("adapter", base, multiplier=1.0, lora_dim=4, alpha=2)
+    assert module.scale == pytest.approx(0.5)
+    sd = dict(module.state_dict())
+    sd["alpha"] = torch.tensor(0.0)
+    module.load_state_dict(sd)
+    assert module.scale == pytest.approx(1.0)
+    assert module.alpha.item() == pytest.approx(4.0)

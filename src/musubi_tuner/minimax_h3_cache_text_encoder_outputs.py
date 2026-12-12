@@ -31,6 +31,8 @@ from musubi_tuner.minimax_h3.cache import (
     H3_REFERENCE_IMAGE_SIZE_MODE_KEY,
     H3_REFERENCE_MODALITY_PROBABILITIES_KEY,
     H3_REFERENCE_ROUTE_KEY,
+    H3_REFERENCE_TEMPORAL_CONTRACT_KEY,
+    H3_REFERENCE_TEMPORAL_CONTRACT_VERSION,
     H3_REFERENCE_VIDEO_FPS_KEY,
     H3_REFERENCE_VIDEO_MAX_PIXELS_KEY,
     H3_REFERENCE_VIDEO_SHORT_EDGE_KEY,
@@ -58,6 +60,7 @@ from musubi_tuner.minimax_h3.image_training import (
     H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY,
     add_image_training_arguments,
 )
+from musubi_tuner.minimax_h3.media import MediaModality
 from musubi_tuner.minimax_h3.one_frame import H3_REFERENCE_ROUTE_IDS, H3_REFERENCE_ROUTES
 from musubi_tuner.minimax_h3.references import (
     REFERENCE_FINGERPRINT_KEY,
@@ -408,6 +411,21 @@ def main(argv: Sequence[str] | None = None) -> None:
                         return False
                     if int(handle.get_tensor(H3_REFERENCE_IMAGE_MAX_PIXELS_KEY)) != args.reference_image_max_pixels:
                         return False
+                has_video_reference = args.task in {"ref2va", "ref2va_omni"} and any(
+                    asset.modality is MediaModality.VIDEO for asset in reference_assets(item)
+                )
+                if has_video_reference:
+                    if H3_REFERENCE_TEMPORAL_CONTRACT_KEY not in keys:
+                        return False
+                    contract = handle.get_tensor(H3_REFERENCE_TEMPORAL_CONTRACT_KEY)
+                    if (
+                        contract.dtype is not torch.long
+                        or contract.ndim != 0
+                        or int(contract) != H3_REFERENCE_TEMPORAL_CONTRACT_VERSION
+                    ):
+                        return False
+                elif H3_REFERENCE_TEMPORAL_CONTRACT_KEY in keys:
+                    return False
                 if args.cache_guidance_empty and not {H3_EMPTY_TEXT_HIDDEN_KEY, H3_EMPTY_TEXT_TOKEN_TAGS_KEY} <= logical_keys:
                     return False
                 dop_keys = {H3_DOP_TEXT_HIDDEN_KEY, H3_DOP_TEXT_TOKEN_TAGS_KEY, H3_DOP_CONFIG_KEY}

@@ -20,6 +20,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_REFERENCE_AUDIO_ROWS_KEY,
     H3_REFERENCE_KINDS_KEY,
     H3_REFERENCE_TEMPORAL_CONTRACT_KEY,
+    H3_REFERENCE_TEMPORAL_CONTRACT_VERSION,
     H3_REFERENCE_VIDEO_ROWS_KEY,
     H3_REFERENCE_VIDEO_SHAPES_KEY,
     H3_REFERENCE_VIDEO_SOURCE_FPS_KEY,
@@ -264,6 +265,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                 refs = _reference_keys(item, args, requested_dtype)
                 if {key for key in keys if key.startswith(("varlen_mmh3_reference_", "mmh3_reference_"))} != refs:
                     return False
+                if H3_REFERENCE_TEMPORAL_CONTRACT_KEY in refs:
+                    contract = handle.get_tensor(H3_REFERENCE_TEMPORAL_CONTRACT_KEY)
+                    if (
+                        contract.dtype is not torch.long
+                        or contract.ndim != 0
+                        or int(contract) != H3_REFERENCE_TEMPORAL_CONTRACT_VERSION
+                    ):
+                        return False
                 for key, required in (
                     ("sample_fingerprint", args.h3_image_mode != "none"),
                     (TARGET_AUDIO_FINGERPRINT_KEY, TARGET_AUDIO_FINGERPRINT_KEY in expected),

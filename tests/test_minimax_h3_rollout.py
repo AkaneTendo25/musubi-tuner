@@ -4700,3 +4700,13 @@ def test_measured_curve_reuses_bounds_and_device_tensors(tmp_path, monkeypatch):
     lo = hi - 1
     expected = weights[lo] + (q - grid[lo]) / (grid[hi] - grid[lo]) * (weights[hi] - weights[lo])
     torch.testing.assert_close(first, expected, rtol=0, atol=0)
+
+
+def test_interpolate_curve_preserves_endpoint_gradient_for_differentiable_grid():
+    from musubi_tuner.minimax_h3_train_network import interpolate_curve
+
+    sigmas = torch.tensor([0.0, 1.0], requires_grad=True)
+    weights = torch.tensor([0.0, 1.0])
+    out = interpolate_curve(sigmas, weights, torch.tensor([-1.0]))
+    out.sum().backward()
+    torch.testing.assert_close(sigmas.grad, torch.tensor([-1.0, 0.0]), rtol=0, atol=1e-6)

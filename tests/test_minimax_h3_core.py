@@ -2500,6 +2500,65 @@ def test_skip_existing_rejects_reference_caches_written_with_other_sizing(monkey
     assert default_valid(SimpleNamespace(h3_target_mode="video"), short_edge_cache) is False
 
 
+def test_skip_existing_validates_reference_temporal_contract_for_video_refs(monkeypatch, tmp_path):
+    video_item = SimpleNamespace(
+        caption="",
+        h3_target_mode="video",
+        h3_media_assets=(MediaAsset(Path("ref.mp4"), MediaModality.VIDEO, "reference"),),
+        h3_cache_metadata={h3_references.REFERENCE_FINGERPRINT_KEY: "fingerprint"},
+    )
+    latent_valid = _latent_cache_predicate(monkeypatch, [])
+    latent_path = tmp_path / "video_ref_latents.safetensors"
+    base_latent = {
+        "latents_1x2x2_float32": torch.zeros(24, 1, 2, 2),
+        "varlen_mmh3_reference_kinds_int64": torch.tensor([1], dtype=torch.long),
+        "varlen_mmh3_reference_video_shapes_int64": torch.tensor([[1, 2, 2]], dtype=torch.long),
+        "varlen_mmh3_reference_audio_lengths_int64": torch.tensor([0], dtype=torch.long),
+        "varlen_mmh3_reference_video_rows_float32": torch.zeros(1, 24),
+        "varlen_mmh3_reference_audio_rows_float32": torch.zeros(0, 32),
+        H3_REFERENCE_TEMPORAL_CONTRACT_KEY: torch.tensor(H3_REFERENCE_TEMPORAL_CONTRACT_VERSION, dtype=torch.long),
+    }
+    save_file(base_latent, str(latent_path), metadata=video_item.h3_cache_metadata)
+    assert latent_valid(video_item, str(latent_path)) is True
+    for bad in (
+        torch.tensor(H3_REFERENCE_TEMPORAL_CONTRACT_VERSION + 1, dtype=torch.long),
+        torch.tensor(H3_REFERENCE_TEMPORAL_CONTRACT_VERSION, dtype=torch.int32),
+        torch.tensor([H3_REFERENCE_TEMPORAL_CONTRACT_VERSION], dtype=torch.long),
+    ):
+        save_file({**base_latent, H3_REFERENCE_TEMPORAL_CONTRACT_KEY: bad}, str(latent_path), metadata=video_item.h3_cache_metadata)
+        assert latent_valid(video_item, str(latent_path)) is False
+
+    text_valid = _text_cache_predicate(monkeypatch, ["--task", "ref2va"])
+    text_path = tmp_path / "video_ref_text.safetensors"
+    base_text = {
+        "mmh3_hidden_states_bfloat16": torch.zeros(1),
+        H3_CONDITIONING_TASK_KEY: torch.tensor(H3_CONDITIONING_TASK_IDS["ref2va"]),
+        H3_REFERENCE_IMAGE_SHORT_EDGE_KEY: torch.tensor(REFERENCE_IMAGE_SHORT_EDGE),
+        H3_REFERENCE_IMAGE_SIZE_MODE_KEY: torch.tensor(0),
+        H3_REFERENCE_IMAGE_MAX_PIXELS_KEY: torch.tensor(0),
+        H3_REFERENCE_VIDEO_SHORT_EDGE_KEY: torch.tensor(REFERENCE_VIDEO_SHORT_EDGE),
+        H3_REFERENCE_VIDEO_MAX_PIXELS_KEY: torch.tensor(REFERENCE_VIDEO_MAX_PIXELS),
+        H3_REFERENCE_TEMPORAL_CONTRACT_KEY: torch.tensor(H3_REFERENCE_TEMPORAL_CONTRACT_VERSION, dtype=torch.long),
+    }
+    text_meta = {"caption1": "", h3_references.REFERENCE_FINGERPRINT_KEY: "fingerprint"}
+    save_file(base_text, str(text_path), metadata=text_meta)
+    assert text_valid(video_item, str(text_path)) is True
+    # Missing or malformed contract must invalidate video-reference text cache.
+    no_contract = {k: v for k, v in base_text.items() if k != H3_REFERENCE_TEMPORAL_CONTRACT_KEY}
+    save_file(no_contract, str(text_path), metadata=text_meta)
+    assert text_valid(video_item, str(text_path)) is False
+    for bad in (
+        torch.tensor(H3_REFERENCE_TEMPORAL_CONTRACT_VERSION + 1, dtype=torch.long),
+        torch.tensor(H3_REFERENCE_TEMPORAL_CONTRACT_VERSION, dtype=torch.int32),
+        torch.tensor([H3_REFERENCE_TEMPORAL_CONTRACT_VERSION], dtype=torch.long),
+    ):
+        save_file({**base_text, H3_REFERENCE_TEMPORAL_CONTRACT_KEY: bad}, str(text_path), metadata=text_meta)
+        assert text_valid(video_item, str(text_path)) is False
+    # Unexpected contract on image-only reference cache must be rejected.
+    save_file(base_text, str(text_path), metadata=text_meta)
+    assert text_valid(_fingerprint_item("fingerprint"), str(text_path)) is False
+
+
 def _text_cache_predicate(monkeypatch, argv):
     captured = {}
 

@@ -115,10 +115,14 @@ class _FusedLoraLinearBF16(torch.autograd.Function):
 
 
 def linear_lora_norm_sq(up: torch.Tensor, down: torch.Tensor) -> torch.Tensor:
-    """Frobenius norm squared via rank-sized Gram matrices, even under autocast."""
+    """Frobenius norm squared of ``up @ down`` via rank-sized QR factors, even under autocast."""
     with torch.autocast(device_type=up.device.type, enabled=False):
         up, down = up.float(), down.float()
-        return ((up.T @ up) * (down @ down.T)).sum().clamp_min(0)
+        if up.numel() == 0 or down.numel() == 0:
+            return up.new_zeros(())
+        ru = torch.linalg.qr(up, mode="r").R
+        rd = torch.linalg.qr(down.T, mode="r").R
+        return (ru @ rd.T).square().sum()
 
 
 class LoRAModule(torch.nn.Module):
@@ -234,7 +238,11 @@ class LoRAModule(torch.nn.Module):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
         # SDS validates its fixed alpha / sqrt(rank) scale in its own loader.
         if prefix + "alpha" in state_dict and not hasattr(self, "sds_scale"):
-            self.scale = self.alpha.item() / self.lora_dim
+            alpha = float(self.alpha.item())
+            if alpha == 0:
+                alpha = float(self.lora_dim)
+                self.alpha.fill_(alpha)
+            self.scale = alpha / self.lora_dim
 
     def _down_modules(self):
         return [self.lora_down] if self.split_dims is None else list(self.lora_down)

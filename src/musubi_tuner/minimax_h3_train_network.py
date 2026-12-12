@@ -1370,7 +1370,7 @@ def interpolate_curve(sigmas: torch.Tensor, weights: torch.Tensor, query: torch.
     if sigmas.is_inference() or weights.is_inference() or sigmas.requires_grad or weights.requires_grad:
         grid = sigmas.to(device=query.device, dtype=torch.float32)
         values = weights.to(device=query.device, dtype=torch.float32)
-        grid_min, grid_max = grid[0], grid[-1]
+        grid_min, grid_max = grid[0].detach(), grid[-1].detach()
     else:
         grid_min, grid_max = _curve_bounds(sigmas, sigmas._version)
         grid, values = _device_curve(sigmas, weights, query.device, sigmas._version, weights._version)
@@ -6208,7 +6208,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     if step is None and (match := re.search(r"-step([0-9]+)$", stem)):
                         step = int(match[1]) or None
                     # The first successful step initializes the shadow without a decay update.
-                    updates = max(1, (step or 0) - 1)
+                    updates = max(0, step - 1) if step is not None else 1
                 else:
                     if metadata.get("version") != "1":
                         raise ValueError(f"Unsupported adapter EMA state version in {path}")
@@ -10206,6 +10206,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         cfg_consistency_drawn = cfg_consistency_weight > 0 and self._cfg_consistency_active(
             accelerator, float(getattr(args, "h3_cfg_consistency_probability", 1.0))
         )
+        null_anchor_drawn = float(
+            getattr(args, "h3_guidance_null_anchor_weight", 0.0) or 0.0
+        ) > 0 and self._null_anchor_probability_active(accelerator, _anchor_probability(args))
+        guidance_scale_range = getattr(self, "_guidance_scale_range", None)
+        if guidance_scale_range is not None:
+            guidance_scale = 0.5 * sum(guidance_scale_range) if accelerator is None else self._draw_guidance_scale(accelerator, 1)
+        else:
+            guidance_scale = args.h3_guidance_distillation_scale
         if batch_size == 1:
             loss, metrics = self._process_single_batch(
                 args,
@@ -10226,6 +10234,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 cfg_consistency_active_override=cfg_consistency_drawn,
                 auxiliary_backward_scale=1.0,
                 guidance_active_override=guidance_active,
+                null_anchor_active_override=null_anchor_drawn,
+                guidance_scale_override=guidance_scale,
                 recipe_override=recipe,
                 qwen_control_dropout_override=qwen_control_dropout,
                 rollout_active_override=rollout_active,
@@ -10286,6 +10296,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     cfg_consistency_active_override=cfg_consistency_drawn,
                     auxiliary_backward_scale=1.0 / batch_size,
                     guidance_active_override=guidance_active,
+                    null_anchor_active_override=null_anchor_drawn,
+                    guidance_scale_override=guidance_scale,
                     recipe_override=recipe,
                     qwen_control_dropout_override=qwen_control_dropout,
                     rollout_active_override=rollout_active,
@@ -10426,6 +10438,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         cfg_consistency_active_override: bool | None = None,
         auxiliary_backward_scale: float = 1.0,
         guidance_active_override: bool | None = None,
+        null_anchor_active_override: bool | None = None,
+        guidance_scale_override: float | torch.Tensor | None = None,
         recipe_override: str | None = None,
         qwen_control_dropout_override: bool | None = None,
         rollout_active_override: bool | None = None,
@@ -10616,10 +10630,17 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # Only configuration and shared decisions may gate collectives. Caption
         # dropout and sigma are local, so draw before applying either filter.
         null_anchor_probability = _anchor_probability(args)
-        anchor_drawn = float(
-            getattr(args, "h3_guidance_null_anchor_weight", 0.0) or 0.0
-        ) > 0 and self._null_anchor_probability_active(accelerator, null_anchor_probability)
-        guidance_scale = self._configured_guidance_scale(args, accelerator, inputs)
+        anchor_drawn = (
+            bool(null_anchor_active_override)
+            if null_anchor_active_override is not None
+            else float(getattr(args, "h3_guidance_null_anchor_weight", 0.0) or 0.0) > 0
+            and self._null_anchor_probability_active(accelerator, null_anchor_probability)
+        )
+        guidance_scale = (
+            self._configured_guidance_scale(args, accelerator, inputs)
+            if guidance_scale_override is None
+            else guidance_scale_override
+        )
         use_guidance = use_guidance and conditioning == "prompt" and not routing_phase
         field_preservation_active = _field_preservation_active(args, conditioning, global_step)
         field_base_prompt = field_base_empty = field_adapted_empty = None

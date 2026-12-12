@@ -206,6 +206,26 @@ def test_adapter_ema_legacy_resume(tmp_path, suffix):
     torch.testing.assert_close(trainer._adapter_ema["weight"], torch.full_like(network.weight, 2.1))
 
 
+def test_adapter_ema_legacy_resume_step_one_and_unknown_step(tmp_path):
+    weights = {"weight": torch.full((1, 2), 3.0, dtype=torch.bfloat16), "alpha": torch.tensor(1.0)}
+
+    step1 = tmp_path / "arm-step00000001-state"
+    step1.mkdir()
+    save_file(weights, tmp_path / "arm-step00000001-ema.safetensors")
+    trainer1, accelerator1, _ = _ema_trainer(torch.nn.Linear(2, 1, bias=False))
+    accelerator1.load_state(step1)
+    assert trainer1._adapter_ema_last_step == 1
+    assert trainer1._adapter_ema_updates == 0
+
+    unknown = tmp_path / "arm-legacy-state"
+    unknown.mkdir()
+    save_file(weights, tmp_path / "arm-legacy-ema.safetensors")
+    trainer_u, accelerator_u, _ = _ema_trainer(torch.nn.Linear(2, 1, bias=False))
+    accelerator_u.load_state(unknown)
+    assert trainer_u._adapter_ema_last_step is None
+    assert trainer_u._adapter_ema_updates == 1
+
+
 def test_cfg_and_audio_decisions_resume(tmp_path):
     def setup():
         args = create_parser().parse_args(["--sdpa", "--seed", "42"])
