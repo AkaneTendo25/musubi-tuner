@@ -83,6 +83,7 @@ def test_h3_fft_options_and_persistence(tmp_path: Path) -> None:
     t.use_pinned_memory_for_block_swap = True
     t.block_swap_ring_size = 3
     t.block_swap_trainable_ring = t.h3_split_trainable_ring = True
+    t.h3_defer_ring_writeback = True
     t.block_swap_pin_pool_blocks = 2
     t.h3_short_batch_swap, t.h3_short_batch_max_latent_frames = 10, 4
     t.h3_multi_timestep_per_clip = True
@@ -94,6 +95,7 @@ def test_h3_fft_options_and_persistence(tmp_path: Path) -> None:
     args = _parse(build_full_finetune_cmd(restored))
     assert args.adafactor_triton and args.h3_apollo_mini
     assert args.h3_attention_mxfp8 == "forward_dx"
+    assert args.h3_defer_ring_writeback
     assert args.block_swap_trainable_ring and args.h3_split_trainable_ring
     assert args.h3_short_batch_swap == [10, 4]
     assert args.h3_multi_timestep_per_clip and args.block_swap_pin_pool_blocks == 2
@@ -366,3 +368,10 @@ def test_h3_fft_finished_status_does_not_override_active_lora_stats(tmp_path: Pa
     monkeypatch.setattr(stats, "_calculate_vram_stats", lambda cfg: observed.append(cfg["training"]["output_name"]) or None)
     asyncio.run(stats.get_project_stats(request))
     assert observed == ["active-lora"]
+
+
+def test_h3_deferred_writeback_requires_ring(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    assert "--h3_defer_ring_writeback" not in build_full_finetune_cmd(config)
+    config.h3_full_finetune.h3_defer_ring_writeback = True
+    assert "h3_full_finetune.h3_defer_ring_writeback" in validate_full_finetune_config(config)["field_errors"]

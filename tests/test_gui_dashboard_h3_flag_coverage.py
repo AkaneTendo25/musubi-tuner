@@ -174,9 +174,15 @@ def test_new_h3_controls_are_present_in_training_ui() -> None:
         "h3_varlen_padding",
         "h3_sample_keep_dit_resident",
         "h3_lora_fused_bf16",
+        "block_swap_pin_pool_blocks",
+        "h3_cfg_consistency_weight",
+        "h3_cfg_consistency_probability",
+        "h3_cfg_consistency_video_scale",
+        "h3_cfg_consistency_audio_scale",
+        "h3_cfg_consistency_staged",
     ):
         assert f"training.{field}" in source
-    _, h3_advanced_section = source.split('title="MiniMax H3 · Complete Advanced Flags"', 1)
+    _, h3_advanced_section = source.split('title="MiniMax H3 · Advanced options"', 1)
     assert 'fieldPath="training.network_args"' in h3_advanced_section.split("</FormGroup>", 1)[0]
 
 
@@ -303,3 +309,74 @@ def test_every_new_h3_cache_and_inference_control_emits_its_flag(tmp_path: Path)
     assert inference.count("--guide_image") == 2
     assert inference.count("--h3_learned_context_multiplier") == 2
     assert {"--guide_video", "--guide_audio", "--h3_null_guidance_scale", "--inspect"}.issubset(inference)
+
+
+def test_public_h3_training_options_have_dashboard_fields() -> None:
+    import argparse
+
+    from musubi_tuner.minimax_h3_train import create_parser as dense_parser
+
+    def flags(parser):
+        return {a.dest for a in parser._actions if a.help != argparse.SUPPRESS and a.dest.startswith("h3_")}
+
+    project = ProjectConfig()
+    adapter = flags(create_parser())
+    dense = flags(dense_parser())
+    # The adapter parser also registers the dense-only Quartet options.
+    shared_cache = {"h3_text_visual_max_pixels", "h3_text_encoder_blocks_to_stream", "h3_nvfp4_scaled_mm"}
+    dense_only = {"h3_quartet2_ffn", "h3_quartet2_backward", "h3_quartet2_bf16_tail"}
+    assert not adapter - shared_cache - dense_only - type(project.training).model_fields.keys()
+    assert shared_cache <= type(project.caching).model_fields.keys()
+    cli_only = {"h3_freeze_blocks", "h3_freeze_params"}
+    assert not ((dense - adapter) | dense_only) - cli_only - type(project.h3_full_finetune).model_fields.keys()
+
+    dashboard = Path(__file__).resolve().parents[1] / "src/musubi_tuner/gui_dashboard"
+    frontend = " ".join(
+        path.read_text(encoding="utf-8")
+        for path in (dashboard / "frontend/src").rglob("*")
+        if path.suffix in {".js", ".svelte"} and ".test." not in path.name
+    )
+    builder = (dashboard / "command_builder.py").read_text(encoding="utf-8")
+    expected = (adapter | dense) - cli_only
+    assert not {field for field in expected if field not in frontend}
+    assert not {field for field in expected if field not in builder}
+
+
+def test_h3_adapter_controls_round_trip(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    t = config.training
+    t.blocks_to_swap = 38
+    t.block_swap_h2d_only = t.use_pinned_memory_for_block_swap = True
+    t.block_swap_pin_pool_blocks = 3
+    t.h3_cfg_consistency_weight = 0.3
+    t.h3_cfg_consistency_probability = 0.7
+    t.h3_cfg_consistency_video_scale = "1,2"
+    t.h3_cfg_consistency_audio_scale = "1,3"
+    t.h3_cfg_consistency_staged = True
+    config.caching.h3_cache_guidance_empty = True
+    parser = create_parser()
+    for network in ("algo=loha", "algo=lokr factor=4", "nora=forward loraplus_lr_ratio=2", "sds=True"):
+        t.network_args = network
+        restored = ProjectConfig.model_validate_json(config.model_dump_json())
+        cmd = build_training_cmd(restored)
+        index = next(i for i, value in enumerate(cmd) if value.endswith("minimax_h3_train_network.py"))
+        args = parser.parse_args(cmd[index + 1 :])
+        assert args.network_args == network.split()
+        assert args.block_swap_pin_pool_blocks == 3
+        assert args.h3_cfg_consistency_staged
+        assert args.h3_cfg_consistency_weight == 0.3 and args.h3_cfg_consistency_probability == 0.7
+        assert args.h3_cfg_consistency_video_scale == "1,2" and args.h3_cfg_consistency_audio_scale == "1,3"
+        assert not any("cfg_consistency" in key or "pin_pool" in key for key in validate_training_config(restored)["field_errors"])
+
+
+def test_h3_consistency_and_pool_requirements(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.training.block_swap_pin_pool_blocks = 2
+    config.training.h3_cfg_consistency_weight = 0.2
+    config.training.h3_cfg_consistency_probability = 0
+    config.training.h3_cfg_consistency_video_scale = "0.5"
+    errors = validate_training_config(config)["field_errors"]
+    assert "training.block_swap_pin_pool_blocks" in errors
+    assert "training.h3_cfg_consistency_weight" in errors
+    assert "training.h3_cfg_consistency_probability" in errors
+    assert "training.h3_cfg_consistency_video_scale" in errors

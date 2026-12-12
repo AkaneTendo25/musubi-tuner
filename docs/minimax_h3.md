@@ -2702,7 +2702,14 @@ python -m musubi_tuner.gui_dashboard --host 127.0.0.1 --port 7860
 
 On Windows, run `launch_musubi_dashboard.bat`, which passes `--host 127.0.0.1`. Create or load an H3 project, fill in the DiT, video/audio VAE, Qwen3-VL encoder, and dataset paths, review the generated commands, then cache and train. The tokenizer path is optional; blank uses the bundled metadata. Inference can inherit the Caching page's conditioner quantization and streaming settings or override them, including BF16 and zero streamed blocks. **Stop** requests a graceful shutdown so a state checkpoint can be written; keep `--save_state --autoresume` enabled to resume from the latest complete matching state.
 
+On **Training**, select LoRA, LoKr or LoHa. The LoKr factor, NoRA mode, LoRA+ ratio and SDS-LoRA toggle edit **Extra network args** directly.
+Switching adapter families removes incompatible network arguments. Review custom arguments in **Advanced options**.
+CFG consistency requires empty guidance in the text cache. **Blocks per pinned allocation** defaults to 1 (automatic splitting when useful).
+For larger pools, use pinned, block-level H2D-only swap.
+
 For dense H3 full fine-tuning, select **MiniMax H3 (dense BF16)** on the Full Fine-Tune page. It uses the shared H3 dataset and caching settings and has separate H3 training, output, and resume settings. Existing Full Fine-Tune projects continue to select LTX-2 until changed explicitly. Quartet-II and MXFP8 remain optional; the dashboard does not install their native prerequisites.
+
+**Defer ring writeback** requires the trainable ring. Block and parameter freezing are CLI-only.
 
 **Advanced dense H3 options** accepts only the exact option names listed on that page; it validates their values and runs the
 dense trainer's argument checks before launch. The list includes reference routing and timing, conditioning and losses,

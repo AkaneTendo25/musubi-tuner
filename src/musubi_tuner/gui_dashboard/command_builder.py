@@ -1098,6 +1098,8 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
         cmd += ["--block_swap_ring_size", str(t.block_swap_ring_size)]
     if t.block_swap_granularity != "block":
         cmd += ["--block_swap_granularity", t.block_swap_granularity]
+    if t.block_swap_pin_pool_blocks != 1:
+        cmd += ["--block_swap_pin_pool_blocks", str(t.block_swap_pin_pool_blocks)]
     _append_compile_args(cmd, t)
     cmd += ["--output_dir", _effective_output_dir(t.output_dir)]
     if t.output_name:
@@ -1244,6 +1246,10 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
             ("h3_guidance_audio_scale", None),
             ("h3_max_caption_tokens", 0),
             ("h3_qwen_control_dropout_rate", 0.0),
+            ("h3_cfg_consistency_weight", 0.0),
+            ("h3_cfg_consistency_probability", 1.0),
+            ("h3_cfg_consistency_video_scale", ""),
+            ("h3_cfg_consistency_audio_scale", ""),
             ("h3_validation_rollout_probe", 0),
             ("h3_validation_rollout_stop", 0.5),
             ("h3_profile_steps", 0),
@@ -1305,6 +1311,7 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
             "h3_fused_elementwise",
             "h3_null_anchor_reuse_empty",
             "h3_null_anchor_shared_draws",
+            "h3_cfg_consistency_staged",
             "h3_varlen_padding",
             "h3_sample_keep_dit_resident",
         )
@@ -3273,6 +3280,7 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         "h3_apollo_mini",
         "block_swap_trainable_ring",
         "h3_split_trainable_ring",
+        "h3_defer_ring_writeback",
         "h3_multi_timestep_per_clip",
         "h3_immiscible",
         "skip_final_save",

@@ -4729,6 +4729,8 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         error("block_swap_ring_size", "Ring size must be at least one.")
     if t.block_swap_trainable_ring and not (t.blocks_to_swap > 0 and t.use_pinned_memory_for_block_swap):
         error("block_swap_trainable_ring", "A trainable ring requires swapped blocks and pinned memory.")
+    if t.h3_defer_ring_writeback and not t.block_swap_trainable_ring:
+        error("h3_defer_ring_writeback", "Deferred writeback requires the trainable ring.")
     if t.h3_split_trainable_ring and not (t.block_swap_trainable_ring and t.block_swap_ring_size == 3 and t.blocks_to_swap <= 47):
         error("h3_split_trainable_ring", "The split ring requires a trainable ring with three effective slots.")
     if t.block_swap_pin_pool_blocks < 1 or (t.block_swap_pin_pool_blocks > 1 and not t.block_swap_trainable_ring):

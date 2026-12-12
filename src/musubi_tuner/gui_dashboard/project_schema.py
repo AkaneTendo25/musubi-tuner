@@ -421,6 +421,12 @@ class TrainingConfig(BaseModel):
     h3_reference_video_stride_rope: bool = False
     h3_max_caption_tokens: int = 0
     h3_qwen_control_dropout_rate: float = 0.0
+    h3_cfg_consistency_weight: float = 0.0
+    h3_cfg_consistency_probability: float = 1.0
+    h3_cfg_consistency_video_scale: str = ""
+    h3_cfg_consistency_audio_scale: str = ""
+    h3_cfg_consistency_staged: bool = False
+    block_swap_pin_pool_blocks: int = 1
     h3_validation_field_probe: bool = False
     h3_validation_rollout_probe: int = 0
     h3_validation_rollout_stop: float = 0.5
@@ -1378,6 +1384,7 @@ class H3FullFinetuneConfig(BaseModel):
     block_swap_ring_size: int = 2
     block_swap_trainable_ring: bool = False
     h3_split_trainable_ring: bool = False
+    h3_defer_ring_writeback: bool = False
     block_swap_pin_pool_blocks: int = 1
     h3_short_batch_swap: int = 0
     h3_short_batch_max_latent_frames: int = 0

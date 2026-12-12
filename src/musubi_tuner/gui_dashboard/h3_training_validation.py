@@ -47,6 +47,39 @@ def validate_h3_training_options(
             )
         )
         return
+    if args.block_swap_pin_pool_blocks < 1:
+        error("block_swap_pin_pool_blocks", "Pinned allocation size must be at least one block.")
+    elif args.block_swap_pin_pool_blocks > 1 and not (
+        args.block_swap_h2d_only
+        and args.use_pinned_memory_for_block_swap
+        and args.block_swap_granularity == "block"
+        and (args.blocks_to_swap or 0) > 0
+    ):
+        error("block_swap_pin_pool_blocks", "Pooling requires swapped blocks, pinned memory and block-level H2D-only swap.")
+    if not math.isfinite(args.h3_cfg_consistency_weight) or args.h3_cfg_consistency_weight < 0:
+        error("h3_cfg_consistency_weight", "CFG consistency weight must be finite and non-negative.")
+    if not 0 < args.h3_cfg_consistency_probability <= 1:
+        error("h3_cfg_consistency_probability", "CFG consistency probability must be in (0, 1].")
+    if args.h3_cfg_consistency_weight > 0:
+        from musubi_tuner.gui_dashboard.h3_fft_advanced import effective_h3_text_cache
+        from musubi_tuner.minimax_h3_train_network import _parse_cfg_consistency_scales
+
+        for field in ("h3_cfg_consistency_video_scale", "h3_cfg_consistency_audio_scale"):
+            try:
+                _parse_cfg_consistency_scales(getattr(args, field), f"--{field}")
+            except ValueError as exc:
+                error(field, str(exc))
+        try:
+            if not effective_h3_text_cache(config.caching).cache_guidance_empty:
+                error("h3_cfg_consistency_weight", "Enable empty guidance on the Caching page and rebuild the text cache.")
+        except ValueError as exc:
+            error("h3_cfg_consistency_weight", str(exc))
+        if args.h3_adapter_prompt_only or args.h3_reusable_activation_offload:
+            error(
+                "h3_cfg_consistency_weight", "CFG consistency conflicts with prompt-only adapters and reusable activation offload."
+            )
+        if args.base_weights and not args.h3_base_weights_runtime_attach:
+            error("h3_cfg_consistency_weight", "CFG consistency requires runtime attachment of base weights.")
     if method in {"learned_context", "slider"} and args.h3_batched_microbatch:
         error("h3_batched_microbatch", "Batched microbatch is not used by learned-context or slider training.")
     if method == "slider" and config.slider.mode == "text":

@@ -1,4 +1,5 @@
 <script>
+	import { adapterOptions, editAdapter } from '$lib/utils/h3Adapter.js';
 	import FormField from '$lib/components/FormField.svelte';
 	import FormCombobox from '$lib/components/FormCombobox.svelte';
 	import FormSelect from '$lib/components/FormSelect.svelte';
@@ -127,6 +128,10 @@
 	];
 
 	let t = $derived($projectConfig?.training || {});
+	let adapter = $derived(adapterOptions(t.network_args));
+	function setAdapter(key, value) {
+		update('network_args', editAdapter(t.network_args, key, value));
+	}
 	let effectiveConditioningRecipe = $derived(getModeEffectiveConditioningRecipe(t));
 	// A conditioning recipe is authoritative + mutually exclusive: when set, the individual
 	// conditioning controls are disabled (and the command builder omits the flags it owns).
@@ -708,8 +713,22 @@
 							<SliderTrainingPanel />
 						{:else if t.model_type === 'minimax_h3'}
 							<div class="grid grid-cols-2 gap-2">
-								<FormField type="number" fieldPath="training.network_dim" value={t.network_dim ?? 32} oninput={(e) => update('network_dim', e.target.value ? Number(e.target.value) : null)} min={1} tooltip="MiniMax H3 LoRA rank" />
-								<FormField type="number" fieldPath="training.network_alpha" value={t.network_alpha ?? 32} oninput={(e) => update('network_alpha', Number(e.target.value))} min={0} step="0.1" tooltip="MiniMax H3 LoRA alpha" />
+								{#if adapter.invalid}
+									<p class="col-span-2 text-xs">Check quotes and escapes in Advanced options → Extra network args before editing the adapter.</p>
+								{:else}
+									<FormSelect label="Adapter" value={adapter.algo || 'lora'} options={[{value:'lora',label:'LoRA'}, {value:'lokr',label:'LoKr'}, {value:'loha',label:'LoHa'}]} onchange={(e) => setAdapter('algo', e.target.value)} tooltip="Changing adapter family removes incompatible network arguments. Review Extra network args in Advanced mode." />
+									{#if adapter.algo === 'lokr'}
+										<FormField type="number" label="LoKr factor" min={1} step="1" value={adapter.factor ?? adapter.fraction ?? 8} oninput={(e) => setAdapter('factor', e.target.value)} tooltip="Full-matrix LoKr ignores rank and alpha." />
+									{:else if !adapter.algo || adapter.algo === 'lora'}
+										<FormSelect label="NoRA" value={adapter.nora || 'off'} options={['off', 'init', 'forward']} onchange={(e) => setAdapter('nora', e.target.value)} tooltip="Normalize down-projection columns at initialization or on every forward pass." />
+										<FormField label="LoRA+ learning rate ratio" type="number" min={0} step="any" value={adapter.loraplus_lr_ratio ?? ''} placeholder="Off" oninput={(e) => setAdapter('loraplus_lr_ratio', e.target.value)} />
+										<FormToggle label="SDS-LoRA" checked={['true','1'].includes(adapter.sds?.toLowerCase())} onchange={(e) => setAdapter('sds', e.target.checked ? 'True' : '')} tooltip="Incompatible with Owned 2-D LoRA." />
+									{/if}
+								{/if}
+								{#if adapter.algo !== 'lokr'}
+									<FormField type="number" fieldPath="training.network_dim" value={t.network_dim ?? 32} oninput={(e) => update('network_dim', e.target.value ? Number(e.target.value) : null)} min={1} tooltip="MiniMax H3 LoRA rank" />
+									<FormField type="number" fieldPath="training.network_alpha" value={t.network_alpha ?? 32} oninput={(e) => update('network_alpha', Number(e.target.value))} min={0} step="0.1" tooltip="MiniMax H3 LoRA alpha" />
+								{/if}
 							</div>
 							{#if $advancedMode}
 								<FormField fieldPath="training.base_weights" value={t.base_weights || ''} oninput={(e) => update('base_weights', e.target.value)} placeholder="path1 path2 ..." tooltip="Optional H3 base adapters merged before training." />
@@ -1144,6 +1163,9 @@
 								<FormToggle label="H2D-only block swap" fieldPath="training.block_swap_h2d_only" checked={t.block_swap_h2d_only ?? false} onchange={(e) => update('block_swap_h2d_only', e.target.checked)} disabled={!t.blocks_to_swap || t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="Frozen-base LoRA block swap: keep CPU masters and stream host-to-device only. Requires gradient checkpointing." />
 								<FormToggle fieldPath="training.img_in_txt_in_offloading" checked={t.img_in_txt_in_offloading ?? false} onchange={(e) => update('img_in_txt_in_offloading', e.target.checked)} tooltip="Offload img_in/txt_in to CPU" />
 							</div>
+							{#if t.model_type === 'minimax_h3'}
+								<FormField label="Blocks per pinned allocation" type="number" fieldPath="training.block_swap_pin_pool_blocks" min={1} value={t.block_swap_pin_pool_blocks ?? 1} oninput={(e) => update('block_swap_pin_pool_blocks', Number(e.target.value || 1))} tooltip="1 uses automatic splitting when useful. Larger pools require pinned block-level H2D-only swap." />
+							{/if}
 							<FormField label="Block swap ring size" type="number" fieldPath="training.block_swap_ring_size" value={t.block_swap_ring_size ?? 2} oninput={(e) => update('block_swap_ring_size', Number(e.target.value || 2))} min={1} disabled={!t.block_swap_h2d_only} tooltip="GPU ring buffers for H2D-only block swap. 2 is double buffering; 1 uses less VRAM with less overlap." />
 							<FormField type="number" fieldPath="training.split_attn_chunk_size" value={t.split_attn_chunk_size ?? ''} oninput={(e) => update('split_attn_chunk_size', e.target.value ? Number(e.target.value) : null)} placeholder="Auto" disabled={!t.split_attn_target} tooltip="Split attention chunk size" />
 						{/if}
@@ -1505,8 +1527,15 @@
 
 		{#if $advancedMode}
 			{#if t.model_type === 'minimax_h3' && (t.h3_training_type || 'lora') === 'lora'}
-			<FormGroup title="MiniMax H3 · Complete Advanced Flags">
+			<FormGroup title="MiniMax H3 · Advanced options">
 				<div class="space-y-3 pt-2">
+					<div class="grid grid-cols-2 gap-2">
+						<FormField label="CFG consistency weight" fieldPath="training.h3_cfg_consistency_weight" type="number" min={0} step="any" value={t.h3_cfg_consistency_weight ?? 0} oninput={(e) => update('h3_cfg_consistency_weight', Number(e.target.value))} tooltip="Zero disables this loss. Cache empty guidance before enabling." />
+						<FormField label="CFG consistency probability" fieldPath="training.h3_cfg_consistency_probability" type="number" min={0} max={1} step="any" value={t.h3_cfg_consistency_probability ?? 1} oninput={(e) => update('h3_cfg_consistency_probability', Number(e.target.value))} />
+						<FormField label="CFG video scales" fieldPath="training.h3_cfg_consistency_video_scale" value={t.h3_cfg_consistency_video_scale || ''} placeholder="1.07,2.09,3.31,3.59" oninput={(e) => update('h3_cfg_consistency_video_scale', e.target.value)} />
+						<FormField label="CFG audio scales" fieldPath="training.h3_cfg_consistency_audio_scale" value={t.h3_cfg_consistency_audio_scale || ''} placeholder="1.16,1.69,2.04,2.07" oninput={(e) => update('h3_cfg_consistency_audio_scale', e.target.value)} />
+						<FormToggle label="Stage CFG backward passes" fieldPath="training.h3_cfg_consistency_staged" checked={t.h3_cfg_consistency_staged ?? false} onchange={(e) => update('h3_cfg_consistency_staged', e.target.checked)} />
+					</div>
 					<FormField label="Extra network args" fieldPath="training.network_args" value={t.network_args || ''} oninput={(e) => update('network_args', e.target.value)} placeholder="loraplus_lr_ratio=2" tooltip="Space-separated key=value settings. For stock H3 LoRA, loraplus_lr_ratio sets the up/down learning-rate ratio." />
 					<div class="grid grid-cols-2 xl:grid-cols-4 gap-2">
 						<FormField fieldPath="training.h3_lora_targets" value={t.h3_lora_targets || ''} oninput={(e) => update('h3_lora_targets', e.target.value || null)} placeholder="Target patterns" />
