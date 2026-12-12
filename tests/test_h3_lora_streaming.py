@@ -141,3 +141,39 @@ def test_streamed_adapter_retires_after_replay(monkeypatch, h3, mode):
     assert parameter.grad is not None
     assert value.requires_grad == (mode == "grad")
     assert (value.grad is not None) == (mode == "grad")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA block swap")
+def test_named_lora_range_replays_first_trainable_block_on_device():
+    from test_minimax_h3_model import _tiny_config, _tiny_inputs
+
+    from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer
+    from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer, create_parser
+    from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
+    from musubi_tuner.networks.lora_minimax_h3 import create_arch_network
+
+    args = create_parser().parse_args(["--sdpa", "--h3_lora_targets", "attention:20-49;mlp:20-49"])
+    MiniMaxH3NetworkTrainer().handle_model_specific_args(args)
+    device = torch.device("cuda")
+    model = MiniMaxH3Transformer(_tiny_config(num_layers=50)).requires_grad_(False)
+    model.enable_gradient_checkpointing()
+    model.enable_block_swap(38, BlockSwapConfig(device=device, supports_backward=True, h2d_only=True, use_pinned_memory=True))
+    options = dict(item.split("=", 1) for item in args.network_args)
+    network = create_arch_network(1.0, 4, 4, None, [], model, nora="forward", **options)
+    network.apply_to(None, model, apply_text_encoder=False, apply_unet=True)
+    network.to(device)
+    model.move_to_device_except_swap_blocks(device)
+    model.prepare_block_swap_before_forward()
+    install_lora_streaming_boundaries(model, network)
+    assert model.offloader.is_stream[20]
+    assert len(network.unet_loras) == 120
+    first = [adapter for adapter in network.unet_loras if "_blocks_20_" in adapter.lora_name]
+    assert len(first) == 4
+
+    inputs = {key: value.to(device) for key, value in _tiny_inputs().items()}
+    output = model(**inputs)
+    assert model.blocks[20].adaln_proj.linear.weight.device.type == "cpu"
+    (output.video.square().mean() + output.audio.square().mean()).backward()
+    for adapter in first:
+        grad = adapter.lora_up.weight.grad
+        assert grad is not None and grad.is_cuda and torch.isfinite(grad).all() and grad.count_nonzero()

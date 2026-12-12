@@ -289,8 +289,10 @@ The example swaps 40 of the 50 main blocks.
 - Increase `--blocks_to_swap` if the weights still do not fit; remove all three block-swap options when the frozen base
   fits. Swapping moves weights every step and lowers throughput.
 - `--block_swap_h2d_only` is valid because a LoRA keeps the base frozen; it requires `--gradient_checkpointing`.
-- Prefer `--use_pinned_memory_for_block_swap` on PCIe Gen5 hosts — direct pinned transfers recover nearly all of the
-  block-swap overhead; it costs locked host RAM.
+- `--use_pinned_memory_for_block_swap` speeds up transfers but locks the swapped weights in host RAM. If RAM runs
+  out during setup, omit this flag to stage transfers through smaller pinned buffers. On PyTorch 2.13, setting both
+  `PYTORCH_CUDA_ALLOC_CONF` and `PYTORCH_ALLOC_CONF` to `expandable_segments:True,pinned_max_cached_size_mb:16`
+  before launch can reduce allocation rounding when keeping the flag.
 - [Memory and speed](#memory-and-speed) lists the quantization and kernel options.
 
 **Next.** Track the run with [Validation](#validation) and, once a checkpoint exists, generate with [Inference](#inference); FL2VA also supports [sampling during training](#sampling-during-training). [Memory and speed](#memory-and-speed) lists what to reach for when the run does not fit or is too slow.
@@ -857,8 +859,9 @@ Add `:BLOCKS` to give attention and MLP independent block selections:
 --h3_lora_targets "attention:0-7,24-31;mlp:8-15,32-49;audio"
 ```
 
-H3 has blocks `0` through `49`. Only `attention` and `mlp` accept ranges; audio/video endpoints and token refiners are not
-numbered main blocks. Named targets deliberately cannot be mixed with raw `include_patterns` or
+H3 has blocks `0` through `49`. Only `attention` and `mlp` accept ranges. To train both on the last 30 blocks,
+use `--h3_lora_targets "attention:20-49;mlp:20-49"`. In a raw exclusion regex, `[0-19]` matches only the single
+digits 0, 1 and 9. Named targets deliberately cannot be mixed with raw `include_patterns` or
 `exclude_patterns`, which avoids ambiguous precedence. Advanced users may omit the named options and continue using the raw
 regex network arguments; those patterns are matched against complete module paths with `fullmatch`, and an include pattern is
 an exception to exclusions rather than a universal standalone allow-list.
