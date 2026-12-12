@@ -1310,7 +1310,7 @@ class _DirectCopier:
         self._events = {}  # key -> cuda.Event recording H2D completion
         self._xfer = {}  # key -> (ev_a, ev_b) transfer-timing events (debug only)
 
-    def submit(self, key, dst_flat: torch.Tensor, src_flat: torch.Tensor, gate_event=None):
+    def submit(self, key, dst_flat: torch.Tensor, src_flat: torch.Tensor | tuple[torch.Tensor, torch.Tensor], gate_event=None):
         """Begin the H2D copy of ``src_flat`` into ``dst_flat``, gated behind ``gate_event`` (compute done with dst)."""
         ev_a = ev_b = None
         with torch.cuda.stream(self.copy_stream):
@@ -1320,7 +1320,13 @@ class _DirectCopier:
                 ev_a = torch.cuda.Event(enable_timing=True)
                 ev_b = torch.cuda.Event(enable_timing=True)
                 ev_a.record(self.copy_stream)
-            dst_flat.copy_(src_flat, non_blocking=True)  # src is pinned -> async H2D
+            if isinstance(src_flat, tuple):
+                # Both transfers share the slot fence and completion event.
+                first, second = src_flat
+                dst_flat[: first.numel()].copy_(first, non_blocking=True)
+                dst_flat[first.numel() :].copy_(second, non_blocking=True)
+            else:
+                dst_flat.copy_(src_flat, non_blocking=True)  # src is pinned -> async H2D
             if self.debug:
                 ev_b.record(self.copy_stream)
                 self._xfer[key] = (ev_a, ev_b)
@@ -2018,6 +2024,7 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
         debug: bool = False,
         pin_pool_blocks: int = 1,
     ):
+        self._split_offset = None
         if pin_pool_blocks < 1 or (pin_pool_blocks > 1 and not use_pinned_memory):
             raise ValueError("pin_pool_blocks must be positive and pooling requires pinned memory")
         self.pin_pool_blocks = pin_pool_blocks
@@ -2068,7 +2075,7 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
 
         # ---- runtime state (GPU buffers allocated lazily in prepare_block_devices_before_forward) ----
         self.cpu_master = {}  # block_idx -> [CPU (pinned) Parameter per swap weight] (views into cpu_flat)
-        self.cpu_flat = {}  # block_idx -> flat (pinned) uint8 CPU tensor backing the masters
+        self.cpu_flat = {}  # block_idx -> one or two uint8 CPU tensors backing the masters
         self.ring_param = None  # [slot] -> [GPU nn.Parameter per swap weight] (views into ring_flat)
         self.ring_flat = None  # [slot] -> flat uint8 GPU tensor backing the ring params
         self._layout = None  # ([byte offset per swap weight], total bytes) shared by all streaming blocks
@@ -2129,10 +2136,49 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
             total += w.numel() * w.element_size()
         return offsets, total
 
-    def _flat_views(self, flat: torch.Tensor, weights: list[torch.Tensor]) -> list[torch.Tensor]:
-        """dtype/shape views into a flat uint8 buffer, one per swap weight, following ``self._layout``."""
+    @staticmethod
+    def _pinned_split_offset(offsets: list[int], size: int) -> int | None:
+        """Split only between weights, and only if power-of-two rounding would waste less RAM."""
+
+        import os
+
+        # PyTorch CUDA checks the CUDA-specific configuration first. Large
+        # requests above either threshold are already allocated at exact size.
+        config = os.getenv("PYTORCH_CUDA_ALLOC_CONF") or os.getenv("PYTORCH_ALLOC_CONF", "")
+        for option in config.split(","):
+            key, _, value = option.partition(":")
+            if key.strip() in ("pinned_max_cached_size_mb", "pinned_max_round_threshold_mb"):
+                if value.strip().isdigit() and size > int(value) * 2**20:
+                    return None
+
+        def rounded(n):
+            return 1 << (n - 1).bit_length()
+
+        best, cost = None, rounded(size)
+        for offset in offsets:
+            if 0 < offset < size:
+                candidate = rounded(offset) + rounded(size - offset)
+                if candidate < cost:
+                    best, cost = offset, candidate
+        return best
+
+    def _flat_views(
+        self, flat: torch.Tensor | tuple[torch.Tensor, torch.Tensor], weights: list[torch.Tensor]
+    ) -> list[torch.Tensor]:
         offsets, _ = self._layout
-        return [flat[off : off + w.numel() * w.element_size()].view(w.dtype).view(w.shape) for off, w in zip(offsets, weights)]
+        views = []
+        for off, w in zip(offsets, weights):
+            if isinstance(flat, tuple):
+                first, second = flat
+                if off < first.numel():
+                    storage = first
+                else:
+                    storage = second
+                    off -= first.numel()
+            else:
+                storage = flat
+            views.append(storage.narrow(0, off, w.numel() * w.element_size()).view(w.dtype).view(w.shape))
+        return views
 
     def _load(self, rank: int, slot: int, ctx: str = "fwd"):
         """Stream the streaming block at ``rank`` into ring ``slot`` (H2D only), repointing weights."""
@@ -2149,7 +2195,7 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
         if prev is not None:
             self._bind(prev, self.cpu_master[prev])
 
-        # single coalesced H2D copy of the whole block, gated behind the slot's free_event (compute done
+        # Coalesced H2D transfer of the whole block, gated behind the slot's free_event (compute done
         # with it). The ring params are views into ring_flat, so the copy bumps their autograd version
         # counter. Checkpointing recomputes ordinary operations before backward; custom autograd functions
         # that retain a weight for grad_input must snapshot marked ring views themselves.
@@ -2251,8 +2297,16 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
                     weights = [m.weight.data for m in mods]
                 if self._layout is None:
                     self._layout = self._compute_layout(weights)  # first streaming block defines the shared layout
+                    if self.block_type == "minimax-h3-block" and self.use_pinned_memory and self.pin_pool_blocks == 1:
+                        self._split_offset = self._pinned_split_offset(*self._layout)
                 size = self._layout[1]
-                if self.pin_pool_blocks > 1:
+                if self._split_offset is not None:
+                    with torch.cuda.device(self.device):
+                        flat = (
+                            torch.empty(self._split_offset, dtype=torch.uint8, device=cpu_device, pin_memory=True),
+                            torch.empty(size - self._split_offset, dtype=torch.uint8, device=cpu_device, pin_memory=True),
+                        )
+                elif self.pin_pool_blocks > 1:
                     # Amortize pinned allocator rounding without changing the per-block H2D copy.
                     rank = self.rank[i]
                     offset = rank % self.pin_pool_blocks
@@ -2262,10 +2316,12 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
                         with torch.cuda.device(self.device):
                             pool = torch.empty((count - 1) * stride + size, dtype=torch.uint8, device=cpu_device, pin_memory=True)
                     flat = pool.narrow(0, offset * stride, size)
+                elif self.use_pinned_memory:
+                    # Allocate directly instead of copying an empty pageable block into pinned memory.
+                    with torch.cuda.device(self.device):
+                        flat = torch.empty(size, dtype=torch.uint8, device=cpu_device, pin_memory=True)
                 else:
                     flat = torch.empty(size, dtype=torch.uint8, device=cpu_device)
-                    if self.use_pinned_memory:
-                        flat = flat.pin_memory(device=self.device)
                 master = []
                 for m, view in zip(mods, self._flat_views(flat, weights)):
                     view.copy_(m.weight.data)  # one-time D2H into the flat master

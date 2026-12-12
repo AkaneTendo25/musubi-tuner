@@ -185,8 +185,13 @@ def test_named_lora_range_replays_first_trainable_block_on_device(algo, pool):
     install_lora_streaming_boundaries(model, network)
     assert model.offloader.is_stream[20]
     flats = list(model.offloader.cpu_flat.values())
-    assert len({flat.untyped_storage().data_ptr() for flat in flats}) == (38 + pool - 1) // pool
-    assert len({flat.data_ptr() for flat in flats}) == 38
+    if pool == 1:
+        assert all(isinstance(pair, tuple) and len(pair) == 2 for pair in flats)
+        flats = [part for pair in flats for part in pair]
+        assert len({flat.untyped_storage().data_ptr() for flat in flats}) == 76
+    else:
+        assert len({flat.untyped_storage().data_ptr() for flat in flats}) == (38 + pool - 1) // pool
+    assert len({flat.data_ptr() for flat in flats}) == len(flats)
     assert all(flat.is_pinned() and flat.data_ptr() % 256 == 0 for flat in flats)
     assert len(network.unet_loras) == 120
     first = [adapter for adapter in network.unet_loras if "_blocks_20_" in adapter.lora_name]
@@ -204,3 +209,78 @@ def test_named_lora_range_replays_first_trainable_block_on_device(algo, pool):
         else:
             grad = adapter.lokr_w2.grad
         assert grad is not None and grad.is_cuda and torch.isfinite(grad).all() and grad.count_nonzero()
+
+
+def test_split_pinned_weights_use_aligned_h3_boundaries(monkeypatch):
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("PYTORCH_ALLOC_CONF", raising=False)
+    # BF16 QKV, attention output, FFN input/output and AdaLN.
+    weights = [
+        torch.empty(shape, dtype=torch.bfloat16, device="meta")
+        for shape in [(21504, 5376), (5376, 7168), (28672, 5376), (5376, 14336), (96768, 2688)]
+    ]
+    offsets, size = LoRAStreamOffloader._compute_layout(weights)
+    assert size == 1290928128
+    split = LoRAStreamOffloader._pinned_split_offset(offsets, size)
+    assert split == offsets[1] and split % 256 == 0
+    assert split <= 256 * 2**20 and size - split <= 2**30
+    assert LoRAStreamOffloader._pinned_split_offset([0, 256], 512) is None
+    assert LoRAStreamOffloader._pinned_split_offset([0], 768) is None
+
+
+@pytest.mark.parametrize("key", ["pinned_max_cached_size_mb", "pinned_max_round_threshold_mb"])
+def test_h3_pinned_weights_skip_split_when_already_exact(monkeypatch, key):
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", f"expandable_segments:True,{key}:16")
+    offsets = [0, 220 * 2**20]
+    size = 1231 * 2**20
+    assert LoRAStreamOffloader._pinned_split_offset(offsets, size) is None
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    assert LoRAStreamOffloader._pinned_split_offset(offsets, size) == offsets[1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA pinned memory")
+def test_split_pinned_ring_matches_contiguous_after_replay_and_suspend():
+    from test_minimax_h3_model import _tiny_config, _tiny_inputs
+    from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer
+    from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
+    from musubi_tuner.networks.lora_minimax_h3 import create_arch_network
+
+    device = torch.device("cuda")
+    inputs = {k: v.to(device) for k, v in _tiny_inputs().items()}
+
+    def run(split):
+        torch.manual_seed(38)
+        model = MiniMaxH3Transformer(_tiny_config(num_layers=6)).requires_grad_(False)
+        model.enable_gradient_checkpointing()
+        model.enable_block_swap(
+            4,
+            BlockSwapConfig(
+                device=device, supports_backward=True, h2d_only=True, use_pinned_memory=True, pin_pool_blocks=1 if split else 2
+            ),
+        )
+        network = create_arch_network(1.0, 4, 4, None, [], model, h3_target_modules="attention,mlp", h3_target_blocks="2,3,4,5")
+        network.apply_to(None, model, False, True)
+        network.to(device)
+        model.move_to_device_except_swap_blocks(device)
+        model.prepare_block_swap_before_forward()
+        install_lora_streaming_boundaries(model, network)
+        if split:
+            for pair in model.offloader.cpu_flat.values():
+                assert isinstance(pair, tuple) and len(pair) == 2 and all(t.is_pinned() for t in pair)
+        results = []
+        for _ in range(2):
+            network.zero_grad()
+            out = model(**inputs)
+            (out.video.square().mean() + out.audio.square().mean()).backward()
+            results.append((out.video.detach().cpu(), [p.grad.cpu() for p in network.parameters()]))
+            model.switch_block_swap_for_inference()
+            model.offload_block_swap_to_cpu()
+            model.move_to_device_except_swap_blocks(device)
+            model.switch_block_swap_for_inference()
+            with torch.no_grad():
+                results.append(model(**inputs).video.cpu())
+            model.switch_block_swap_for_training()
+        return results
+
+    torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
