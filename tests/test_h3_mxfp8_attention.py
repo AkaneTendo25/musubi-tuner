@@ -15,10 +15,12 @@ from musubi_tuner.minimax_h3 import mxfp8_attention as mx
 def test_native_mx_pads_and_crops_noncontiguous_weight(monkeypatch):
     seen = []
 
-    def pack(tensor, *, stochastic, seed):
+    def pack(tensor, *, stochastic=False, seed=0):
         assert not stochastic and seed == 0
-        seen.append(tensor.clone())
-        return tensor
+        seen.append(tensor)
+        padded = tensor.new_zeros(128, 128)
+        padded[: tensor.shape[0], : tensor.shape[1]] = tensor
+        return padded
 
     def mm(a, b):
         return a.mm(b.t())
@@ -29,14 +31,12 @@ def test_native_mx_pads_and_crops_noncontiguous_weight(monkeypatch):
     weight = torch.randn(7, 5, dtype=torch.bfloat16).t()
     actual = mx._native_mx(a, weight)
     assert torch.equal(actual, a.mm(weight.t()))
-    assert [tuple(t.shape) for t in seen] == [(128, 128), (128, 128)]
-    assert torch.count_nonzero(seen[0][3:]) == 0
-    assert torch.count_nonzero(seen[1][5:]) == 0
+    assert seen[0] is a and seen[1] is weight
 
 
 @pytest.mark.parametrize("mx_dx", [False, True])
 def test_padded_crop_and_noncontiguous_input_match_fake_metadata(monkeypatch, mx_dx):
-    def padded_native(a, weight):
+    def padded_native(a, weight, *, cache_weight=True):
         value = a.mm(weight.t())
         return F.pad(value, (0, (-weight.shape[0]) % 128))[:, : weight.shape[0]]
 
@@ -62,7 +62,8 @@ def test_padded_crop_and_noncontiguous_input_match_fake_metadata(monkeypatch, mx
 def test_autocast_forward_and_gradients(monkeypatch, mx_dx):
     calls = []
 
-    def fake_native(a, weight):
+    def fake_native(a, weight, *, cache_weight=True):
+        assert cache_weight == (len(calls) == 0)
         calls.append((a.detach().clone(), weight.detach().clone()))
         return a.mm(weight.t()) + 0.125
 
@@ -123,7 +124,7 @@ def test_training_replay_eval_and_no_grad(monkeypatch, mode):
 
     monkeypatch.setattr(mx, "project", observe_project)
 
-    def fake_native(a, weight):
+    def fake_native(a, weight, *, cache_weight=True):
         calls.append(tuple(weight.shape))
         return a.mm(weight.t()) + 0.125
 
@@ -174,7 +175,7 @@ def test_training_replay_eval_and_no_grad(monkeypatch, mode):
 
 def test_compiled_forward_reuses_graph_after_warmup(monkeypatch):
     monkeypatch.setattr(mx, "PROJECTIONS", {"qkv_proj": (4, 3), "out_proj": (3, 4)})
-    monkeypatch.setattr(mx, "_native_mx", lambda a, weight: a.mm(weight.t()))
+    monkeypatch.setattr(mx, "_native_mx", lambda a, weight, **_: a.mm(weight.t()))
     transformer = model()
     mx.install(transformer, "forward_dx")
     graphs = []
@@ -195,7 +196,7 @@ def test_four_block_save_resume_lifecycle(monkeypatch, mode):
     monkeypatch.setattr(mx, "PROJECTIONS", {"qkv_proj": (4, 3), "out_proj": (3, 4)})
     calls = []
 
-    def fake_native(a, weight):
+    def fake_native(a, weight, *, cache_weight=True):
         calls.append(True)
         return a.mm(weight.t()) + 0.125
 
@@ -396,7 +397,7 @@ def test_full_trainer_cli_toml_and_install(monkeypatch):
     monkeypatch.setattr(mx, "PROJECTIONS", {"qkv_proj": (4, 3), "out_proj": (3, 4)})
     calls = []
 
-    def fake_native(a, weight):
+    def fake_native(a, weight, *, cache_weight=True):
         calls.append(True)
         return a.mm(weight.t())
 

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
+import os
+from threading import RLock
+from typing import NamedTuple
+import weakref
 
 import torch
-import torch.nn.functional as F
 from torch import Tensor
 
 PROJECTIONS = {"qkv_proj": (21504, 5376), "out_proj": (5376, 7168)}
@@ -50,7 +53,83 @@ def _round128(value: int) -> int:
     return (value + 127) // 128 * 128
 
 
-def _native_mx(a: Tensor, weight: Tensor) -> Tensor:
+class _WeightEntry(NamedTuple):
+    owner: weakref.ReferenceType[Tensor]
+    ptr: int
+    layout: tuple
+    packed: tuple[Tensor, Tensor]
+
+    @property
+    def nbytes(self):
+        return self.packed[0].nbytes + self.packed[1].nbytes
+
+
+class _WeightCache:
+    """Process-wide forward packs, limited by both payload bytes and entry count."""
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self.entries: OrderedDict[int, _WeightEntry] = OrderedDict()
+        self.lock = RLock()
+
+    def clear(self):
+        with self.lock:
+            self.entries.clear()
+
+    def retire(self, weight: Tensor):
+        # Checkpoint unpacking may return a different Tensor sharing the parameter's
+        # storage. Retire before fused Triton optimizer writes that don't bump _version.
+        ptr = weight.data_ptr()
+        with self.lock:
+            for identity, entry in list(self.entries.items()):
+                if entry.ptr == ptr:
+                    del self.entries[identity]
+
+    def pack(self, weight: Tensor, pack):
+        if self.max_bytes <= 0 or not weight.is_contiguous() or weight.is_inference():
+            return pack(weight)
+        identity = id(weight)
+        rows, cols = map(_round128, weight.shape)
+        size = rows * (cols + cols // 32)  # E4M3 + E8M0, one byte each
+        # A pack is produced and consumed on the same stream, including on hits.
+        stream = torch.cuda.current_stream(weight.device).cuda_stream if weight.is_cuda else None
+        ptr = weight.data_ptr()
+        layout = (weight._version, weight.shape, weight.stride(), weight.dtype, weight.device, rows, cols, stream)
+
+        def release(ref):
+            with self.lock:
+                entry = self.entries.get(identity)
+                if entry is not None and entry.owner is ref:
+                    del self.entries[identity]
+
+        with self.lock:
+            entry = self.entries.pop(identity, None)
+            if entry is not None and entry.owner() is weight and entry.ptr == ptr and entry.layout == layout:
+                self.entries[identity] = entry
+                return entry.packed
+            del entry
+            if size > self.max_bytes:
+                return pack(weight)
+            # Evict before allocating the new pack. Eight entries fit at most
+            # four H3 blocks even if the configured byte budget is very large.
+            used = sum(item.nbytes for item in self.entries.values())
+            while len(self.entries) >= 8 or used + size > self.max_bytes:
+                used -= self.entries.popitem(last=False)[1].nbytes
+            packed = pack(weight)
+            self.entries[identity] = _WeightEntry(weakref.ref(weight, release), ptr, layout, packed)
+            return packed
+
+
+# Opt in before importing this module, e.g. 512 MiB holds three QKV/Out pairs.
+_weight_cache = _WeightCache(int(os.environ.get("MUSUBI_TUNER_H3_MXFP8_WEIGHT_CACHE_MIB") or 0) * 1024**2)
+
+
+def clear_mxfp8_weight_cache() -> None:
+    """Release cached forward packs without changing the configured budget."""
+    _weight_cache.clear()
+
+
+def _native_mx(a: Tensor, weight: Tensor, *, cache_weight: bool = True) -> Tensor:
     """RNE both operands in blocks of 32; pad M/N/K and crop A @ W.T."""
     from musubi_tuner.minimax_h3.mxfp8_attention_quant import _mm, _pack
 
@@ -58,14 +137,9 @@ def _native_mx(a: Tensor, weight: Tensor) -> Tensor:
     outputs, weight_inner = weight.shape
     if inner != weight_inner:
         raise ValueError("MXFP8 attention contraction mismatch")
-    padded_rows, padded_outputs, padded_inner = map(_round128, (rows, outputs, inner))
-    ap = F.pad(a, (0, padded_inner - inner, 0, padded_rows - rows)) if (padded_rows != rows or padded_inner != inner) else a
-    wp = (
-        F.pad(weight, (0, padded_inner - inner, 0, padded_outputs - outputs))
-        if (padded_outputs != outputs or padded_inner != inner)
-        else weight
-    )
-    return _mm(_pack(ap, stochastic=False, seed=0), _pack(wp, stochastic=False, seed=0))[:rows, :outputs]
+    packed_a = _pack(a)
+    packed_weight = _weight_cache.pack(weight, _pack) if cache_weight else _pack(weight)
+    return _mm(packed_a, packed_weight)[:rows, :outputs]
 
 
 @torch.library.custom_op("h3_mxfp8_attention::project", mutates_args=())
@@ -86,10 +160,12 @@ def _project_fake(x: Tensor, weight: Tensor, mx_dx: bool, tma_dw: bool = False) 
 
 @torch.library.custom_op("h3_mxfp8_attention::backward", mutates_args=())
 def _backward(grad: Tensor, x: Tensor, weight: Tensor, mx_dx: bool, tma_dw: bool = False) -> tuple[Tensor, Tensor]:
+    if _weight_cache.max_bytes > 0:
+        _weight_cache.retire(weight)
     rows = x.numel() // x.shape[-1]
     g = grad.contiguous().reshape(rows, weight.shape[0])
     with torch.autocast(device_type=x.device.type, enabled=False):
-        dx = (_native_mx(g, weight.t()) if mx_dx else g.mm(weight)).reshape_as(x).contiguous()
+        dx = (_native_mx(g, weight.t(), cache_weight=False) if mx_dx else g.mm(weight)).reshape_as(x).contiguous()
         activation = x.reshape(rows, weight.shape[1])
         if (
             tma_dw

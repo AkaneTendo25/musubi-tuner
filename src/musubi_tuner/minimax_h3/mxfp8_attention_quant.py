@@ -5,6 +5,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from musubi_tuner.minimax_h3.mxfp8_attention import _round128
+
 
 def validate_scaled_mm_api() -> None:
     """Check the required public dtype, scaling and swizzle API before probing it."""
@@ -26,20 +28,31 @@ def _quantize_mx32_kernel(
     scales_out,
     stride0: tl.constexpr,
     stride1: tl.constexpr,
+    valid_rows,
+    valid_cols,
     COLS: tl.constexpr,
     SCALE_BLOCKS: tl.constexpr,
     seed,
     STOCHASTIC: tl.constexpr,
+    PAD_ROWS: tl.constexpr,
+    PAD_COLS: tl.constexpr,
 ):
-    # 8 rows x 4 adjacent groups of 32.  All supported dimensions are a
-    # multiple of 128, so both data and the swizzled scale grid are exact.
+    # 8 rows x 4 adjacent groups of 32. The grid spans the padded output.
     rows = tl.program_id(0) * 8 + tl.arange(0, 8)
     groups = tl.program_id(1) * 4 + tl.arange(0, 4)
     lanes = tl.arange(0, 32)
     rr = rows[:, None, None]
     cc = groups[None, :, None] * 32 + lanes[None, None, :]
     src_offset = rr.to(tl.int64) * stride0 + cc.to(tl.int64) * stride1
-    v = tl.load(src + src_offset).to(tl.float32)
+    # Keep every output store. A zero block follows the normal reduction
+    # and writes E4M3 +0 and E8M0 exponent 0 (byte 127) in swizzled order.
+    if PAD_COLS:
+        mask = (rr < valid_rows) & (cc < valid_cols)
+        v = tl.load(src + src_offset, mask=mask, other=0.0).to(tl.float32)
+    elif PAD_ROWS:
+        v = tl.load(src + src_offset, mask=rr < valid_rows, other=0.0).to(tl.float32)
+    else:
+        v = tl.load(src + src_offset).to(tl.float32)
 
     # Positive IEEE float bit patterns have the same ordering as their
     # magnitudes.  Integer reduction preserves BF16 subnormals even if the
@@ -100,20 +113,21 @@ def _quantize_mx32_kernel(
 
 
 def _check_matrix(x: torch.Tensor, name: str) -> None:
-    if x.ndim != 2 or x.dtype != torch.bfloat16 or x.device.type != "cuda" or min(x.shape) <= 0 or any(n % 128 for n in x.shape):
-        raise ValueError(f"{name} must be a positive BF16 CUDA matrix with dimensions divisible by 128")
-    if x.numel() >= 1 << 32:
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or x.device.type != "cuda" or min(x.shape) <= 0:
+        raise ValueError(f"{name} must be a positive BF16 CUDA matrix")
+    if _round128(x.shape[0]) * _round128(x.shape[1]) >= 1 << 32:
         raise ValueError(f"{name} exceeds the 32-bit per-element Philox counter space")
 
 
 def _pack(
     x: torch.Tensor, *, transpose: bool = False, stochastic: bool = False, seed: int = 0
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Copy a BF16 matrix to row-major E4M3FN and swizzled E8M0 scales."""
+    """Pack directly into 128-aligned E4M3FN and swizzled E8M0, zero-extending the input."""
     _check_matrix(x, "MXFP8 input")
     if transpose:
         x = x.transpose(0, 1)
-    rows, cols = x.shape
+    valid_rows, valid_cols = x.shape
+    rows, cols = _round128(valid_rows), _round128(valid_cols)
     q = torch.empty((rows, cols), device=x.device, dtype=torch.float8_e4m3fn)
     scales = torch.empty((rows, cols // 32), device=x.device, dtype=torch.uint8)
     with torch.cuda.device(x.device):
@@ -123,10 +137,14 @@ def _pack(
             scales,
             x.stride(0),
             x.stride(1),
+            valid_rows,
+            valid_cols,
             cols,
             cols // 128,
             seed,
             stochastic,
+            rows != valid_rows,
+            cols != valid_cols,
             num_warps=4,
         )
     return q, scales.view(torch.float8_e8m0fnu)
