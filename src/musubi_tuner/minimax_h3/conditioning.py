@@ -1002,7 +1002,7 @@ class MiniMaxH3ConditioningEncoder:
             def enqueue(hidden_key: str, tags_key: str, *args: Any, **kwargs: Any) -> None:
                 nonlocal width, visual_rows
                 job = self._build_presentation(*args, vision_cache=vision_cache, **kwargs)
-                length = len(job["token_ids"])
+                length = len(job["token_ids"]) if "token_ids" in job else len(job["tags"])
                 rows = sum(len(job[key]) for key in ("pixel_values", "pixel_values_videos") if job.get(key) is not None)
                 # An oversized singleton still gets the normal Qwen attempt and OOM diagnostic.
                 if (len(pending) + 1) * max(width, length) > _MAX_PADDED_TOKENS or visual_rows + rows > _MAX_VISUAL_ROWS:

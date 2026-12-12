@@ -64,31 +64,63 @@ def test_cache_generation_rebind_and_clear(mock_quant):
     x = torch.ones(3, 7, dtype=torch.bfloat16)
     w = torch.nn.Parameter(torch.ones(5, 7, dtype=x.dtype))
 
-    def project(expected_packs):
+    def project(expected_packs, scope=None):
         mock_quant.clear()
-        mx.project(x, w, True)
+        with mx.mxfp8_replay_scope_context(scope):
+            mx.project(x, w, True)
         assert [p for p, _, _ in mock_quant] == [x.data_ptr()] + [w.data_ptr()] * expected_packs
 
+    # Unscoped forward calls never cache, even when an external alias mutates storage.
+    slot = torch.ones(5, 7, dtype=x.dtype)
+    w.data = slot
     project(1)
-    project(0)
+    slot.zero_()
+    project(1)
+    assert not mx._weight_cache.entries
+
+    # Inside a checkpoint replay scope, forward caches once and recompute consumes it.
+    scope = mx.new_mxfp8_replay_scope()
+    project(1, scope)
+    project(0, scope)  # Replay hit pops the entry immediately (single-use).
+    assert not mx._weight_cache.entries
+
+    # A different scope sharing the exact same Parameter/data_ptr/_version (ring slot reuse) misses.
+    other_scope = mx.new_mxfp8_replay_scope()
+    project(1, scope)
+    project(1, other_scope)
+
     alias = w.detach()
     assert alias.data_ptr() == w.data_ptr() and alias._version == w._version
-    mx.project(x, alias, True)
+    with mx.mxfp8_replay_scope_context(scope):
+        mx.project(x, alias, True)
     assert mock_quant[-1][0] == alias.data_ptr()
+
     with torch.no_grad():
         w.add_(1)
-    project(1)
+    project(1, scope)
     with torch.no_grad():
         w.copy_(torch.zeros_like(w))
-    project(1)
+    project(1, scope)
     version, ptr = w._version, w.data_ptr()
     w.data = torch.ones_like(w)
     assert w._version == version and w.data_ptr() != ptr
-    project(1)
-    project(0)
+    project(1, scope)
+    project(0, scope)
+
+    project(1, scope)
     mx.clear_mxfp8_weight_cache()
     assert not mx._weight_cache.entries
-    project(1)
+
+    # Dropping the replay scope releases cached packs even if the Parameter stays alive.
+    transient_scope = mx.new_mxfp8_replay_scope()
+    scope_ref = weakref.ref(transient_scope)
+    project(1, transient_scope)
+    assert len(mx._weight_cache.entries) == 1
+    transient_scope = None
+    assert scope_ref() is None and not mx._weight_cache.entries
+
+    # Dropping the weight also releases cached packs.
+    project(1, scope)
     owner = weakref.ref(w)
     w = None
     assert owner() is None and not mx._weight_cache.entries
@@ -97,7 +129,13 @@ def test_cache_generation_rebind_and_clear(mock_quant):
 def test_cache_checkpoint_replay_and_backward_retirement(mock_quant):
     x = torch.ones(3, 7, dtype=torch.bfloat16, requires_grad=True)
     w = torch.nn.Parameter(torch.ones(5, 7, dtype=x.dtype))
-    y = checkpoint(lambda z: mx.project(z, w, True), x, use_reentrant=False)
+    scope = mx.new_mxfp8_replay_scope()
+
+    def block(z):
+        with mx.mxfp8_replay_scope_context(scope):
+            return mx.project(z, w, True)
+
+    y = checkpoint(block, x, use_reentrant=False)
     y.sum().backward()
     # Two activation packs, one forward weight, then dY and the transposed dX weight.
     assert [shape for _, shape, _ in mock_quant] == [x.shape, w.shape, x.shape, y.shape, w.t().shape]
@@ -105,8 +143,51 @@ def test_cache_checkpoint_replay_and_backward_retirement(mock_quant):
     assert not mx._weight_cache.entries
     # Simulate a fused optimizer write outside the parameter's version counter.
     w.data.add_(1)
-    mx.project(x, w, True)
+    with mx.mxfp8_replay_scope_context(mx.new_mxfp8_replay_scope()):
+        mx.project(x, w, True)
     assert mock_quant[-1][0] == w.data_ptr()
+
+
+def test_cache_alias_write_across_forward_only_calls_never_returns_stale_pack():
+    cache = mx._WeightCache(512 << 20)
+    slot = torch.ones(128, 128, dtype=torch.bfloat16)
+    w = torch.nn.Parameter(torch.zeros_like(slot))
+    w.data = slot
+    snapshot = lambda tensor: (tensor.clone(), torch.zeros(128, 4, dtype=torch.uint8))  # noqa: E731
+    first = cache.pack(w, snapshot)
+    slot.zero_()
+    second = cache.pack(w, snapshot)
+    assert float(first[0].detach().sum().item()) == 128 * 128
+    assert float(second[0].detach().sum().item()) == 0.0
+    assert not cache.entries
+
+
+def test_checkpointed_block_wires_replay_scope_for_mxfp8_cache(monkeypatch, mock_quant):
+    from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer
+
+    x = torch.ones(1, 3, 7, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.nn.Parameter(torch.ones(5, 7, dtype=x.dtype))
+
+    class _Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = SimpleNamespace(attention_cache_enabled=False, reference_sparse_layout=None)
+
+        def forward(self, value, *_args):
+            return mx.project(value, w, True)
+
+    model = object.__new__(MiniMaxH3Transformer)
+    model.blocks_to_swap = 0
+    model.offloader = None
+    model._quartet2_engine = None
+    model.activation_cpu_offloading = False
+    model.reusable_activation_offloader = None
+    model.checkpoint_keep = "none"
+
+    y = model._checkpointed_block(_Block(), 0, x, None, None, (), None, False, None, None, None)
+    y.sum().backward()
+    assert [shape for _, shape, _ in mock_quant] == [(3, 7), (5, 7), (3, 7), (3, 5), (7, 5)]
+    assert not mx._weight_cache.entries
 
 
 @pytest.mark.parametrize("capacity", [2, 8])
@@ -117,17 +198,19 @@ def test_cache_byte_and_entry_limits(monkeypatch, mock_quant, capacity):
     monkeypatch.setattr(mx, "_weight_cache", cache)
     x = torch.ones(3, 7, dtype=torch.bfloat16)
     weights = [torch.ones(5, 7, dtype=x.dtype) for _ in range(capacity + 1)]
-    for w in weights[:-1]:
-        mx._native_mx(x, w)
-    mx._native_mx(x, weights[0])  # Refresh the oldest entry.
-    mx._native_mx(x, weights[-1])
-    assert len(cache.entries) == capacity and id(weights[1]) not in cache.entries
-    assert sum(entry.nbytes for entry in cache.entries.values()) <= budget
-    mx._native_mx(x, weights[1])
-    assert mock_quant[-1][0] == weights[1].data_ptr()
-    oversized = torch.ones(128 * 33, 7, dtype=x.dtype)
-    mx._native_mx(x, oversized)
-    assert id(oversized) not in cache.entries and len(cache.entries) == capacity
+    scope = mx.new_mxfp8_replay_scope()
+    with mx.mxfp8_replay_scope_context(scope):
+        for w in weights:
+            mx._native_mx(x, w)
+        assert len(cache.entries) == capacity and (id(scope), id(weights[0])) not in cache.entries
+        assert sum(entry.nbytes for entry in cache.entries.values()) <= budget
+        # Re-packing evicted weights[0] must miss and run the kernel.
+        mock_quant.clear()
+        mx._native_mx(x, weights[0])
+        assert mock_quant[-1][0] == weights[0].data_ptr()
+        oversized = torch.ones(128 * 33, 7, dtype=x.dtype)
+        mx._native_mx(x, oversized)
+        assert (id(scope), id(oversized)) not in cache.entries and len(cache.entries) == capacity
 
 
 def _assert_bits(actual, expected):
@@ -211,17 +294,22 @@ def test_cuda_checkpoint_cache_two_generations(monkeypatch, projection):
         for generation in range(2):
             forwards, packs = [], []
             inp = x.detach().requires_grad_()
-            y = checkpoint(lambda z: mx.project(z, w, True), inp, use_reentrant=False)
+            scope = mx.new_mxfp8_replay_scope()
+
+            def block(z, _scope=scope):
+                with mx.mxfp8_replay_scope_context(_scope):
+                    return mx.project(z, w, True)
+
+            y = checkpoint(block, inp, use_reentrant=False)
             y.backward(grad)
             assert len(forwards) == 2 and len(packs) == (1 if budget else 2)
             _assert_bits(forwards[0], forwards[1])
             generations.append((*forwards, inp.grad, w.grad))
             if generation == 0:
-                # Backward normally retires the entry. Prime it again to exercise
-                # version invalidation independently of that safeguard.
                 if budget:
-                    mx._weight_cache.pack(w, pack)
-                    assert id(w) in mx._weight_cache.entries
+                    with mx.mxfp8_replay_scope_context(scope):
+                        mx._weight_cache.pack(w, pack)
+                    assert (id(scope), id(w)) in mx._weight_cache.entries
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
         assert not torch.equal(generations[0][0], generations[1][0])

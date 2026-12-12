@@ -107,6 +107,7 @@ class H3EVACapture:
     def _flush_rows(self, *, discard=False):
         pooled = self._stream is not None
         if pooled:
+            # perf-lint-ok: offline EVA calibration flushes its pinned host slab before CPU finiteness checks.
             self._stream.synchronize()
         self._stream = None
         self._pending_bytes = 0

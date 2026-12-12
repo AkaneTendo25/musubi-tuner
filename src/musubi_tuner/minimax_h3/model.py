@@ -38,6 +38,11 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from musubi_tuner.minimax_h3.attention_cache import AttentionCache, attention_cache_context, cached_attention
+from musubi_tuner.minimax_h3.mxfp8_attention import (
+    mxfp8_replay_scope_context,
+    mxfp8_weight_cache_enabled,
+    new_mxfp8_replay_scope,
+)
 
 from musubi_tuner.minimax_h3.activation_offload import ReusableActivationOffloader
 from musubi_tuner.minimax_h3.adaln_indexing import gather_adaln
@@ -1633,6 +1638,7 @@ class MiniMaxH3Transformer(nn.Module):
         # This invocation (including a fused arm) owns its cache. The closure
         # outlives forward until backward/graph disposal, independently of ring slots.
         cache = AttentionCache() if block.attn.attention_cache_enabled else None
+        mx_scope = new_mxfp8_replay_scope() if mxfp8_weight_cache_enabled() else None
 
         def forward(value: torch.Tensor) -> torch.Tensor:
             # The dense trainable ring advances from forward order to reverse
@@ -1641,7 +1647,11 @@ class MiniMaxH3Transformer(nn.Module):
             if self.blocks_to_swap and getattr(self.offloader, "recompute_requires_wait", False):
                 self.offloader.wait_for_block(block_index)
             block.attn.reference_sparse_layout = reference_sparse_layout
-            with self._quartet2_block_scope(quartet_token), attention_cache_context(cache):
+            with (
+                self._quartet2_block_scope(quartet_token),
+                attention_cache_context(cache),
+                mxfp8_replay_scope_context(mx_scope),
+            ):
                 return block(
                     value, timestep_embedding, adaln_indices, rotary_emb, attention_mask, attention_mask_is_padding, varlen_metadata
                 )

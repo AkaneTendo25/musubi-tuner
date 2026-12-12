@@ -417,3 +417,14 @@ def test_cuda_rht_cached_launches_and_rng(m, monkeypatch):
             assert torch.isfinite(a).all() and torch.equal(a, b)
         assert torch.equal(before[0], torch.get_rng_state())
         assert torch.equal(before[1], torch.cuda.get_rng_state(device))
+
+
+def test_rht_outputs_reject_overlapping_buffers():
+    buf = torch.empty(128 * 128, dtype=torch.uint8)
+    o = buf[: 128 * 64].view(128, 64)
+    s_overlap = buf[: 128 * 8].view(128, 8)
+    t = torch.empty((), dtype=torch.float32)
+    scratch = torch.empty(128 * 8, dtype=torch.bfloat16)
+    max_scale = torch.empty((), dtype=torch.uint32)
+    with pytest.raises(RuntimeError, match="must not alias"):
+        quant._check_rht_outputs(o, s_overlap, t, scratch, max_scale, "rht128_eden")

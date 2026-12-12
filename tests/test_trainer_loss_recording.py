@@ -1,5 +1,4 @@
-import ast
-from pathlib import Path
+from musubi_tuner.training.trainer_base import NetworkTrainer
 
 
 class _Loss:
@@ -24,29 +23,11 @@ class _LossRecorder:
 
 
 def _run_loss_recording(loss_metrics, fallback_loss):
-    source_path = Path(__file__).parents[1] / "src/musubi_tuner/training/trainer_base.py"
-    tree = ast.parse(source_path.read_text(encoding="utf-8"))
-    statements = next(
-        body[index : index + 3]
-        for node in ast.walk(tree)
-        for body in (getattr(node, "body", None),)
-        if isinstance(body, list)
-        for index, statement in enumerate(body)
-        if isinstance(statement, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "loss_for_average" for target in statement.targets)
-    )
-    code = compile(ast.fix_missing_locations(ast.Module(body=statements, type_ignores=[])), str(source_path), "exec")
+    trainer = object.__new__(NetworkTrainer)
     recorder = _LossRecorder()
-    namespace = {
-        "LOSS_FOR_AVERAGE_KEY": "_loss_for_average",
-        "loss": fallback_loss,
-        "loss_metrics": loss_metrics,
-        "loss_recorder": recorder,
-        "epoch": 1,
-        "step": 2,
-    }
-    exec(code, namespace)
-    return namespace["current_loss"], recorder.loss
+    current_loss, _ = trainer._resolve_step_metrics(fallback_loss, dict(loss_metrics))
+    recorder.add(epoch=1, step=2, loss=current_loss)
+    return current_loss, recorder.loss
 
 
 def test_loss_recorder_uses_explicit_average_without_tensor_sync():

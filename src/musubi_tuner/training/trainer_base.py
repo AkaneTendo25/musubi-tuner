@@ -1320,7 +1320,8 @@ class NetworkTrainer:
         if metrics.get(LOSS_FOR_AVERAGE_KEY) is None:
             metrics[LOSS_FOR_AVERAGE_KEY] = loss.detach()
         resolved = self._materialize_metrics(metrics)
-        return float(resolved.pop(LOSS_FOR_AVERAGE_KEY)), resolved
+        value = resolved.pop(LOSS_FOR_AVERAGE_KEY)
+        return float(value.item() if hasattr(value, "item") else value), resolved
 
     def process_batch(
         self,

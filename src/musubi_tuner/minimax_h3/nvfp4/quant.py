@@ -117,6 +117,12 @@ def _check_rht_outputs(o, s, t, scratch, max_scale, op):
     _check_meta(t, "t", op, dtype=torch.float32, dims=0, alignment=4)
     _check_meta(scratch, "scratch_scales", op, dtype=torch.bfloat16, dims=1, alignment=16)
     _check_meta(max_scale, "scratch_max", op, dtype=torch.uint32, dims=0, alignment=4)
+    outputs = (("o", o), ("s", s), ("t", t), ("scratch_scales", scratch), ("scratch_max", max_scale))
+    spans = [(name, tensor.data_ptr(), tensor.data_ptr() + tensor.numel() * tensor.element_size()) for name, tensor in outputs]
+    for i, (left_name, left_start, left_end) in enumerate(spans):
+        for right_name, right_start, right_end in spans[i + 1 :]:
+            if left_start and right_start and left_start < right_end and right_start < left_end:
+                raise _bad(op, f"{left_name} must not alias {right_name}")
 
 
 def _check_rht_eden_layout(o, s, t, scratch, max_scale, h, x, transpose):

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 from threading import RLock
 from typing import NamedTuple
@@ -53,7 +55,34 @@ def _round128(value: int) -> int:
     return (value + 127) // 128 * 128
 
 
+class _ReplayScope:
+    """Per-checkpoint-invocation token bounding MXFP8 forward weight reuse."""
+
+    __slots__ = ("__weakref__",)
+
+
+_active_replay_scope: ContextVar[_ReplayScope | None] = ContextVar("h3_mxfp8_replay_scope", default=None)
+
+
+def new_mxfp8_replay_scope() -> _ReplayScope:
+    """Create a token shared strictly by one checkpoint forward and its recompute."""
+    return _ReplayScope()
+
+
+@contextmanager
+def mxfp8_replay_scope_context(scope: _ReplayScope | None):
+    if scope is None:
+        yield
+        return
+    token = _active_replay_scope.set(scope)
+    try:
+        yield
+    finally:
+        _active_replay_scope.reset(token)
+
+
 class _WeightEntry(NamedTuple):
+    scope: weakref.ReferenceType[_ReplayScope]
     owner: weakref.ReferenceType[Tensor]
     ptr: int
     layout: tuple
@@ -65,11 +94,11 @@ class _WeightEntry(NamedTuple):
 
 
 class _WeightCache:
-    """Process-wide forward packs, limited by both payload bytes and entry count."""
+    """Checkpoint-replay forward packs, bounded by scope, payload bytes, and entry count."""
 
     def __init__(self, max_bytes: int):
         self.max_bytes = max_bytes
-        self.entries: OrderedDict[int, _WeightEntry] = OrderedDict()
+        self.entries: OrderedDict[tuple[int, int], _WeightEntry] = OrderedDict()
         self.lock = RLock()
 
     def clear(self):
@@ -81,14 +110,15 @@ class _WeightCache:
         # storage. Retire before fused Triton optimizer writes that don't bump _version.
         ptr = weight.data_ptr()
         with self.lock:
-            for identity, entry in list(self.entries.items()):
+            for key, entry in list(self.entries.items()):
                 if entry.ptr == ptr:
-                    del self.entries[identity]
+                    del self.entries[key]
 
     def pack(self, weight: Tensor, pack):
-        if self.max_bytes <= 0 or not weight.is_contiguous() or weight.is_inference():
+        scope = _active_replay_scope.get()
+        if scope is None or self.max_bytes <= 0 or not weight.is_contiguous() or weight.is_inference():
             return pack(weight)
-        identity = id(weight)
+        key = (id(scope), id(weight))
         rows, cols = map(_round128, weight.shape)
         size = rows * (cols + cols // 32)  # E4M3 + E8M0, one byte each
         # A pack is produced and consumed on the same stream, including on hits.
@@ -98,14 +128,21 @@ class _WeightCache:
 
         def release(ref):
             with self.lock:
-                entry = self.entries.get(identity)
-                if entry is not None and entry.owner is ref:
-                    del self.entries[identity]
+                entry = self.entries.get(key)
+                if entry is not None and (entry.scope is ref or entry.owner is ref):
+                    del self.entries[key]
 
         with self.lock:
-            entry = self.entries.pop(identity, None)
-            if entry is not None and entry.owner() is weight and entry.ptr == ptr and entry.layout == layout:
-                self.entries[identity] = entry
+            entry = self.entries.pop(key, None)
+            if (
+                entry is not None
+                and entry.scope() is scope
+                and entry.owner() is weight
+                and entry.ptr == ptr
+                and entry.layout == layout
+            ):
+                # Single-use replay consumption frees VRAM immediately and
+                # prevents stale hits if storage is later rewritten via an alias.
                 return entry.packed
             del entry
             if size > self.max_bytes:
@@ -116,12 +153,16 @@ class _WeightCache:
             while len(self.entries) >= 8 or used + size > self.max_bytes:
                 used -= self.entries.popitem(last=False)[1].nbytes
             packed = pack(weight)
-            self.entries[identity] = _WeightEntry(weakref.ref(weight, release), ptr, layout, packed)
+            self.entries[key] = _WeightEntry(weakref.ref(scope, release), weakref.ref(weight, release), ptr, layout, packed)
             return packed
 
 
 # Opt in before importing this module, e.g. 512 MiB holds three QKV/Out pairs.
 _weight_cache = _WeightCache(int(os.environ.get("MUSUBI_TUNER_H3_MXFP8_WEIGHT_CACHE_MIB") or 0) * 1024**2)
+
+
+def mxfp8_weight_cache_enabled() -> bool:
+    return _weight_cache.max_bytes > 0
 
 
 def clear_mxfp8_weight_cache() -> None:
