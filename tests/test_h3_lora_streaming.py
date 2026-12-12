@@ -10,6 +10,20 @@ from musubi_tuner.modules.custom_offloading_utils import LoRAStreamOffloader
 from musubi_tuner.networks.lora import LoRAModule
 
 
+def test_pooled_lora_masters_require_pinned_block_streaming():
+    from musubi_tuner.minimax_h3_train_network import create_parser
+    from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
+
+    args = create_parser().parse_args(["--block_swap_h2d_only", "--gradient_checkpointing", "--block_swap_pin_pool_blocks", "3"])
+    with pytest.raises(ValueError, match="pinned block-level"):
+        BlockSwapConfig.from_args(args, torch.device("cuda"), supports_backward=True)
+    args.use_pinned_memory_for_block_swap = True
+    assert BlockSwapConfig.from_args(args, torch.device("cuda"), supports_backward=True).pin_pool_blocks == 3
+    args.block_swap_granularity = "layer"
+    with pytest.raises(ValueError, match="pinned block-level"):
+        BlockSwapConfig.from_args(args, torch.device("cuda"), supports_backward=True)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_frozen_prefix_boundary_preserves_checkpoint_order(enabled):
     events = []

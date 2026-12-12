@@ -290,9 +290,9 @@ The example swaps 40 of the 50 main blocks.
   fits. Swapping moves weights every step and lowers throughput.
 - `--block_swap_h2d_only` is valid because a LoRA keeps the base frozen; it requires `--gradient_checkpointing`.
 - `--use_pinned_memory_for_block_swap` speeds up transfers but locks the swapped weights in host RAM. If RAM runs
-  out during setup, omit this flag to stage transfers through smaller pinned buffers. On PyTorch 2.13, setting both
-  `PYTORCH_CUDA_ALLOC_CONF` and `PYTORCH_ALLOC_CONF` to `expandable_segments:True,pinned_max_cached_size_mb:16`
-  before launch can reduce allocation rounding when keeping the flag.
+  out during setup, omit this flag to stage transfers through smaller pinned buffers. To keep direct pinned transfers
+  with block-level `--block_swap_h2d_only`, try `--block_swap_pin_pool_blocks 3`. Grouping three BF16 blocks per
+  allocation reduces padding on allocators that round sizes up to a power of two.
 - [Memory and speed](#memory-and-speed) lists the quantization and kernel options.
 
 **Next.** Track the run with [Validation](#validation) and, once a checkpoint exists, generate with [Inference](#inference); FL2VA also supports [sampling during training](#sampling-during-training). [Memory and speed](#memory-and-speed) lists what to reach for when the run does not fit or is too slow.

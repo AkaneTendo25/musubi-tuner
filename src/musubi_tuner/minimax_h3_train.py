@@ -780,12 +780,6 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="assign existing video noise draws by minimum Euclidean distance for batch size 1 or 2",
     )
     parser.add_argument(
-        "--block_swap_pin_pool_blocks",
-        type=int,
-        default=1,
-        help="group this many trainable-ring CPU masters per pinned allocation (default: 1)",
-    )
-    parser.add_argument(
         "--h3_freeze_blocks",
         type=str,
         default=None,

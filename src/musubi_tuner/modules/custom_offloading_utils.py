@@ -111,7 +111,7 @@ class BlockSwapConfig:
     granularity: str = "block"  # (h2d_only) transfer packed blocks or individual frozen Linear layers
     trainable_ring: bool = False  # dense FFT: coalesced bidirectional ring with optimizer writeback
     debug: bool = False
-    pin_pool_blocks: int = 1  # trainable ring: CPU masters per pinned allocation
+    pin_pool_blocks: int = 1  # CPU masters per pinned allocation
     split_trainable_ring: bool = False
 
     @classmethod
@@ -150,7 +150,10 @@ class BlockSwapConfig:
         if pin_pool_blocks < 1:
             raise ValueError("--block_swap_pin_pool_blocks must be >= 1")
         if pin_pool_blocks > 1 and not trainable_ring:
-            raise ValueError("--block_swap_pin_pool_blocks requires --block_swap_trainable_ring")
+            if not (h2d_only and granularity == "block" and getattr(args, "use_pinned_memory_for_block_swap", False)):
+                raise ValueError(
+                    "--block_swap_pin_pool_blocks requires --block_swap_trainable_ring or pinned block-level --block_swap_h2d_only"
+                )
         if trainable_ring:
             if h2d_only:
                 raise ValueError("--block_swap_trainable_ring cannot be combined with --block_swap_h2d_only")
@@ -224,6 +227,7 @@ def create_offloader(block_type: str, blocks: list[nn.Module], num_blocks: int, 
             config.device,
             ring_size=config.ring_size,
             use_pinned_memory=config.use_pinned_memory,
+            pin_pool_blocks=config.pin_pool_blocks,
             debug=config.debug,
         )
     return ModelOffloader(
@@ -2012,7 +2016,11 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
         ring_size: int = 2,
         use_pinned_memory: bool = True,
         debug: bool = False,
+        pin_pool_blocks: int = 1,
     ):
+        if pin_pool_blocks < 1 or (pin_pool_blocks > 1 and not use_pinned_memory):
+            raise ValueError("pin_pool_blocks must be positive and pooling requires pinned memory")
+        self.pin_pool_blocks = pin_pool_blocks
         self.block_type = block_type
         self._blocks = blocks
         self.num_blocks = num_blocks  # N
@@ -2214,6 +2222,7 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
 
         first_time = not self.cpu_master  # device placement is only needed on the very first call
         cpu_device = torch.device("cpu")
+        pool = None
         for i, b in enumerate(blocks):
             if not self.is_stream[i]:
                 if first_time:
@@ -2242,9 +2251,21 @@ class LoRAStreamOffloader(FusedArmBackwardGate):
                     weights = [m.weight.data for m in mods]
                 if self._layout is None:
                     self._layout = self._compute_layout(weights)  # first streaming block defines the shared layout
-                flat = torch.empty(self._layout[1], dtype=torch.uint8, device=cpu_device)
-                if self.use_pinned_memory:
-                    flat = flat.pin_memory(device=self.device)
+                size = self._layout[1]
+                if self.pin_pool_blocks > 1:
+                    # Amortize pinned allocator rounding without changing the per-block H2D copy.
+                    rank = self.rank[i]
+                    offset = rank % self.pin_pool_blocks
+                    stride = (size + 255) // 256 * 256
+                    if offset == 0:
+                        count = min(self.pin_pool_blocks, self.S - rank)
+                        with torch.cuda.device(self.device):
+                            pool = torch.empty((count - 1) * stride + size, dtype=torch.uint8, device=cpu_device, pin_memory=True)
+                    flat = pool.narrow(0, offset * stride, size)
+                else:
+                    flat = torch.empty(size, dtype=torch.uint8, device=cpu_device)
+                    if self.use_pinned_memory:
+                        flat = flat.pin_memory(device=self.device)
                 master = []
                 for m, view in zip(mods, self._flat_views(flat, weights)):
                     view.copy_(m.weight.data)  # one-time D2H into the flat master

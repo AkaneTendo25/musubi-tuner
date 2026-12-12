@@ -12889,6 +12889,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
 def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
+        "--block_swap_pin_pool_blocks",
+        type=int,
+        default=1,
+        help="CPU masters per pinned allocation for block-level H2D-only swap or the trainable ring (default: 1)",
+    )
+    parser.add_argument(
         "--resume_as_new_shard",
         action="store_true",
         help="load --resume training state but start this new dataset at local step zero, preserving optimizer, scheduler and RNG",
