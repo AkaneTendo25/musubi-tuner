@@ -64,7 +64,7 @@ The Wan2.2 model consists of two DiT models, one for high noise and one for low 
 * columns: training dtype (行：学習時のデータ型)
 * rows: model dtype (列：モデルのデータ型)
 
-| model \ training |bf16|fp16|--fp8_base|--fp8base & --fp8_scaled|
+| model \ training |bf16|fp16|--fp8_base|--fp8_base & --fp8_scaled|
 |---|---|---|---|---|
 |bf16|✓|--|✓|✓|
 |fp16|--|✓|✓|✓|
@@ -325,7 +325,7 @@ Specifying `--fp8` runs DiT in fp8 mode. fp8 can significantly reduce memory con
 
 `--vae_cache_cpu` enables VAE cache in main memory. This reduces VRAM usage slightly but processing is slower.
 
-`--compile` enables torch.compile. See [here](/README.md#inference) for details.
+`--compile` enables torch.compile. See [here](./torch_compile.md) for details.
 
 `--trim_tail_frames` can be used to trim the tail frames when saving. The default is 0.
 
@@ -356,7 +356,7 @@ Other options are same as `hv_generate_video.py` (some options are not supported
 
 Wan2.2モデルの場合、`--dit`に低ノイズ用モデルを、`--dit_high_noise`に高ノイズ用モデルを指定します。2つのモデルは`--timestep_boundary`で指定されたタイムステップで切り替わります。高ノイズ用モデルを省略した場合は、低ノイズ用モデルが全てのタイムステップで使用されます。
 
-またWan2.2モデルで両方のモデルを用いて推論するとき、`--offload_inactive_dit`を使用すると、使用していないDiTモデルをCPUにオフロードすることができます。また`--lazy_loading`を使用すると、DiTモデルの遅延読み込みを有効します。これらのオプションによりVRAMを節約できます。`--offload_inactive_dit`は`--blocks_to_swap`が指定されていない場合にのみ利用できます。`--block_to_swap`を使うときには`--lazy_loading`を使用してください。これらのオプションを指定しないと両方のモデルがGPUに置かれますので、VRAMを多く使用します。
+またWan2.2モデルで両方のモデルを用いて推論するとき、`--offload_inactive_dit`を使用すると、使用していないDiTモデルをCPUにオフロードすることができます。また`--lazy_loading`を使用すると、DiTモデルの遅延読み込みを有効します。これらのオプションによりVRAMを節約できます。`--offload_inactive_dit`は`--blocks_to_swap`が指定されていない場合にのみ利用できます。`--blocks_to_swap`を使うときには`--lazy_loading`を使用してください。これらのオプションを指定しないと両方のモデルがGPUに置かれますので、VRAMを多く使用します。
 
 `--attn_mode` には `torch`, `sdpa`（`torch`と同じ）、`xformers`, `sageattn`, `flash2`, `flash`（`flash2`と同じ）, `flash3` のいずれかを指定します。デフォルトは `torch` です。その他のオプションを使用する場合は、対応するライブラリをインストールする必要があります。`flash3`（Flash attention 3）は未テストです。
 
@@ -380,7 +380,7 @@ Wan2.2モデルの場合、`--dit`に低ノイズ用モデルを、`--dit_high_n
 
 `--vae_cache_cpu` を有効にすると、VAEのキャッシュをメインメモリに保持します。VRAM使用量が多少減りますが、処理は遅くなります。
 
-`--compile`でtorch.compileを有効にします。詳細については[こちら](/README.md#inference)を参照してください。
+`--compile`でtorch.compileを有効にします。詳細については[こちら](./torch_compile.md)を参照してください。
 
 `--trim_tail_frames` で保存時に末尾のフレームをトリミングできます。デフォルトは0です。
 

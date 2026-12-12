@@ -27,7 +27,7 @@
   - [Model Download](#model-download)
   - [Usage](#usage)
     - [Dataset Configuration](#dataset-configuration)
-    - [Pre-caching and Training](#pre-caching-and-training)
+    - [Pre-caching](#pre-caching)
     - [Configuration of Accelerate](#configuration-of-accelerate)
     - [Training and Inference](#training-and-inference)
   - [Miscellaneous](#miscellaneous)
@@ -182,7 +182,7 @@ Python 3.10 or later is required (verified with 3.10).
 
 Create a virtual environment and install PyTorch and torchvision matching your CUDA version. 
 
-PyTorch 2.5.1 or later is required (see [note](#PyTorch-version)).
+PyTorch 2.5.1 or later is required (see [note](#pytorch-version)).
 
 ```bash
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124

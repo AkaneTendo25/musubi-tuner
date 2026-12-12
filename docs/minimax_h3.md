@@ -1,10 +1,9 @@
 # MiniMax H3
 
-LoRA training and inference for MiniMax H3, a 50-block transformer that generates video and stereo audio jointly.
+MiniMax H3 supports adapter training, BF16 full fine-tuning and joint video/audio generation.
 
-
-Media contract: 24 fps video on the `17k+5` frame grid, 24-channel latents at spatial compression 16 with a `(1, 2, 2)` patch;
-32 kHz stereo audio, 32-channel latents at 40 latent frames per second; video and audio flow shifts 12.0 and 3.0.
+The standard video pipeline uses 24 fps and frame counts of `17k+5`. Video latents have 24 channels, 16× spatial compression and a `(1, 2, 2)` patch size.
+Stereo audio uses 32 kHz and 32 latent channels at 40 latent frames per second. The default video and audio shifts are 12 and 3.
 
 Two released transformers, with different conditioning contracts:
 
@@ -12,7 +11,6 @@ Two released transformers, with different conditioning contracts:
 | --- | --- |
 | **FL2VA** | text-to-video, first-frame I2V, first+last keyframes, last-frame L2V, video-only, audio-only, still images |
 | **Ref2VA** | arbitrary image, video, and audio references |
-
 
 ## Contents
 
@@ -44,6 +42,8 @@ Two released transformers, with different conditioning contracts:
   - [Optimizers](#optimizers)
   - [LoRA targets](#lora-targets)
   - [SDS-LoRA](#sds-lora)
+  - [LoKr and LoHa](#lokr-and-loha)
+  - [Regional compilation](#regional-compilation)
   - [Key options](#key-options)
   - [Saving and resuming](#saving-and-resuming)
   - [Memory and speed](#memory-and-speed)
@@ -56,7 +56,7 @@ Two released transformers, with different conditioning contracts:
   - [Train a slider LoRA](#train-a-slider-lora)
   - [VA-Judger LoRA post-training](#va-judger-lora-post-training)
 - [Full-parameter BF16 training](#full-parameter-bf16-training)
-  - [Full-parameter BF16 speed stack chooser](#full-parameter-bf16-speed-stack-chooser)
+  - [Full-parameter BF16 options](#full-parameter-bf16-options)
   - [Full-FT constraints and incompatibilities](#full-ft-constraints-and-incompatibilities)
 - [Training a guidance-distilled model](#training-a-guidance-distilled-model)
   - [Recommended: training adapter](#recommended-training-adapter)
@@ -287,14 +287,15 @@ accelerate launch minimax_h3_train_network.py \
 The example swaps 40 of the 50 main blocks.
 
 - Increase `--blocks_to_swap` if the weights still do not fit; remove all three block-swap options when the frozen base
-  fits. Swapping moves weights every step and lowers throughput.
+  fits. Transfers can overlap computation. Measure step time on the target workload.
 - `--block_swap_h2d_only` is valid because a LoRA keeps the base frozen; it requires `--gradient_checkpointing`.
-- `--use_pinned_memory_for_block_swap` speeds up transfers but locks the swapped weights in host RAM. If RAM runs
+- `--use_pinned_memory_for_block_swap` enables direct transfers and locks the swapped weights in host RAM. If RAM runs
   out during setup, omit this flag to stage transfers through smaller pinned buffers. For direct pinned transfers
   with block-level `--block_swap_h2d_only`, H3 automatically splits a block into two transfers when that reduces
   power-of-two allocation padding. With this rounding, 38 standard BF16 blocks use 47.5 GiB of pinned memory.
   Explicit `--block_swap_pin_pool_blocks 3` keeps one transfer per block and uses 52 GiB. Allow additional RAM
-  for the trainer and OS.
+  for the trainer and OS. On an RTX 5090 with 38 swapped blocks, splitting changed median LoRA step time
+  by less than 0.01% at 448×256×22 and 864×480×56. Each layout used 20 timed steps with allocator rounding disabled.
 - [Memory and speed](#memory-and-speed) lists the quantization and kernel options.
 
 **Next.** Track the run with [Validation](#validation) and, once a checkpoint exists, generate with [Inference](#inference); FL2VA also supports [sampling during training](#sampling-during-training). [Memory and speed](#memory-and-speed) lists what to reach for when the run does not fit or is too slow.
@@ -443,6 +444,11 @@ with a JSON sidecar recording prompt, geometry, schedule, LoRA names, timings, a
 
 The released weights are CFG-distilled: inference runs one evaluation per step with no negative-prompt branch.
 
+For `minimax_h3_generate_video.py`, `--dtype` selects `bfloat16` (default), `float16` or `float32`.
+`--tokenizer` overrides the bundled tokenizer path and `--lora_multiplier` sets adapter strengths in load order.
+For memory limits, see [Memory and speed](#memory-and-speed). H3 inference accepts `--block_swap_h2d_only`
+with `--blocks_to_swap` and does not require gradient checkpointing.
+
 ### Use a learned context
 
 Pass the saved file to `minimax_h3_generate_video.py`:
@@ -478,7 +484,6 @@ clear the single-prompt field when using it. Generation controls expose the samp
 output controls accept ordered learned-context files and composition. Reference routing and shared target noise are
 custom H3 conditioning modes and require our inference implementation for matching behavior.
 
-
 ### FL2VA sampling methods and schedules
 
 Choose `--sampler euler|sde|res_2s|res_2m` and `--base_schedule linear|beta|beta57`.
@@ -486,7 +491,8 @@ Defaults are Euler and linear. `--video_shift` and `--audio_shift` default to 12
 custom values must be finite and positive.
 
 SDE noise is controlled by `--sde_eta` in `[0, 1]`; zero is deterministic.
-RES 2S adds model evaluations and supports `--res_c2` tuning.
+RES 2S adds model evaluations. `--res_c2` sets its interior node in `(0, 1]` (default 0.5).
+Equivalent hyphenated names are `--base-schedule`, `--video-shift`, `--audio-shift`, `--sde-eta` and `--res-c2`.
 Step count includes the terminal zero, so model-call counts differ between samplers.
 These options support FL2VA only. Ref2VA requires Euler, linear, and default shifts.
 Compare alternatives on your data; they do not guarantee better quality.
@@ -808,6 +814,15 @@ uses the hardware W4A4 matrix kernel. It applies only to a native `nvfp4_awq` co
 hardware. Leave it off when conditioning fidelity matters most: the default path
 keeps BF16 activations and uses NVFP4 only for stored weights.
 
+#### Cache controls
+
+| Scope | Options |
+| --- | --- |
+| Latents and text | `--batch_size` caps the configured batch size. `--num_workers` controls dataset workers. `--keep_cache` retains cache files outside the current dataset. |
+| Latents | `--debug_mode` previews dataset items. `--console_width`, `--console_back` and `--console_num_images` control console previews. `--disable_cudnn_backend` disables cuDNN. |
+| DINO features | `--dino_batch_size` sets frames per feature extraction batch (default 8). `--num_workers` sets dataset workers. |
+| Qwen | `--nvfp4_scaled_mm` is an alias for `--h3_nvfp4_scaled_mm` in text caching, sampling and inference. |
+
 ## Training
 
 LoRA reference sections first, followed by specialized LoRA/context/slider/reward trainers. For full-parameter BF16 training, see [Full-parameter BF16 training](#full-parameter-bf16-training); for guidance-distilled checkpoints, see [Training a guidance-distilled model](#training-a-guidance-distilled-model).
@@ -869,10 +884,9 @@ regex network arguments; those patterns are matched against complete module path
 an exception to exclusions rather than a universal standalone allow-list.
 
 NoRA (Normalized Low-Rank Adaptation, [Kang et al. 2026, arXiv:2608.31036](https://arxiv.org/abs/2608.31036)) is available
-through `--network_args`: `nora=forward` keeps every column of `lora_down` at unit norm on each forward (the saved adapter is an
+through `--network_args`. `nora=forward` normalizes the columns of `lora_down` for each forward (the saved adapter is an
 ordinary LoRA and needs no NoRA code to merge or infer), `nora=init` normalises once at initialisation, and `init=bimi` gives
-`lora_down` a block-identity start; set `--network_alpha` equal to `--network_dim`. Default `nora=off` is bit-identical to a
-run without the argument.
+`lora_down` a block-identity start; set `--network_alpha` equal to `--network_dim`. The default is `nora=off`. When continuing from exported weights, pass `nora=forward` again to continue normalizing on each forward.
 
 ### SDS-LoRA
 
@@ -896,6 +910,8 @@ Uses scale `alpha / sqrt(rank)`. `--max_train_steps` includes warmup and must ex
 Resume with `--save_state` and `--resume`, retaining rank, alpha, and SDS arguments. Extending `--max_train_epochs` / `--max_train_steps` on resume is supported (with a warning; the basis-refresh schedule is re-stretched to the new total steps), while shrinking total steps below the checkpoint value is rejected. Exported `--network_weights` cannot resume SDS training.
 
 Linear adapters only. Incompatible with NoRA, `init=bimi`, split adapters, dropout options, `--dim_from_weights`, `--scale_weight_norms`, `--fused_backward_pass`, H3 adapter EMA, `--h3_lora_fused_bf16` and `--h3_convrot_int8_lora_fused`.
+
+### LoKr and LoHa
 
 **Full-matrix LoKr** trains two matrices per selected Linear layer. For attention and MLP in the last 30 blocks, use
 
@@ -924,6 +940,8 @@ and omit `factor` and `fraction`. To resume optimizer state, use `--resume` with
 Alternatively, use `networks.lora_minimax_h3` with `--network_args algo=loha`.
 LoHa scales the update by alpha divided by rank. Doubling the rank quadruples the number of factor pairs.
 Omit `factor`, `fraction`, NoRA, LoRA+, SDS, dropout, custom initialization, weight-norm scaling and LoRA-specific fusion flags.
+
+### Regional compilation
 
 Regional `torch.compile` covers all 50 main blocks and both text-refiner blocks; use `--compile` and optionally
 `--compile_auto_cache_size_limit`, `--compile_fallback_to_eager`, or `--inductor_config KEY=VALUE ...`. GPU compilation requires
@@ -1004,7 +1022,7 @@ Set `MUSUBI_TUNER_H3_PERF_WARN=1` to log unexpected fused-kernel fallbacks once 
 | Option | Default | Purpose |
 | --- | --- | --- |
 | `--h3_sample_keep_dit_resident` | off | Keep the DiT on GPU during training-sample decoding to avoid moving its weights to CPU and back. Needs enough VRAM for the decoder beside the model; decode OOM retries with the normal evacuation path. |
-| `--async_checkpoint_save` | off | Hash and write periodic checkpoints on a background thread. The step pauses only for the CPU snapshot, so the `.safetensors` file lands shortly after the step instead of stalling training for the write. Saves stay ordered and never overlap; the final checkpoint and `--save_state` remain synchronous. |
+| `--async_checkpoint_save` | off | Snapshot periodic checkpoints on CPU, then hash and write them on a background thread. Writes are serialized. The final checkpoint and `--save_state` remain synchronous. |
 
 **Miowtion.** Download the released
 [T2VA predictor bundle](https://huggingface.co/Veda-Sparse/Minimax-H3-T2VA-Veda-8NFE-600Step-Preview), then add the three training flags:
@@ -1076,6 +1094,31 @@ Compensation adds one dense frozen-model pass and inherits the sparse-path restr
 **`--h3_fused_elementwise`.** The product stays in the fp32 accumulator and is rounded once, so results can differ from the default operation order by BF16 rounding; validate before a long run. Precedence with `--h3_fused_indexed_adaln`: when that Triton kernel accepts the layout it handles the norm+modulation itself and the `addcmul` AdaLN path is bypassed for that call; the gated residual and LoRA fusions of this option remain active.
 
 **`--h3_compile_attention`.** `opaque` wraps the kernel call in `torch.compiler.disable`, so each block compiles to exactly one graph before the kernel and one after it; use it when the compile log shows graph breaks inside the attention call (a FlashAttention binding without `torch.library` fake kernels), which otherwise cascade into small unfusable fragments around every block's kernel. `auto` chooses `opaque` for `--flash_attn`/`--flash3` and `inline` for `--sdpa`. Not combinable with `--compile_fullgraph`, which forbids any graph break; `auto` falls back to `inline` there. Numerics are unchanged: the wrapped call is the same eager kernel and autograd.
+
+#### Shared trainer options
+
+These options supplement the H3 settings above. Run the relevant script with `--help` for accepted values.
+Options inherited by a specialized script can be restricted by its training mode.
+
+| Task | Options |
+| --- | --- |
+| Configuration | `--config_file` reads a TOML file. `--gradient_accumulation_steps` sets microbatches per optimizer update. `--network_dropout` sets neuron dropout for ordinary LoRA. |
+| Timestep selection | `--min_timestep` and `--max_timestep` bound the draw on the 0–1000 scale. `--preserve_distribution_shape` uses rejection sampling where supported. `--show_timesteps console` or `image` previews the distribution and exits. |
+| Distribution | `--sigmoid_scale` scales sigmoid draws. `--logit_mean` and `--logit_std` parameterize normal draws for samplers such as `logsnr`. `--mode_scale` controls the shared mode distribution. These are sampling controls. H3's shifted-sigma loss weights are `sigma_sqrt` and `cosmap`. |
+| Learning rate | `--lr_scheduler` selects the schedule. `--lr_warmup_steps` and `--lr_decay_steps` take step counts or fractions. For compatible schedulers, `--lr_scheduler_num_cycles` controls restarts, `--lr_scheduler_power` the polynomial exponent, `--lr_scheduler_timescale` the inverse-square-root timescale and `--lr_scheduler_min_lr_ratio` the minimum LR fraction. |
+| Custom scheduler | `--lr_scheduler_type` names a scheduler class. `--lr_scheduler_args` passes its `key=value` arguments. |
+| CUDA | `--cuda_allow_tf32` allows TF32 on supported hardware. `--cuda_cudnn_benchmark` lets cuDNN benchmark algorithms. `--log_cuda_memory_every_n_steps N` logs synchronized step timing and peak memory, which can affect throughput. |
+| Compilation | `--compile_backend` and `--compile_mode` select the regional compiler and mode. `--compile_dynamic` controls dynamic shapes and `--compile_cache_size_limit` sets the graph cache limit. `--dynamo_backend`, `--dynamo_mode`, `--dynamo_fullgraph` and `--dynamo_dynamic` configure Accelerate's separate Dynamo integration. |
+| Distributed training | For modes that allow multiple processes, `--ddp_timeout` sets minutes, `--ddp_gradient_as_bucket_view` uses gradient bucket views and `--ddp_static_graph` assumes a fixed graph. Full fine-tuning requires one process. |
+| Logging | `--log_prefix` prefixes log directories. `--log_tracker_name` names the tracker and `--log_tracker_config` supplies its configuration. `--log_config` records training settings. `--wandb_run_name` names a W&B run. Prefer local authentication over putting `--wandb_api_key` in a shared command. |
+| Preview and validation | `--sample_prompts` supplies the prompt file. `--sample_at_first` requests an initial sample. `--sample_every_n_epochs` takes precedence over `--sample_every_n_steps`. `--validate_every_n_epochs` sets the epoch interval for validation. |
+| Files | `--save_precision` sets the export dtype. `--save_last_n_checkpoints` limits retained periodic checkpoints and matching states. `--training_comment` adds a note. `--no_metadata` limits metadata to the required fields. |
+| Model metadata | `--metadata_title`, `--metadata_author`, `--metadata_description`, `--metadata_license`, `--metadata_tags`, `--metadata_arch` and `--metadata_reso` describe the export. They do not change the model or training resolution. |
+| Hub uploads | `--huggingface_repo_id`, `--huggingface_repo_type`, `--huggingface_path_in_repo` and `--huggingface_repo_visibility` configure the destination. `--async_upload` uploads in the background. `--save_state_to_huggingface` includes training state. `--resume_from_huggingface` reads a remote `--resume` location. Keep `--huggingface_token` out of shared configs. |
+
+**Shared parser limits.** H3 training rejects `--split_attn` and `--sage_attn`. The H3 transformer does not
+implement `--xformers`. Use `--sdpa` or a supported FlashAttention backend. `--guidance_scale`,
+`--img_in_txt_in_offloading` and `--disable_numpy_memmap` are inherited settings for other architectures.
 
 ### Saving and resuming
 
@@ -1220,9 +1263,10 @@ Block swapping streams frozen weights from host memory. It is valid only while t
   --block_swap_ring_size 2
 ```
 
-`--use_pinned_memory_for_block_swap` enables direct asynchronous host-to-device transfers at the cost of locked host RAM; recommended on PCIe Gen5 hosts whenever the
-pinned buffers fit. On older links or low-RAM hosts, time a few steps with and without it and leave it disabled when pinned allocations stall or fail. `--block_swap_granularity layer` streams individual `Linear` layers through the same
-H2D-only ring and supports all 50 blocks, at the cost of more transfers; use the default `block` granularity when it fits. It
+With pinned block-level H2D-only swap, H3 splits weights automatically when this reduces allocation padding.
+See [Start FL2VA training](#start-fl2va-training) for host RAM estimates. If RAM is limited, omit `--use_pinned_memory_for_block_swap`.
+`--block_swap_granularity layer` streams individual Linear layers and supports all 50 blocks at the cost of more transfers. It
+
 cannot be combined with `--h3_convrot_int8` or `--int8_convrot_base`. Add
 `--gradient_checkpointing_cpu_offload` when sequence length would otherwise exceed VRAM, and set
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to reduce fragmentation (on torch builds that warn it is deprecated,
@@ -1252,9 +1296,8 @@ rejected here because it bypasses the ConvRot INT8 forward — and use `--block_
 device residency. Block-swap loading materializes CPU-master copies only for swapped blocks, so `--blocks_to_swap` affects both
 host and device residency.
 
-When pinned host memory is the binding constraint,
-`--h3_reusable_activation_offload --gradient_checkpointing_cpu_offload_dtype fp8_e4m3` halves the offloaded buffer, since
-an `fp8_e4m3` element is one byte against BF16's two.
+For CPU-offloaded checkpoint activations, `--h3_reusable_activation_offload --gradient_checkpointing_cpu_offload_dtype fp8_e4m3`
+uses one byte per converted element instead of two for BF16. Total RAM also depends on buffer capacity, scales and unconverted tensors.
 
 DataLoader tuning affects cache delivery, not transformer compute. Increase `--max_data_loader_n_workers` only when storage or
 CPU loading leaves the GPU idle; `--persistent_data_loader_workers` avoids restarting those workers each epoch, and
@@ -1399,7 +1442,7 @@ Every objective here is off unless its flag is given; a run that names none of t
 | `--h3_guidance_cfg_zero` | CFG-Zero* rescale of the null branch before the guidance form is applied: per sample and per modality, `alpha = <conditional, null> / (‖null‖² + 1e-8)` projects the null field onto the conditional one, so a null branch orthogonal to the conditional field collapses instead of being extrapolated away from. |
 | `--h3_base_preservation_loss_weight 0.02` | Starting value. Penalizes drift from the frozen base's prediction and anchors to whichever base is loaded, quantized or not. |
 | `--h3_base_preservation_probability 1.0` | Evaluate preservation on a synchronized random fraction of batches and scale active losses by `1 / probability`. `1` applies the objective every batch; `0.25` evaluates it on a quarter of them at four times the weight. |
-| `--h3_audio_preservation_loss_weight 0.0` | Data-free `[text | audio]` base-preservation MSE weight for image-only or silent LoRA training; `0` disables it. Runs one trainable and one frozen synthetic audio arm fused with the primary forward (or in a separate fused pass after rollout/fused-teacher steps). Incompatible with `--h3_reusable_activation_offload` and `--h3_sparse_teacher_eval_only`; combining with `--h3_fuse_frozen_teachers` or `--h3_rollout_supervision` under `--blocks_to_swap` requires `--block_swap_h2d_only`. |
+| `--h3_audio_preservation_loss_weight 0.0` | Data-free `[text \| audio]` base-preservation MSE weight for image-only or silent LoRA training; `0` disables it. Runs one trainable and one frozen synthetic audio arm fused with the primary forward (or in a separate fused pass after rollout/fused-teacher steps). Incompatible with `--h3_reusable_activation_offload` and `--h3_sparse_teacher_eval_only`; combining with `--h3_fuse_frozen_teachers` or `--h3_rollout_supervision` under `--blocks_to_swap` requires `--block_swap_h2d_only`. |
 | `--h3_audio_preservation_probability 1.0` | Evaluate the audio preservation arm on a synchronized random fraction of batches and scale active losses by `1 / probability`. |
 | `--h3_audio_preservation_frames 56` | Valid `17k+5` frame count sizing the synthetic audio window (`56` gives 93 audio latents). |
 | `--h3_guidance_null_anchor_weight 0.0` | Penalizes movement of the EMPTY-prompt prediction away from the frozen base's, weighted by this value, and leaves the prompted prediction free; unlike `--h3_base_preservation_loss_weight` it does not pull the prompted branch and so does not fight the data term directly. Details below. |
@@ -1510,7 +1553,6 @@ one frozen and one trainable transformer pass on active steps; the trainable DOP
 backpropagated before the ordinary pass
 so variable prompt lengths remain compatible with activation checkpointing and block swapping.
 
-
 **Two-teacher distillation.** See [Two-teacher distillation](#two-teacher-distillation) under [Training a guidance-distilled model](#training-a-guidance-distilled-model) for caching, snapshot-step, and two-command details.
 
 #### CREPA
@@ -1529,7 +1571,7 @@ accelerate launch minimax_h3_train_network.py ... \
 | `student_block` / `teacher_block` | `16` / `33` | Zero-based blocks; in `backbone` mode the student must precede the teacher, and both must be below the transformer's block count, checked when CREPA is installed. |
 | `dino_model` | `dinov2_vitb14` | `dinov2_vits14`, `dinov2_vitb14`, `dinov2_vitl14`, or `dinov2_vitg14`. Must match the cache. |
 | `weight` | `0.05` | Multiplier on the alignment objective. |
-| `tau` | `1.0` | Temporal distance temperature; offset `d` is weighted `exp(-|d| / tau)`. |
+| `tau` | `1.0` | Temporal distance temperature; offset `d` is weighted `exp(-abs(d) / tau)`. |
 | `neighbors` | `2` | Frames compared on each side, in addition to the same-frame target. |
 | `schedule` / `warmup_steps` / `max_steps` | `constant` / `0` / `0` | Weight schedule; `max_steps` required for `linear` and `cosine`. |
 | `normalize` | `true` | L2-normalize before alignment. |
@@ -1828,6 +1870,25 @@ BF16 transformer training with an INT8 text encoder and unpinned H2D block swap 
 transformer quantization and pinned-memory swapping have not been validated end to end in this path.
 Native scoring loads the full BF16 VA-Judger checkpoint onto one device. H3 block swapping does not offload the judge.
 
+#### VA-Judger controls
+
+The root `minimax_h3_train_va_judger.py` defaults to `--stage train` for an existing round.
+Use `--stage run` with `--reward_model` for repeated generation, scoring and training. `--stage generate`
+on the trainer creates a rollout round. The separate `minimax_h3_generate_va_judger.py` also scores it.
+`--validate_config` checks settings without loading models. `--log_level` sets verbosity.
+
+| Task | Options |
+| --- | --- |
+| Training | `--dtype bfloat16` is required. `--disable_token_refiner` excludes refiner adapters. `--save_every` sets the checkpoint interval in steps. |
+| Loss | `--video_loss_weight` and `--audio_loss_weight` weight the modalities. `--advantage_clip` bounds advantages, `--beta_mix` mixes current and previous predictions and `--kl_beta` weights the reference MSE. |
+| Scoring process | `--reward_python` selects the interpreter, `--reward_device` the judge device and `--reward_attn_implementation` the attention backend (`sdpa` or `eager`). |
+| Scoring limits | `--reward_max_frames` and `--reward_video_max_pixels` bound the video input. `--reward_pair_batch_size` sets pairs per batch and `--reward_max_new_tokens` limits generated tokens. |
+| Scoring generation | `--reward_do_sample` enables sampling (default). `--no-reward_do_sample` disables it. `--reward_seed`, `--reward_temperature`, `--reward_top_k` and `--reward_top_p` configure sampling. |
+
+For direct scoring, `minimax_h3_score_va_judger.py` takes `--round_manifest` and the unprefixed equivalents
+`--device`, `--attn_implementation`, `--max_frames`, `--video_max_pixels`, `--pair_batch_size`, `--max_new_tokens`,
+`--do_sample` or `--no-do_sample`, `--seed`, `--temperature`, `--top_k` and `--top_p`.
+
 ## Full-parameter BF16 training
 
 `minimax_h3_train.py` updates the entire transformer and writes a native MiniMax H3 BF16 checkpoint. It is separate from the
@@ -1837,8 +1898,7 @@ architectural option it accepts: it trains the rank-reduced AdaLN projections (~
 against a frozen timestep table and writes the checkpoint in the pruned layout, which loads like the released pruned
 checkpoints without the flag and cannot be reduced a second time.
 
-
-### Full-parameter BF16 speed stack chooser
+### Full-parameter BF16 options
 
 | Option / stack | What it changes | Requirements & key incompatibilities | When to pick |
 | --- | --- | --- | --- |
@@ -1869,8 +1929,7 @@ PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True PYTORCH_ALLOC_CONF=expandable_s
   --output_dir output/full --output_name h3_full
 ```
 
-With block swap, use the trainable ring: at `--blocks_to_swap 48` the ordinary backward-capable swap took about 3.5x the
-ring's step time (table below). Fall back to the ordinary swap only when the host cannot pin the swapped blocks.
+The trainable ring requires enough host RAM to pin the streamed weights. Otherwise use ordinary backward-capable swap.
 
 For dense training, `--save_state` writes a standalone `*-state` directory containing the full transformer, optimizer,
 scheduler, RNG and training position. Budget disk space for a full model in each retained state, in addition to the ordinary
@@ -1909,7 +1968,6 @@ manual-learning-rate Adafactor arguments; if you replace `--optimizer_args`, inc
 | `--no_mem_eff_save` | Write checkpoints with the ordinary safetensors writer instead of the streaming one; needs the whole checkpoint contiguous in host memory. |
 | `--skip_final_save` | Skip the automatic final model checkpoint and final training state on completion or dashboard stop, including with `--save_state` or `--save_state_on_train_end`. Off by default. Step/epoch checkpoints and manual save requests still save; an explicit save-and-stop request overrides this flag. Pending background saves finish before exit. |
 
-
 ### Full-FT constraints and incompatibilities
 
 - **`--h3_quartet2_ffn`:** BF16 full fine-tuning only (`--mixed_precision bf16 --full_bf16`; rejects `--full_fp16` and LoRA/adapter weights). Incompatible with `--fp8_base`, `--h3_fp8_scaled_mm`, `--int8_convrot_base`, `--h3_convrot_int8`, `--h3_int8_attention`, `--compile_fullgraph`, `--h3_swiglu_chunk_rows`, `--h3_checkpoint_keep mlp`, `--h3_freeze_blocks`, and `--h3_freeze_params` patterns matching any main-block `fc1` or `fc2` weight.
@@ -1942,25 +2000,22 @@ Measured on one H100 80 GB (batch 1, 39 frames, 640x640 buckets, T2VA captions, 
 | 48 (maximum) | trainable ring, ring size 2 | 3.7 s | 8.5 GiB | 10.4 GiB |
 | 48 | ordinary backward-capable swap | 9-10 s | 8.5 GiB | 10.5 GiB |
 
-The transformer keeps two of its 50 blocks resident, so `--blocks_to_swap` is capped at 48. Each swapped block frees about
-1 GiB. The ring at 48 costs about 40% more step time than at 8; the ordinary swap at 48 costs about 3.5x.
+Full fine-tuning keeps at least two of the 50 blocks resident, so `--blocks_to_swap` is capped at 48.
+In this example, ordinary swap at 48 took about 2.4–2.7 times as long per step as the ring at 48.
 
 Dense training currently supports one process/GPU. For Ref2VA, use the Ref2VA BF16 checkpoint, a `ref2va`
 conditioning cache plus reference latents, and `--h3_training_mode ref2va`.
 
 ## Training a guidance-distilled model
 
-The released H3 checkpoints are guidance-distilled: one prompted forward returns what an undistilled model returns
-with classifier-free guidance, the empty-prompt prediction plus a scale times the prompted-minus-empty difference.
-The flow-matching loss does not know this. Its minimum is the un-amplified prediction, so plain fine-tuning removes
-the amplification: the loss goes down, prompt adherence, contrast and detail go with it.
+The released H3 checkpoints use guidance distillation. Plain flow matching can change the difference between
+prompted and empty-prompt predictions. Compare held-out loss and samples with the same prompts, seeds and geometry.
 
-For FL2VA, train over a frozen training adapter as described below. The other objectives and recipes in this section
-remain experimental; validate them against an adapter-trained baseline on the target checkpoint and dataset.
+For FL2VA, a frozen training adapter is one option. Evaluate experimental objectives against the same baseline.
 
 Terms. The *field* is the prompted prediction minus the empty-prompt prediction, the quantity the amplification
 scales. *Field length* is its norm, *field direction* its orientation. The *null branch* is the empty-prompt
-prediction. Costs are step-time ratios, approximate.
+prediction.
 
 ### Recommended: training adapter
 
@@ -2031,14 +2086,8 @@ time. It cannot disable the adapter for previews, and the field and rollout prob
 
 #### Plain LoRA
 
-The unmodified flow-matching loss. Nothing references the frozen checkpoint. The field length drops to a fraction
-of the checkpoint's within a few hundred steps.
-
-- **Applies to:** FL2VA and Ref2VA.
-- **Advantages:** cheapest; fastest concept acquisition. A baseline, not a deliverable.
-- **Disadvantages:** removes the amplification. Visible artifacts (soft, low-contrast, incoherent frames) at every
-  prompt, the training resolution and length included. Cost **1x**, the reference for the ratios below.
-- **Flags:** none.
+Plain LoRA uses the ordinary flow-matching objective on either checkpoint. It adds no guidance or preservation loss.
+Use it as a baseline for both training cost and held-out samples.
 
 The [DiffSynth-Studio training adapter](https://huggingface.co/DiffSynth-Studio/MiniMax-H3-TrainingAdapter)
 is another adapter option; verify its checkpoint and task compatibility before use.
@@ -2082,9 +2131,8 @@ Each step also evaluates the model with the empty prompt. The target is the empt
 offset from it to the data velocity. The empty-prompt prediction is the student's own and moves during training.
 
 - **Applies to:** both checkpoints, same flags.
-- **Advantages:** one extra forward; no second dataset; keeps a useful part of the field length.
-- **Disadvantages:** the reference point moves with the student, so the field can shorten or rotate while the loss
-  is satisfied. S must be measured per checkpoint. Cost **1.4x to 1.6x**.
+- The extra empty-prompt forward uses the current student. Its prediction can change as training progresses.
+
 - **Flags:** `--h3_guidance_distillation_scale S`, `--h3_guidance_loss_form contrastive`; optionally
   `--h3_guidance_loss_schedule {sigma,constant}`, `--h3_guidance_distillation_probability`,
   `--h3_guidance_audio_scale`, `--h3_guidance_cfg_zero`, `--h3_guidance_scale_range`. Needs a text cache built with
@@ -2096,16 +2144,12 @@ The contrastive target with a fixed reference point. The empty-prompt prediction
 the target is normalised against it, and an anchor term holds the student's empty-prompt prediction at the frozen
 one.
 
-- **Applies to:** both checkpoints, same flags. Anchor weight 1.0 with a reference condition (Ref2VA); 0.5 with a
-  trigger word under the sigma gates (FL2VA).
-- **Advantages:** holds the field at a fixed reference point for the cost of one term. The anchor gradient is nearly
-  orthogonal to the data gradient. What the adapter learns stays conditional on the prompt.
-- **Disadvantages:** with a weak condition (one trigger word) the anchor also suppresses the concept unless it is
-  limited to high sigma: without the sigma gates anchor 1.0 learns no concept and anchor 0.3 learns it partially; with
-  the gates at 0.9 the concept is weaker than H-OPSD's but close. Cost about **1.8x** on its own, less with the gates.
+- **Applies to** both checkpoint families. The anchor penalizes changes to the empty-prompt branch. Choose its weight
+  by comparing held-out samples with and without the trigger.
+
 - **Flags:** `--h3_guidance_loss_form normalized`, `--h3_guidance_null_source frozen`,
   `--h3_guidance_null_anchor_weight W`; on FL2VA `--h3_guidance_null_anchor_sigma_min 0.9` and
-  `--h3_rollout_field_floor_sigma_min 0.9` (anchor and floor only where the field lives); optionally
+  `--h3_rollout_field_floor_sigma_min 0.9` gate the anchor and rollout floor at high sigma. Other options include
   `--h3_guidance_null_anchor_weight_end` (linear ramp of the weight over training),
   `--h3_guidance_null_anchor_probability`, `--h3_guidance_loss_schedule constant`,
   `--h3_caption_dropout_rate 0` (dropout trains the branch the anchor holds), `--h3_fuse_frozen_teachers` (only with
@@ -2182,20 +2226,12 @@ checkpoint given information the student does not receive: the clip's reference 
 This is the on-policy objective of D-OPSD. It runs on the fraction of steps set by `--h3_rollout_probability`; the other
 steps run the plain data loss, or the guidance target when one is configured.
 
-- **Hybrid D-OPSD (H-OPSD):** rollout supervision on half the steps, the contrastive target on the other half.
-  Learns a concept at the base model's output quality. The concept is unconditional: it also appears on prompts
-  without the trigger word.
-- **Applies to:** both checkpoints; the privilege differs. Ref2VA: `--h3_rollout_teacher_privilege reference`, the
-  teacher gets more references than the student (frames of the target itself). The teacher forward runs over the
-  reference rows, so rollout steps 2 and window 1 keep the cost down. FL2VA: `keyframe`, the teacher gets the clip's
-  first and last frames, the student trains text-only (`t2va` cache); rollout steps 4 and window 2 are affordable.
-  `caption` is a privilege only when the teacher caption carries information the student's does not.
-- **Advantages:** supervises the states the sampler visits; corrects field direction; the teacher is the same
-  checkpoint.
-- **Disadvantages:** a second cached dataset for the teacher. The teacher must receive information the student does
-  not; the trainer rejects a teacher whose conditioning the student also has. The teacher predicts with less
-  amplification than the checkpoint, so the field still shortens unless the floor is added. Cost **1.9x** on FL2VA,
-  **5x to 7x** on Ref2VA, where the teacher input includes reference frames.
+- **Hybrid D-OPSD (H-OPSD)** combines rollout supervision with contrastive guidance on the remaining steps.
+- Ref2VA can give the teacher extra reference frames with `--h3_rollout_teacher_privilege reference`.
+  FL2VA can use `keyframe` with first and last frames for the teacher and a text-only `t2va` student.
+  With `caption`, provide details missing from the student caption.
+- Prepare a separate teacher cache. Longer rollouts and additional reference tokens increase compute.
+
 - **Flags:** `--h3_rollout_supervision`, `--h3_rollout_teacher_config teacher.toml`,
   `--h3_rollout_teacher_privilege {auto,reference,keyframe,caption,qwen}`, `--h3_rollout_probability` (0.5),
   `--h3_rollout_steps` (2), `--h3_rollout_window` (1), `--h3_rollout_fused_teacher` (all frozen arms in one pass;
@@ -2269,41 +2305,26 @@ not act on the direction; `teacher` floors the projection onto the teacher's fie
 is measured against the frozen empty branch, so it goes together with the null anchor.
 
 - **Applies to:** both checkpoints, same flags.
-- **Advantages:** restores the length the rollout teacher removes; no extra forward under the fused teacher.
-- **Disadvantages:** the weight matters: 0.3 works, 1.0 prevents learning. Without the anchor it produces artifacts.
-  It raises `val/rollout/field` directly, so judge it by `val/rollout/field_cos`, `val/drift/prompted_rel` and
-  renders. An upper bound on the same ratio (`--h3_rollout_field_cap`) is not recommended.
+- Compare `val/rollout/field_cos`, `val/drift/prompted_rel` and renders alongside the length ratio.
+  `--h3_rollout_field_cap` adds an upper bound on the ratio. Set it above 1 with a positive floor, or use 0 to disable it.
+
 - **Flags:** `--h3_rollout_field_floor 0.3` (requires `--h3_rollout_supervision` and a text cache with
   `--cache_guidance_empty`; without a null anchor the trainer warns that the floor bounds the prompted branch only); optionally
   `--h3_rollout_field_floor_sigma_max`, `--h3_rollout_field_floor_sigma_min`, `--h3_rollout_field_floor_direction {self,teacher}`.
-- **Direction-only teacher:** `--h3_rollout_teacher_magnitude_weight 0` makes the rollout term match the teacher's
-  field direction only and leaves the length to the floor, so the two terms stop opposing each other. With a
-  reference-privileged teacher (Ref2VA) it keeps a longer field at the same direction; part of that recipe. With a
-  keyframe teacher and a trigger word (FL2VA) it suppresses the concept: the teacher's direction is the base's, and
-  following it alone leaves nothing to learn. Do not use it there. Upstream musubi-tuner applies the same split to
-  its off-policy teacher-matching loss.
+- `--h3_rollout_teacher_magnitude_weight 0` matches only the teacher's field direction. The default `1`
+  also matches its magnitude. Values below 1 require a positive `--h3_rollout_field_floor`.
 
 #### NAFP: Null-Anchored Field Preservation
 
-The frozen-null target with the anchor, rollout supervision against a privileged teacher, and the length floor,
-together. The anchor fixes the reference point, the teacher sets the direction, the floor holds the length.
-
-- **Applies to:** both checkpoints. Ref2VA: reference privilege, anchor 1.0, direction-only teacher. FL2VA: keyframe
-  privilege, anchor 0.5 with the anchor and the floor gated to shifted sigma 0.9 and above.
-- **Advantages:** the only recipe that constrains length, direction and the null branch at once. Keeps a longer
-  field than rollout supervision alone at the same output quality. What it learns stays conditional on the prompt.
-- **Disadvantages:** the highest cost, three to four forwards per step: about **2.2x** on FL2VA, **3.5x to 4x** on
-  Ref2VA. The anchor limits how much of an unconditional change (a rendering style) can be learned: with a trigger
-  word the concept stays weaker than H-OPSD's even under the sigma gates, and without the gates anchor 0.3 gives a
-  partial concept and anchor 1.0 none. Reference conditioning takes anchor 1.0 at every sigma.
-- **Flags:** the union of the three sections above; example configurations are under *Experimental recipe examples*.
+Combine the frozen-null objective and anchor with privileged rollout supervision and a field length floor.
+The [examples](#experimental-recipe-examples) use reference conditioning for Ref2VA and keyframes for FL2VA.
+Adjust the anchor and floor separately and check samples both with and without the trigger.
 
 #### Two-teacher distillation
 
-The adapter is fitted to two frozen targets at the same noisy state instead of to the data: a concept teacher
-under the trigger, and the untouched base under the trigger-free version of the same caption. The clips supply the
-states, not the targets. The teacher is a second frozen LoRA on the same transformer, live only on its own forward;
-it is never merged, never optimized, and never written to a checkpoint.
+At the same noisy state, the triggered caption uses a frozen concept adapter as teacher and the trigger-free
+caption uses the base model. The teacher runs separately from the student. `--h3_two_teacher_data_weight`
+controls the contribution of the ordinary data objective.
 
 Two forms. Two commands, with a teacher trained beforehand:
 
@@ -2320,14 +2341,9 @@ One command, with `--h3_two_teacher_snapshot_step N` in place of `--h3_two_teach
 concept up to step `N`, freezes the adapter as the teacher, and distils for the rest of the run. The student keeps
 its weights across the switch. The teacher is written to `<output_dir>/<output_name>-teacher-step<N>.safetensors`.
 
-- **Applies to:** the T2VA/FL2VA family, any concept an adapter can carry. Rejected for Ref2VA and with
-  `--h3_adapter_prompt_only`.
-- **Advantages:** the trigger-free prediction stays at the base's. No teacher dataset and no rollout: only the
-  trigger-free text cache. About **1.6x** a plain step.
-- **Disadvantages and limits:** needs a teacher (two phases, via two commands or `--h3_two_teacher_snapshot_step`).
-  The concept is bounded by the teacher's and lands below it; states from a corpus unrelated to the concept transfer it
-  weakly. Trigger-free behaviour on captions outside the training corpus, and the equivalence of
-  `--h3_two_teacher_snapshot_step` to the two-command form, are not established.
+- Use with T2VA/FL2VA. Ref2VA and `--h3_adapter_prompt_only` are unsupported.
+- Compare held-out prompts with and without the trigger to check whether the concept appears unintentionally.
+
 - **Requirements:**
   - Text cached with `--h3_dop_trigger` and `--h3_dop_caption_mode bare`, the same values passed to training; cache identity is checked before the first step.
   - `--h3_two_teacher_weights` and `--h3_two_teacher_snapshot_step` are mutually exclusive; one is required.
@@ -2340,17 +2356,16 @@ its weights across the switch. The teacher is written to `<output_dir>/<output_n
 
 #### Stability controls
 
-Optional additions to any recipe above, either checkpoint.
+Check the prerequisites for each control before combining objectives.
 
 - `--h3_adapter_ema_decay 0.999` keeps an EMA of the adapter, saved beside each checkpoint as
-  `<name>-ema-step<N>.safetensors`; `--h3_validate_ema` validates the EMA instead of the live weights. Free.
+  `<name>-ema-step<N>.safetensors`. `--h3_validate_ema` evaluates the EMA weights.
 - `--h3_adapter_prompt_only` runs every empty-prompt forward with the adapter disabled, so the student's empty branch is
   the frozen one by construction and the anchor's forwards are saved. Rejected together with either null anchor weight
-  and with `--h3_caption_dropout_rate` above 0. Weaker than the anchor: the shared weights still drift.
-- `--h3_guidance_scale_sigma_max 0.9` disables the target amplification above that sigma, where the implied scale is
-  very large and the data is close to noise. Better validation fit; combine with the floor.
-- `--h3_measured_variance_weighting curve.json` weights samples by a measured dispersion curve. Degrades field
-  direction; not recommended.
+  and with `--h3_caption_dropout_rate` above 0.
+- `--h3_guidance_scale_sigma_max 0.9` disables the target amplification above that sigma.
+- `--h3_measured_variance_weighting curve.json` weights samples by a measured dispersion curve.
+
 - `--h3_validation_multipliers 0.75,1.25` repeats the data-state validation at each listed LoRA multiplier and reports
   `val/m<multiplier>/velocity_err_rel`, `field`, `field_cos` and `drift/prompted_rel`. One extra pass per multiplier; the
   rollout probe is not repeated. LoRA runs only.
@@ -2363,66 +2378,50 @@ Optional additions to any recipe above, either checkpoint.
 
 ### Metrics
 
-The training loss does not show the loss of amplification. Three validation metrics do. They are computed on the
-held-out set every `--validate_every_n_steps`, without rendering:
+Use `--validation_dataset_config` with a validation interval. Enable `--h3_validation_field_probe` for noised
+data states and `--h3_validation_rollout_probe N` for states reached during sampling. Compare the same set of clips
+and sigma bins across checkpoints. A velocity error ratio below 1 means lower error than the base on those targets.
+Field length alone does not measure alignment, so check the cosine too.
 
-- `val/drift/prompted_rel`: how far the prompted prediction moved from the base model's, relative to the base's
-  field length. The empty-prompt branch cancels out, so no preservation term can inflate it. The value at which
-  artifacts appear is dataset dependent; 0.8 is a starting point for the threshold, and around 1 and above the output
-  shows artifacts. Between the two it also depends on the recipe: an anchored adapter can reach artifacts at a lower
-  value than an unanchored one. Calibrate the threshold on renders of the first run.
-- `val/rollout/field` and `val/rollout/field_cos`: field length and direction at the states the adapted model's own
-  sampler reaches. A plain LoRA drops the length to about a third of the base's within a few hundred steps. The
-  floor raises the length directly; judge it by the cosine.
-- `val/velocity_err_rel`: the adapted model's prediction error over the base model's on the same targets. Below 1
-  means the adapter learned something. It is the counterweight to the two metrics above, which an adapter that
-  barely changed would pass.
+| Metric | Enabled by | Meaning |
+| --- | --- | --- |
+| `loss/video`, `loss/audio` | always | Training loss per modality under the active objective. |
+| `loss/video/bin{k}` | `--h3_train_sigma_bins` | Video loss by sigma bin (cuts 0.5 / 0.8 / 0.9). |
+| `loss/rollout_video` | rollout | Teacher term at the rollout states (direction part when the split is on). |
+| `loss/rollout_field_floor`, `h3/rollout_field_ratio` | floor | Floor penalty; student field length over the base's at rollout states. |
+| `loss/rollout_teacher_magnitude`, `h3/rollout_teacher_length_ratio` | magnitude weight below 1 | Length gap to the teacher; student over teacher field length. |
+| `h3/rollout_active`, `h3/rollout_stop_sigma` | rollout | Whether the step used the rollout objective; the stop sigma of the prefix. |
+| `h3/rollout_teacher_cos_base`, `h3/rollout_teacher_vs_base` | floor | How much the privileged teacher differs from the base at the rollout states. |
+| `h3/null_anchor_weight` | anchor ramp | The anchor weight at this step. |
+| `h3/grad/<term>_norm`, `h3/grad/cos_<a>_<b>` | `--h3_term_grad_every` | Per-term gradient norms and pairwise cosines. |
+| `h3/adapter/delta_norm`, `h3/adapter/ema_rel_dist` | `--h3_adapter_stats_every` | Norm of the adapter delta; distance of the live weights from the EMA. |
+| `val/loss` | validation | Held-out loss. |
+| `val/field`, `val/field_cos`, `val/field_dist` | field probe | Field length over the base's, cosine to the base's field, and a combined distance, at noised data states. |
+| `val/velocity_err_rel` | field probe | Adapted error over the base's error on the same target. |
+| `val/drift/prompted_rel` | field probe | Distance of the prompted prediction from the base's, relative to the base's field length. |
+| `val/drift/empty` | field probe | Distance of the empty-prompt prediction from the base's. |
+| `val/base/empty_rms`, `val/base/prompted_rms`, `val/base/field_rel`, `val/base/cos_prompted_empty` (+ `/bin{k}`) | field probe | The frozen base alone: RMS of its empty-prompt and prompted predictions, field length over the prompted RMS, and the cosine between the two. A check of the reference every anchor and field metric uses. |
+| `val/trigger/drift_gain`, `val/trigger/err_gain` | bare dataset config | Prompted drift with the trigger minus without; fit improvement with the trigger minus without. |
+| `val/trigger/leak_share`, `val/trigger/leak_cos` (+ `/bin{k}`) | bare dataset config | The adapter's move on the bare caption projected onto its move with the trigger at the same item and state: the share of the trigger's update the bare prompt received, and the cosine between the two moves. Pairs only items at the same position in both sets; `val/trigger/leak_pairs` counts the paired item-and-sigma-bin states. |
+| `val/trigger/drift_gain/bin{k}`, `val/trigger/drift_bare`, `val/trigger/err_rel_bare`, `val/trigger/pairs` | bare dataset config | The same per sigma bin; the bare-caption values; the number of paired items. |
+| `val/rollout/field`, `val/rollout/field_cos` | rollout probe | Field length and direction at the states the adapted sampler reaches. |
+| `val/rollout/x0_err`, `/step{i}` | rollout probe | Clean-clip error along the adapted model's own sampling trajectory; growth with `i` means compounding error. |
+| `loss/guidance_null_anchor`, `loss/rollout_null_anchor` | anchor weights above 0 | Data-state and rollout-state null anchor terms. |
+| `loss/base_preservation`, `loss/dop` | `--h3_base_preservation_loss_weight`, `--h3_dop_loss_weight` | Base-preservation and Differential Output Preservation terms. |
+| `loss/audio_preservation` | `--h3_audio_preservation_loss_weight` | Scaled audio base-preservation MSE (`h3/audio_preservation_active` marks active steps). |
+| `loss/cfg_consistency`, `loss/cfg_consistency_video`, `loss/cfg_consistency_audio` | `--h3_cfg_consistency_weight` | Mean squared error after dividing the guided prediction error by the guidance scale, before weighting by `W / P`. |
+| `val/field_if_null_pinned` | field probe | Field length the adapter would have if its empty branch were held at the base's. |
+| `h3/sigma_video`, `h3/sigma_audio` | always | Mean shifted sigma of the step's draw per modality. |
+| `h3/*_active`, `h3/caption_dropped`, `h3/no_active_target` | the corresponding flag | 1.0 on steps where that path fired (guidance branch, base preservation, DOP, null anchor, rollout, caption or control dropout); `no_active_target` flags a step with nothing to supervise. |
+| `*_std` | `--h3_validation_std` | Per-clip standard deviation of the pooled metric. |
 
-Training metrics are enabled by the flags listed. Everything under `val/` needs `--validation_dataset_config`; the
-field metrics need `--h3_validation_field_probe` or `--h3_validation_rollout_probe`.
-
-| Metric | Enabled by | Meaning | Expected |
-| --- | --- | --- | --- |
-| `loss/video`, `loss/audio` | always | Training loss per modality under the active objective. | decreasing |
-| `loss/video/bin{k}` | `--h3_train_sigma_bins` | Video loss by sigma bin (cuts 0.5 / 0.8 / 0.9). | top bin noisier |
-| `loss/rollout_video` | rollout | Teacher term at the rollout states (direction part when the split is on). | decreasing |
-| `loss/rollout_field_floor`, `h3/rollout_field_ratio` | floor | Floor penalty; student field length over the base's at rollout states. | ratio near 1 |
-| `loss/rollout_teacher_magnitude`, `h3/rollout_teacher_length_ratio` | magnitude weight below 1 | Length gap to the teacher; student over teacher field length. | — |
-| `h3/rollout_active`, `h3/rollout_stop_sigma` | rollout | Whether the step used the rollout objective; the stop sigma of the prefix. | mean of the first equals the probability |
-| `h3/rollout_teacher_cos_base`, `h3/rollout_teacher_vs_base` | floor | How much the privileged teacher differs from the base at the rollout states. | below 1; 1 means the teacher adds nothing |
-| `h3/null_anchor_weight` | anchor ramp | The anchor weight at this step. | follows the ramp |
-| `h3/grad/<term>_norm`, `h3/grad/cos_<a>_<b>` | `--h3_term_grad_every` | Per-term gradient norms and pairwise cosines. | anchor cosine near 0; floor cosine negative |
-| `h3/adapter/delta_norm`, `h3/adapter/ema_rel_dist` | `--h3_adapter_stats_every` | Norm of the adapter delta; distance of the live weights from the EMA. | delta increasing; distance below 0.3 |
-| `val/loss` | validation | Held-out loss. | decreasing |
-| `val/field`, `val/field_cos`, `val/field_dist` | field probe | Field length over the base's, cosine to the base's field, and a combined distance, at noised data states. | length near 1, cosine near 1, distance near 0 |
-| `val/velocity_err_rel` | field probe | Adapted error over the base's error on the same target. | below 1 |
-| `val/drift/prompted_rel` | field probe | Distance of the prompted prediction from the base's, relative to the base's field length. | below a dataset-dependent threshold (0.8 as a starting point); near 1 means collapse |
-| `val/drift/empty` | field probe | Distance of the empty-prompt prediction from the base's. | near 0 with an anchor |
-| `val/base/empty_rms`, `val/base/prompted_rms`, `val/base/field_rel`, `val/base/cos_prompted_empty` (+ `/bin{k}`) | field probe | The frozen base alone: RMS of its empty-prompt and prompted predictions, field length over the prompted RMS, and the cosine between the two. A check of the reference every anchor and field metric uses. | constant over a run; empty RMS comparable to prompted RMS, cosine well below 1 |
-| `val/trigger/drift_gain`, `val/trigger/err_gain` | bare dataset config | Prompted drift with the trigger minus without; fit improvement with the trigger minus without. | above 0 when the concept is conditional; zero or negative when the change is unconditional |
-| `val/trigger/leak_share`, `val/trigger/leak_cos` (+ `/bin{k}`) | bare dataset config | The adapter's move on the bare caption projected onto its move with the trigger at the same item and state: the share of the trigger's update the bare prompt received, and the cosine between the two moves. Pairs only items at the same position in both sets; `val/trigger/leak_pairs` counts the paired item-and-sigma-bin states. | share near 0 for a conditional concept; near 1 when the same update lands on every prompt |
-| `val/trigger/drift_gain/bin{k}`, `val/trigger/drift_bare`, `val/trigger/err_rel_bare`, `val/trigger/pairs` | bare dataset config | The same per sigma bin; the bare-caption values; the number of paired items. | — |
-| `val/rollout/field`, `val/rollout/field_cos` | rollout probe | Field length and direction at the states the adapted sampler reaches. | length above 0.5, cosine near 1; do not judge the floor by the length alone |
-| `val/rollout/x0_err`, `/step{i}` | rollout probe | Clean-clip error along the adapted model's own sampling trajectory; growth with `i` means compounding error. | flat |
-| `loss/guidance_null_anchor`, `loss/rollout_null_anchor` | anchor weights above 0 | Data-state and rollout-state null anchor terms. | small, stable |
-| `loss/base_preservation`, `loss/dop` | `--h3_base_preservation_loss_weight`, `--h3_dop_loss_weight` | Base-preservation and Differential Output Preservation terms. | — |
-| `loss/audio_preservation` | `--h3_audio_preservation_loss_weight` | Scaled audio base-preservation MSE (`h3/audio_preservation_active` marks active steps). | near 0 initially; small |
-| `loss/cfg_consistency`, `loss/cfg_consistency_video`, `loss/cfg_consistency_audio` | `--h3_cfg_consistency_weight` | Mean squared error after dividing the guided prediction error by the guidance scale, before weighting by `W / P`. | Compare active batches using `h3/cfg_consistency_active`. |
-| `val/field_if_null_pinned` | field probe | Field length the adapter would have if its empty branch were held at the base's. | diagnostic only |
-| `h3/sigma_video`, `h3/sigma_audio` | always | Mean shifted sigma of the step's draw per modality. | matches the schedule |
-| `h3/*_active`, `h3/caption_dropped`, `h3/no_active_target` | the corresponding flag | 1.0 on steps where that path fired (guidance branch, base preservation, DOP, null anchor, rollout, caption or control dropout); `no_active_target` flags a step with nothing to supervise. | means track the configured probabilities; `no_active_target` never |
-| `*_std` | `--h3_validation_std` | Per-clip standard deviation of the pooled metric. | — |
-
-Checkpoint selection: take the step at which `val/drift/prompted_rel` is still below the threshold and
-`val/rollout/field_cos` is still high while `val/velocity_err_rel` has stopped improving, then confirm on renders at
-the geometry you generate at. Training past that point adds memorisation of the training clips, not concept quality.
-The number of steps this takes depends on the dataset: with few clips it comes in a few hundred steps.
+Compare validation metrics with renders at the intended resolution and length. There is no universal
+drift threshold for visible artifacts.
 
 ### Experimental recipe examples
 
-Weights, thresholds and step counts below are starting points; they depend on the dataset. Validate every 250 steps
-and pick the checkpoint by the rule in *Metrics*. Hardware flags (block swap, attention backend, precision) are left
-out.
+These fragments supplement a working training command. Use a held-out dataset and the required empty-prompt
+and teacher caches. Weights, thresholds and step counts are examples.
 
 Common flags:
 
@@ -2433,10 +2432,7 @@ Common flags:
 --save_every_n_steps 250 --h3_validation_field_probe --h3_validation_rollout_probe 4
 ```
 
-**Ref2VA: NAFP, direction-only teacher.** 3.5x to 4x a plain step. Converges in fewer steps than a plain LoRA;
-later checkpoints lose field direction without improving the fit. `--h3_rollout_teacher_magnitude_weight 0` keeps
-a longer field. `--h3_guidance_null_anchor_probability` below 1 saves step time but weakens the concept; keep it
-at 1.
+**Ref2VA with a direction-only reference teacher (NAFP)**
 
 ```shell
 --dit minimax_h3_ref2va_bf16.safetensors --h3_training_mode ref2va --reference_image_short_edge 384 \
@@ -2447,8 +2443,7 @@ at 1.
 --h3_rollout_field_floor 0.3 --h3_rollout_teacher_magnitude_weight 0
 ```
 
-Cheaper: H-OPSD with the same teacher, about 3x a plain step. Same output quality, weaker concept, less complete
-transformation of the subject, unconditional.
+**Ref2VA with contrastive guidance and the same teacher (H-OPSD)**
 
 ```shell
 --dit minimax_h3_ref2va_bf16.safetensors --h3_training_mode ref2va --reference_image_short_edge 384 \
@@ -2457,9 +2452,9 @@ transformation of the subject, unconditional.
 --h3_guidance_distillation_scale 3.5 --h3_guidance_loss_form contrastive
 ```
 
-**FL2VA, concept (e.g. a style) on every prompt: H-OPSD.** About 2x a plain step. Full concept, base output
-quality, shorter field; the concept also shows up on prompts without the trigger. Teacher config: keyframe task
-(`--task fl2va` text cache). Student: text only (`t2va`).
+**FL2VA with keyframe supervision (H-OPSD)**
+
+Cache the teacher with `--task fl2va` and the student with `--task t2va`.
 
 ```shell
 --dit minimax_h3_fl2va_bf16.safetensors \
@@ -2468,14 +2463,11 @@ quality, shorter field; the concept also shows up on prompts without the trigger
 --h3_guidance_distillation_scale 3.5 --h3_guidance_loss_form contrastive
 ```
 
-Cheaper: drop the two `--h3_guidance_*` flags (pure D-OPSD), about 1.7x a plain step. Same fit, drift, field and
-conditionality; slightly weaker concept.
+For rollout supervision without contrastive guidance, omit `--h3_guidance_distillation_scale` and `--h3_guidance_loss_form`.
 
-**FL2VA, concept (e.g. a style or an identity) behind a trigger word: NAFP, anchor 0.5, sigma-gated.** About
-1.9x a plain step. Weaker concept than H-OPSD, base output quality, field preserved, no concept on prompts without
-the trigger. The two `*_sigma_min` flags apply the null anchor and the field floor only at shifted video sigma 0.9
-and above, where the guidance field lives. Stop when the concept has settled: later checkpoints add memorisation
-and artifacts. Keep the LoRA multiplier at 1 at inference.
+**FL2VA with a trigger and high-sigma gates (NAFP)**
+
+The two `*_sigma_min` options apply the anchor and field floor at shifted video sigma 0.9 and above.
 
 ```shell
 --dit minimax_h3_fl2va_bf16.safetensors \
@@ -2487,26 +2479,9 @@ and artifacts. Keep the LoRA multiplier at 1 at inference.
 --h3_guidance_null_anchor_sigma_min 0.9 --h3_rollout_field_floor_sigma_min 0.9
 ```
 
-Variations.
+**FL2VA with two-teacher distillation**
 
-- Anchor weight: 0.3 gives the same concept with less conditionality and more drift; 1.0 is cleaner but the concept
-  weakens toward the base's own look.
-- Gate threshold: 0.8 sits between the gated and ungated recipes; 0.93 and above pushes `val/drift/prompted_rel`
-  past 0.9 and produces artifacts. Gating the anchor alone (floor at every sigma) keeps the concept and raises
-  drift.
-- Without the two `*_sigma_min` flags (anchor 0.3): 2.2x a plain step, the same fit, drift and conditionality,
-  weaker concept.
-- `--h3_guidance_scale_sigma_max 0.9`: better fit, shorter field, half the conditional gain; part of the concept
-  appears on prompts without the trigger.
-- `--h3_rollout_steps 4 --h3_rollout_window 2`: 3x a plain step, no metric changes.
-- Do not use the sigma gates on Ref2VA: they reduce transformation quality there. The Ref2VA recipe above keeps the
-  anchor at every sigma.
-
-**FL2VA, a concept behind a trigger word: two-teacher distillation.** About 1.6x a plain step for the
-distillation phase. Keeps the teacher's concept with the trigger-free prediction at the base's.
-
-The teacher is any adapter with a clean concept on this checkpoint, including the unconditional H-OPSD recipe
-above. Cache the trigger-free presentation, then distil:
+Start with a compatible teacher adapter and cache the trigger-free caption.
 
 ```shell
 python minimax_h3_cache_text_encoder_outputs.py ... \
@@ -2530,13 +2505,8 @@ accelerate launch minimax_h3_train_network.py ... \
   --h3_two_teacher_loss_weight 1.0 --h3_two_teacher_bare_weight 1.0 --h3_two_teacher_data_weight 0.25
 ```
 
-Set the boundary where the concept stops improving. Steps after it change the routing, not the concept. Too low
-caps the result at a weaker teacher; recover by rerunning the distillation as two commands against
-`<output_dir>/<output_name>-teacher-step<N>.safetensors` or any acquisition checkpoint.
-
-Variations. `--h3_two_teacher_bare_weight` above `1.0` lowers the leak further and costs concept strength.
-`--h3_two_teacher_data_weight 0.0` trains on the two teachers alone, at the same cleanliness and slightly less
-concept. Train the states on the concept's own corpus.
+Select the snapshot step using held-out samples. To repeat distillation separately, pass the saved
+`<output_dir>/<output_name>-teacher-step<N>.safetensors` to `--h3_two_teacher_weights`.
 
 ## One-frame images and ordered FL2VA controls
 

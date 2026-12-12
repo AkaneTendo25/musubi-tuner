@@ -387,7 +387,7 @@ Note: Testing for quantization other than E4M3/block-wise is limited, so please 
 
 The current implementation supports three quantization modes:
 
-- **Block-wise quantization (default)**: Divides weight matrices into blocks of configurable size (default: 64) and calculates separate scale factors for each block. Provides the best precision but requires more memory for scale storage.
+- **Block-wise quantization (default)**: Divides weight matrices into blocks of configurable size (default: 64) and calculates separate scale factors for each block. Smaller blocks require more memory for scales.
 - **Channel-wise quantization**: Calculates scale factors per output channel (row). Balances precision and memory usage.
 - **Tensor-wise quantization**: Uses a single scale factor for the entire weight tensor. Lowest memory usage but may have reduced precision for some weights.
 
@@ -398,7 +398,7 @@ The implementation automatically falls back to simpler modes when block-wise qua
 
 現在の実装では3つの量子化モードをサポートしています：
 
-- **ブロック単位量子化（デフォルト）**：重み行列を設定可能なサイズのブロック（デフォルト：64）に分割し、各ブロックに対して個別のスケール係数を計算します。最高の精度を提供しますが、スケール保存により追加メモリが必要です。
+- **ブロック単位量子化（デフォルト）**：重み行列を設定可能なサイズのブロック（デフォルト：64）に分割し、各ブロックに対して個別のスケール係数を計算します。ブロックが小さいほどスケールの保存に必要なメモリが増えます。
 - **チャネル単位量子化**：出力チャネル（行）ごとにスケール係数を計算します。精度とメモリ使用量のバランスを取ります。
 - **テンソル単位量子化**：重みテンソル全体に対して単一のスケール係数を使用します。最も少ないメモリ使用量ですが、一部の重みで精度が低下する場合があります。
 
@@ -408,7 +408,7 @@ The implementation automatically falls back to simpler modes when block-wise qua
 
  ## PyTorch Dynamo optimization for model training / モデルの学習におけるPyTorch Dynamoの最適化
 
-The PyTorch Dynamo options are now available to optimize the training process. PyTorch Dynamo is a Python-level JIT compiler designed to make unmodified PyTorch programs faster by using TorchInductor, a deep learning compiler. This integration allows for potential speedups in training while maintaining model accuracy.
+PyTorch Dynamo captures computation graphs for a compiler backend such as TorchInductor. Compilation adds startup time. Compare step times after warmup.
 
 [PR #215](https://github.com/kohya-ss/musubi-tuner/pull/215) added this feature.
 
@@ -455,7 +455,7 @@ Note: The best combination of options may depend on your specific model and hard
 
 <details>
 <summary>日本語</summary>
-PyTorch Dynamoオプションが学習プロセスを最適化するために追加されました。PyTorch Dynamoは、TorchInductor（ディープラーニングコンパイラ）を使用して、変更を加えることなくPyTorchプログラムを高速化するためのPythonレベルのJITコンパイラです。この統合により、モデルの精度を維持しながら学習の高速化が期待できます。
+PyTorch DynamoはTorchInductorなどのバックエンドに渡す計算グラフを取得します。コンパイルには起動時に時間がかかるため、ウォームアップ後にステップ時間を比較してください。
 
 [PR #215](https://github.com/kohya-ss/musubi-tuner/pull/215) で追加されました。
 

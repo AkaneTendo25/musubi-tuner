@@ -180,7 +180,7 @@ Z-Imageの学習は専用のスクリプト`zimage_train_network.py`を使用し
 A script is provided to convert Z-Image LoRA weights to Diffusers format for ComfyUI. LoHa and LoKr formats are supported.
 
 ```bash
-python src/musubi_tuner/networks/convert_lora.py \
+python src/musubi_tuner/convert_lora.py \
     --input path/to/zimage_lora.safetensors \
     --output path/to/output_diffusers_lora.safetensors \
     --target other

@@ -29,7 +29,7 @@ Example of command line options for training with sampling / 記述例:
 --sample_every_n_epochs 1 --sample_every_n_steps 1000 --sample_at_first
 ```
 
-`--vae`, `--vae_chunk_size`, `--vae_spatial_tile_sample_min_size`, `--text_encoder1`, `--text_encoder2` are the same as when generating images, so please refer to [here](/README.md#inference) for details. `--fp8_llm` can also be specified.
+`--vae`, `--vae_chunk_size`, `--vae_spatial_tile_sample_min_size`, `--text_encoder1`, `--text_encoder2` are the same as when generating images, so please refer to [here](./hunyuan_video.md#inference--推論) for details. `--fp8_llm` can also be specified.
 
 `--sample_prompts` specifies the path to the prompt file used for sample image generation. Details are described below.
 
@@ -42,7 +42,7 @@ Sample images and videos are saved in the `sample` directory in the directory sp
 <details>
 <summary>日本語</summary>
 
-`--vae`、`--vae_chunk_size`、`--vae_spatial_tile_sample_min_size`、`--text_encoder1`、`--text_encoder2`は、画像生成時と同様ですので、詳細は[こちら](/README.ja.md#推論)を参照してください。`--fp8_llm`も指定可能です。
+`--vae`、`--vae_chunk_size`、`--vae_spatial_tile_sample_min_size`、`--text_encoder1`、`--text_encoder2`は、画像生成時と同様ですので、詳細は[こちら](./hunyuan_video.md#inference--推論)を参照してください。`--fp8_llm`も指定可能です。
 
 `--sample_prompts`は、サンプル画像生成に使用するプロンプトファイルのパスを指定します。詳細は後述します。
 

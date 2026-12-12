@@ -82,12 +82,12 @@ Kandinsky5はLoHa/LoKrに **対応していません**（自動アーキテク�
 
 ## Training / 学習
 
-To use LoHa or LoKr, change the `--network_module` argument in your training command. All other training options (dataset config, optimizer, etc.) remain the same as LoRA.
+Choose `--network_module networks.loha` or `--network_module networks.lokr`. For [H3](minimax_h3.md#lokr-and-loha), omit dropout, NoRA, LoRA+, SDS and LoRA-specific fusion options.
 
 <details>
 <summary>日本語</summary>
 
-LoHaまたはLoKrを使用するには、学習コマンドの `--network_module` 引数を変更します。その他の学習オプション（データセット設定、オプティマイザなど）はLoRAと同じです。
+`--network_module networks.loha` または `--network_module networks.lokr` を指定します。[H3](minimax_h3.md#lokr-and-loha)ではドロップアウト、NoRA、LoRA+、SDS、LoRA専用の融合オプションは使用できません。
 
 </details>
 
@@ -128,30 +128,30 @@ Replace `hv_train_network.py` with the appropriate training script for your arch
 
 ### Common training options / 共通の学習オプション
 
-The following `--network_args` options are available for both LoHa and LoKr, same as LoRA:
+For architectures other than H3, both modules accept these `--network_args` settings.
 
 | Option | Description |
 |---|---|
 | `verbose=True` | Display detailed information about the network modules |
-| `rank_dropout=0.1` | Apply dropout to the rank dimension during training |
+| `rank_dropout=0.1` | Mask rows of the weight update during training |
 | `module_dropout=0.1` | Randomly skip entire modules during training |
 | `exclude_patterns=[r'...']` | Exclude modules matching the regex patterns (in addition to architecture defaults) |
-| `include_patterns=[r'...']` | Include only modules matching the regex patterns |
+| `include_patterns=[r'...']` | Restore matching modules excluded by a pattern. To restrict selection, exclude `.*` first. |
 
 See [Advanced configuration](advanced_config.md) for details on how to specify `network_args`.
 
 <details>
 <summary>日本語</summary>
 
-以下の `--network_args` オプションは、LoRAと同様にLoHaとLoKrの両方で使用できます:
+H3以外の対応モデルでは、LoHaとLoKrの両方で次の `--network_args` を使用できます。
 
 | オプション | 説明 |
 |---|---|
 | `verbose=True` | ネットワークモジュールの詳細情報を表示 |
-| `rank_dropout=0.1` | 学習時にランク次元にドロップアウトを適用 |
+| `rank_dropout=0.1` | 学習時に重みの更新行列の行をランダムにマスク |
 | `module_dropout=0.1` | 学習時にモジュール全体をランダムにスキップ |
 | `exclude_patterns=[r'...']` | 正規表現パターンに一致するモジュールを除外（アーキテクチャのデフォルトに追加） |
-| `include_patterns=[r'...']` | 正規表現パターンに一致するモジュールのみを対象とする |
+| `include_patterns=[r'...']` | 除外されたモジュールのうちパターンに一致するものを再び対象にする |
 
 `network_args` の指定方法の詳細は [高度な設定](advanced_config.md) を参照してください。
 
@@ -159,10 +159,10 @@ See [Advanced configuration](advanced_config.md) for details on how to specify `
 
 ### LoKr-specific option: `factor` / LoKr固有のオプション: `factor`
 
-LoKr decomposes weight dimensions using factorization. The `factor` option controls how dimensions are split:
+H3 uses full matrices and a positive factor (default 8). Each axis uses its largest divisor up to that factor. The following rank and factor rules apply to other supported architectures.
 
 - `factor=-1` (default): Automatically find balanced factors. For example, dimension 512 is split into (16, 32).
-- `factor=N` (positive integer): Force factorization using the specified value. For example, `factor=4` splits dimension 512 into (4, 128).
+- `factor=N` (positive integer): Use the specified value when it divides the dimension, otherwise search for a suitable divisor. For example, `factor=4` splits dimension 512 into (4, 128).
 
 ```bash
 --network_args "factor=4"
@@ -173,10 +173,10 @@ When `network_dim` (rank) is large enough relative to the factorized dimensions,
 <details>
 <summary>日本語</summary>
 
-LoKrは重みの次元を因数分解して分割します。`factor` オプションでその分割方法を制御します:
+H3では常にフル行列を使用し、各軸で指定値（デフォルト8）以下の最大の約数を使います。以下の規則はH3以外の対応モデルに適用されます。
 
 - `factor=-1`（デフォルト）: バランスの良い因数を自動的に見つけます。例えば、次元512は(16, 32)に分割されます。
-- `factor=N`（正の整数）: 指定した値で因数分解します。例えば、`factor=4` は次元512を(4, 128)に分割します。
+- `factor=N`（正の整数）: 割り切れる場合は指定値を使い、それ以外は約数を探索します。例えば、`factor=4` は次元512を(4, 128)に分割します。
 
 ```bash
 --network_args "factor=4"
@@ -196,7 +196,7 @@ LoHa represents the weight update as a Hadamard (element-wise) product of two lo
 ΔW = (W1a × W1b) ⊙ (W2a × W2b)
 ```
 
-where `W1a`, `W1b`, `W2a`, `W2b` are low-rank matrices with rank `network_dim`. This means LoHa has roughly **twice the number of trainable parameters** compared to LoRA at the same rank, but can capture more complex weight structures due to the element-wise product.
+For the same Linear layer and rank, LoHa trains twice as many factor parameters as ordinary LoRA. The update is scaled by `network_alpha / network_dim`.
 
 ### LoKr
 
@@ -206,7 +206,7 @@ LoKr represents the weight update using a Kronecker product:
 ΔW = W1 ⊗ W2    (where W2 = W2a × W2b in low-rank mode)
 ```
 
-The original weight dimensions are factorized (e.g., a 512×512 weight might be split so that W1 is 16×16 and W2 is 32×32). W1 is always a full matrix (small), while W2 can be either low-rank decomposed or a full matrix depending on the rank setting. LoKr tends to produce **smaller models** compared to LoRA at the same rank.
+For a 512×512 weight, W1 might be 16×16 and W2 32×32. W1 is always full. The parameter count depends on the factors and whether W2 is decomposed. Full-matrix LoKr uses unit scale.
 
 <details>
 <summary>日本語</summary>
@@ -219,7 +219,7 @@ LoHaは重みの更新を2つの低ランク行列のHadamard積（要素ごと�
 ΔW = (W1a × W1b) ⊙ (W2a × W2b)
 ```
 
-ここで `W1a`, `W1b`, `W2a`, `W2b` はランク `network_dim` の低ランク行列です。LoHaは同じランクのLoRAと比較して学習可能なパラメータ数が **約2倍** になりますが、要素ごとの積により、より複雑な重み構造を捉えることができます。
+同じLinear層、同じランクの場合、LoHaの学習対象パラメータ数は通常のLoRAの2倍です。更新には `network_alpha / network_dim` を掛けます。
 
 ### LoKr
 
@@ -229,7 +229,7 @@ LoKrはKronecker積を使って重みの更新を表現します:
 ΔW = W1 ⊗ W2    （低ランクモードでは W2 = W2a × W2b）
 ```
 
-元の重みの次元が因数分解されます（例: 512×512の重みが、W1が16×16、W2が32×32に分割されます）。W1は常にフル行列（小さい）で、W2はランク設定に応じて低ランク分解またはフル行列になります。LoKrは同じランクのLoRAと比較して **より小さいモデル** を生成する傾向があります。
+例えば512×512の重みではW1を16×16、W2を32×32に分割できます。W1は常にフル行列です。パラメータ数は分割方法とW2の分解の有無によります。両方がフル行列の場合、スケールは1です。
 
 </details>
 
@@ -254,6 +254,7 @@ The following architectures automatically detect and load LoHa/LoKr weights with
 - FLUX.2
 - Qwen-Image series
 - Z-Image
+- MiniMax H3 (LoHa and full-matrix LoKr)
 
 Use `--lora_weight` as usual:
 
@@ -321,14 +322,14 @@ LoRA+（`--network_args` の `loraplus_lr_ratio`）はLoHa/LoKrでは **非対�
 
 `merge_lora.py` currently supports standard LoRA only. LoHa/LoKr weights cannot be merged into the base model using this script.
 
-For architectures with built-in LoHa/LoKr support (listed above), merging is performed automatically during model loading at inference time, so this limitation only affects offline merging workflows.
+With H3, `--lora_weight` attaches a live adapter during inference. It does not create a merged checkpoint.
 
 <details>
 <summary>日本語</summary>
 
 `merge_lora.py` は現在、標準LoRAのみをサポートしています。このスクリプトではLoHa/LoKrの重みをベースモデルにマージすることはできません。
 
-LoHa/LoKrのネイティブサポートがあるアーキテクチャ（上記）では、推論時のモデル読み込み時にマージが自動的に行われるため、この制限はオフラインマージのワークフローにのみ影響します。
+H3の推論で `--lora_weight` を指定するとアダプターが適用されます。マージ済みのチェックポイントは作成されません。
 
 </details>
 
