@@ -54,6 +54,9 @@ LoHa and LoKr automatically detect the model architecture and apply appropriate 
 - Qwen-Image series
 - Z-Image
 
+[MiniMax H3](minimax_h3.md) supports full-matrix LoKr only. Its default factor is 8 and it uses unit scale.
+When loading a LoKr adapter with `--dim_from_weights`, the trainer reads the factor dimensions from the saved matrices.
+
 Kandinsky5 is **not supported** with LoHa/LoKr (it requires special handling that is incompatible with automatic architecture detection).
 
 Each architecture has its own default `exclude_patterns` to skip non-trainable modules (e.g., modulation layers, normalization layers). These are applied automatically when using LoHa/LoKr.

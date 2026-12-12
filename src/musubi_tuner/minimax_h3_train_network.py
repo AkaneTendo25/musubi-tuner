@@ -3034,13 +3034,36 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
     def _build_network(self, args, accelerator, transformer, vae, weight_dtype):
         network = super()._build_network(args, accelerator, transformer, vae, weight_dtype)
+        is_lokr = any(hasattr(module, "lokr_w1") for module in getattr(network, "unet_loras", ()))
+        if is_lokr:
+            for flag in ("scale_weight_norms", "h3_lora_owned_2d", "h3_lora_fused_bf16", "h3_convrot_int8_lora_fused"):
+                if getattr(args, flag, None):
+                    raise ValueError(f"--{flag} requires ordinary LoRA and cannot be used with H3 LoKr")
         if (
             network is not None
             and args.dim_from_weights
-            and args.network_module in ("networks.lora_minimax_h3", "musubi_tuner.networks.lora_minimax_h3")
+            and args.network_module
+            in ("networks.lora_minimax_h3", "musubi_tuner.networks.lora_minimax_h3", "networks.lokr", "musubi_tuner.networks.lokr")
         ):
             net_kwargs = dict(arg.split("=", 1) for arg in (args.network_args or []))
+            from musubi_tuner.networks.lora import NORA_MODES
+
+            default_algo = "lokr" if is_lokr else "lora"
+            if net_kwargs.get("algo", default_algo).lower() != default_algo:
+                raise ValueError("Requested algo does not match --network_weights")
+            if {"factor", "fraction", "lokr", "lokr_factor", "use_lokr"} & net_kwargs.keys():
+                raise ValueError("--dim_from_weights infers LoKr factors from the adapter. Omit factor and fraction.")
+            nora = net_kwargs.get("nora", "off").lower()
+            if nora not in NORA_MODES:
+                raise ValueError(f"network_args nora must be one of {NORA_MODES}, got {nora!r}")
             ratio = net_kwargs.get("loraplus_lr_ratio")
+            if is_lokr and (nora != "off" or ratio is not None):
+                raise ValueError("H3 LoKr does not support NoRA or LoRA+")
+            if nora != "off":
+                # Restore the forward policy without reinitializing loaded weights.
+                for adapter in network.unet_loras:
+                    adapter.nora = nora
+                network._check_loaded_nora_columns(args.network_weights)
             if ratio is not None:
                 network.set_loraplus_lr_ratio(ratio)
         return network
@@ -4804,8 +4827,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     "--optimizer_args scale_parameter=False relative_step=False warmup_init=False"
                 )
         if args.h3_lora_token_refiner:
-            if not args.network_module.endswith("lora_minimax_h3"):
-                raise ValueError("--h3_lora_token_refiner requires --network_module networks.lora_minimax_h3")
+            if not args.network_module.endswith(("lora_minimax_h3", ".lokr")):
+                raise ValueError("--h3_lora_token_refiner requires --network_module networks.lora_minimax_h3 or networks.lokr")
             network_args = list(args.network_args or [])
             if any(value.startswith("h3_lora_token_refiner=") for value in network_args):
                 raise ValueError(
@@ -4817,8 +4840,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if args.h3_lora_token_refiner and selected_targets and "token_refiner" not in selected_targets:
             selected_targets["token_refiner"] = None
         if selected_targets:
-            if not args.network_module.endswith("lora_minimax_h3"):
-                raise ValueError("--h3_lora_targets requires --network_module networks.lora_minimax_h3")
+            if not args.network_module.endswith(("lora_minimax_h3", ".lokr")):
+                raise ValueError("--h3_lora_targets requires --network_module networks.lora_minimax_h3 or networks.lokr")
             network_args = list(args.network_args or [])
             if any(
                 value.startswith(
@@ -6603,7 +6626,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 {
                     f"{lora.lora_name}.{key}": value
                     for key, value in lora.state_dict().items()
-                    if key == "alpha" or key.startswith(("lora_down.", "lora_up."))
+                    if key == "alpha" or key.startswith(("lora_down.", "lora_up.", "lokr_"))
                 }
             )
         missing = sorted(set(expected) - set(weights_sd))
@@ -6629,8 +6652,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # fp32 matches the trainable network, which stays fp32 and relies on
         # autocast for the matmul dtype, so both deltas are computed alike.
         for lora in network.text_encoder_loras + network.unet_loras:
-            lora.lora_down.to(device=accelerator.device, dtype=torch.float32)
-            lora.lora_up.to(device=accelerator.device, dtype=torch.float32)
+            if hasattr(lora, "lokr_w1"):
+                # The base Linear is still a child until apply_to. Move only adapter factors.
+                for parameter in lora.parameters(recurse=False):
+                    parameter.data = parameter.data.to(device=accelerator.device, dtype=torch.float32)
+            else:
+                lora.lora_down.to(device=accelerator.device, dtype=torch.float32)
+                lora.lora_up.to(device=accelerator.device, dtype=torch.float32)
             lora.alpha = lora.alpha.to(device=accelerator.device, dtype=torch.float32)
             lora.requires_grad_(False)
             lora.eval()
@@ -13010,7 +13038,7 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "also train LoRA adapters on the two H3 text token-refiner blocks; "
-            "off by default and supported only by networks.lora_minimax_h3"
+            "off by default and supported by networks.lora_minimax_h3 and networks.lokr"
         ),
     )
     parser.add_argument(

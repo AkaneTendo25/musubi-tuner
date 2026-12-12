@@ -89,6 +89,31 @@ def create_arch_network(
         if train_token_refiner:
             target_modules.extend(MINIMAX_H3_TOKEN_REFINER_REPLACE_MODULES)
 
+    algo = str(kwargs.pop("algo", "lora")).lower()
+    if {"lokr", "lokr_factor", "use_lokr"} & kwargs.keys():
+        raise ValueError("Use --network_args algo=lokr factor=8 for H3 LoKr")
+    if algo == "lokr":
+        from .lokr import LoKrModule
+
+        if "factor" in kwargs and "fraction" in kwargs:
+            raise ValueError("Specify only one LoKr factor or fraction")
+        factor = int(kwargs.pop("factor", kwargs.pop("fraction", 8)))
+        if factor < 1:
+            raise ValueError("H3 LoKr factor must be positive")
+        if (
+            neuron_dropout
+            or kwargs.get("loraplus_lr_ratio") is not None
+            or str(kwargs.get("nora", "off")).lower() != "off"
+            or kwargs.get("init", "default") != "default"
+            or any(float(kwargs.get(key) or 0) for key in ("rank_dropout", "module_dropout"))
+        ):
+            raise ValueError("H3 LoKr does not support dropout, LoRA+, NoRA or custom LoRA initialization")
+        # Full-matrix LoKr has no rank. Use unit alpha and scale for portable export.
+        network_dim = network_alpha = 1
+        kwargs.update(module_class=LoKrModule, module_kwargs={"factor": factor, "full_matrix": True})
+    elif algo != "lora" or {"factor", "fraction"} & kwargs.keys():
+        raise ValueError("H3 LoKr requires --network_args algo=lokr factor=8")
+
     return lora.create_network(
         target_modules,
         "lora_unet",
@@ -226,6 +251,14 @@ def create_arch_network_from_weights(
     for_inference: bool = False,
     **kwargs,
 ) -> lora.LoRANetwork:
+    if any(".lokr_" in key for key in weights_sd):
+        from .lokr import create_network_from_weights
+
+        if any(".lora_" in key for key in weights_sd):
+            raise ValueError("Mixed LoRA and LoKr tensors in a single H3 adapter are unsupported")
+        return create_network_from_weights(
+            None, multiplier, weights_sd, text_encoders, unet, for_inference, full_matrix=True, **kwargs
+        )
     return lora.create_network_from_weights(
         None,
         multiplier,

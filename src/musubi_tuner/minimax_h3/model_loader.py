@@ -87,6 +87,14 @@ def _validate_base_lora_matches(
             up_key = f"{lora_name}.lora_up.weight"
             has_down = down_key in lora_weights
             has_up = up_key in lora_weights
+            if f"{lora_name}.lokr_w1" in lora_weights:
+                full = f"{lora_name}.lokr_w2" in lora_weights
+                a = f"{lora_name}.lokr_w2_a" in lora_weights
+                b = f"{lora_name}.lokr_w2_b" in lora_weights
+                if has_down or has_up or a != b or full == a:
+                    raise ValueError(f"Invalid LoKr tensor inventory for {lora_name}")
+                matched += 1
+                continue
             if has_down != has_up:
                 missing = up_key if has_down else down_key
                 raise ValueError(f"MiniMax H3 base LoRA #{index + 1} is missing paired tensor {missing!r}")
@@ -133,7 +141,7 @@ def _merge_base_loras_into_int8_state_dict(
         for index, lora_weights in enumerate(lora_weights_list):
             down_key = f"{lora_name}.lora_down.weight"
             up_key = f"{lora_name}.lora_up.weight"
-            if down_key in lora_weights and up_key in lora_weights:
+            if f"{lora_name}.lokr_w1" in lora_weights or (down_key in lora_weights and up_key in lora_weights):
                 matches.append((index, down_key, up_key, f"{lora_name}.alpha"))
         if not matches:
             continue
@@ -161,6 +169,13 @@ def _merge_base_loras_into_int8_state_dict(
 
         for index, down_key, up_key, alpha_key in matches:
             lora_weights = lora_weights_list[index]
+            if f"{lora_name}.lokr_w1" in lora_weights:
+                from musubi_tuner.networks.lokr import merge_weights_to_tensor
+
+                merged_weight = merge_weights_to_tensor(
+                    merged_weight, lora_name, lora_weights, remaining_keys[index], multipliers[index], calc_device
+                )
+                continue
             down = lora_weights[down_key].to(device=calc_device, dtype=torch.float32)
             up = lora_weights[up_key].to(device=calc_device, dtype=torch.float32)
             if down.ndim == 4 and down.shape[2:] == (1, 1):

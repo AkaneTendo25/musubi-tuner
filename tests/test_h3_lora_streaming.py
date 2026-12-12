@@ -158,7 +158,8 @@ def test_streamed_adapter_retires_after_replay(monkeypatch, h3, mode):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA block swap")
-def test_named_lora_range_replays_first_trainable_block_on_device():
+@pytest.mark.parametrize("algo,pool", [("nora", 1), ("lokr", 3)])
+def test_named_lora_range_replays_first_trainable_block_on_device(algo, pool):
     from test_minimax_h3_model import _tiny_config, _tiny_inputs
 
     from musubi_tuner.minimax_h3.model import MiniMaxH3Transformer
@@ -171,15 +172,22 @@ def test_named_lora_range_replays_first_trainable_block_on_device():
     device = torch.device("cuda")
     model = MiniMaxH3Transformer(_tiny_config(num_layers=50)).requires_grad_(False)
     model.enable_gradient_checkpointing()
-    model.enable_block_swap(38, BlockSwapConfig(device=device, supports_backward=True, h2d_only=True, use_pinned_memory=True))
+    model.enable_block_swap(
+        38, BlockSwapConfig(device=device, supports_backward=True, h2d_only=True, use_pinned_memory=True, pin_pool_blocks=pool)
+    )
     options = dict(item.split("=", 1) for item in args.network_args)
-    network = create_arch_network(1.0, 4, 4, None, [], model, nora="forward", **options)
+    options.update({"nora": "forward"} if algo == "nora" else {"algo": "lokr", "factor": "8"})
+    network = create_arch_network(1.0, 4, 4, None, [], model, **options)
     network.apply_to(None, model, apply_text_encoder=False, apply_unet=True)
     network.to(device)
     model.move_to_device_except_swap_blocks(device)
     model.prepare_block_swap_before_forward()
     install_lora_streaming_boundaries(model, network)
     assert model.offloader.is_stream[20]
+    flats = list(model.offloader.cpu_flat.values())
+    assert len({flat.untyped_storage().data_ptr() for flat in flats}) == (38 + pool - 1) // pool
+    assert len({flat.data_ptr() for flat in flats}) == 38
+    assert all(flat.is_pinned() and flat.data_ptr() % 256 == 0 for flat in flats)
     assert len(network.unet_loras) == 120
     first = [adapter for adapter in network.unet_loras if "_blocks_20_" in adapter.lora_name]
     assert len(first) == 4
@@ -189,5 +197,5 @@ def test_named_lora_range_replays_first_trainable_block_on_device():
     assert model.blocks[20].adaln_proj.linear.weight.device.type == "cpu"
     (output.video.square().mean() + output.audio.square().mean()).backward()
     for adapter in first:
-        grad = adapter.lora_up.weight.grad
+        grad = adapter.lora_up.weight.grad if algo == "nora" else adapter.lokr_w2.grad
         assert grad is not None and grad.is_cuda and torch.isfinite(grad).all() and grad.count_nonzero()

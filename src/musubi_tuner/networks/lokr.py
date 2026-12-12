@@ -20,6 +20,12 @@ from .network_arch import detect_arch_config
 logger = logging.getLogger(__name__)
 
 
+def _full_divisor(size: int, factor: int) -> int:
+    if factor < 1:
+        raise ValueError("Full-matrix LoKr factor must be positive")
+    return next(i for i in range(min(size, factor), 0, -1) if size % i == 0)
+
+
 def factorization(dimension: int, factor: int = -1) -> tuple:
     """Return a tuple of two values whose product equals dimension,
     optimized for balanced factors.
@@ -81,10 +87,14 @@ class LoKrModule(torch.nn.Module):
         rank_dropout=None,
         module_dropout=None,
         factor=-1,
+        saved_factors=None,
+        full_matrix=False,
         **kwargs,
     ):
         super().__init__()
         self.lora_name = lora_name
+        self.enabled = True
+        self.factorized_forward = full_matrix
         self.lora_dim = lora_dim
 
         if org_module.__class__.__name__ == "Conv2d":
@@ -97,20 +107,30 @@ class LoKrModule(torch.nn.Module):
         self.use_w2 = False
 
         # Factorize dimensions
-        in_m, in_n = factorization(in_dim, factor)
-        out_l, out_k = factorization(out_dim, factor)
+        if saved_factors is not None:
+            out_l, in_m, full_matrix = saved_factors[lora_name]
+            if min(out_l, in_m) <= 0 or out_dim % out_l or in_dim % in_m:
+                raise ValueError(f"Invalid LoKr factor dimensions for {lora_name}")
+            out_k, in_n = out_dim // out_l, in_dim // in_m
+        elif full_matrix:
+            out_l, in_m = _full_divisor(out_dim, factor), _full_divisor(in_dim, factor)
+            out_k, in_n = out_dim // out_l, in_dim // in_m
+        else:
+            in_m, in_n = factorization(in_dim, factor)
+            out_l, out_k = factorization(out_dim, factor)
+            full_matrix = lora_dim >= max(out_k, in_n) / 2
 
         # w1 is always a full matrix (the "scale" factor, small)
         self.lokr_w1 = nn.Parameter(torch.empty(out_l, in_m))
 
         # w2: low-rank decomposition if rank is small enough, otherwise full matrix
-        if lora_dim < max(out_k, in_n) / 2:
+        if not full_matrix:
             self.lokr_w2_a = nn.Parameter(torch.empty(out_k, lora_dim))
             self.lokr_w2_b = nn.Parameter(torch.empty(lora_dim, in_n))
         else:
             self.use_w2 = True
             self.lokr_w2 = nn.Parameter(torch.empty(out_k, in_n))
-            if lora_dim >= max(out_k, in_n) / 2:
+            if saved_factors is None and lora_dim >= max(out_k, in_n) / 2:
                 logger.warning(
                     f"LoKr: lora_dim {lora_dim} is large for dim={max(in_dim, out_dim)} "
                     f"and factor={factor}, using full matrix mode."
@@ -123,7 +143,7 @@ class LoKrModule(torch.nn.Module):
         if self.use_w2:
             alpha = lora_dim
         self.scale = alpha / self.lora_dim
-        self.register_buffer("alpha", torch.tensor(alpha))
+        self.register_buffer("alpha", torch.tensor(alpha, dtype=torch.float32))
 
         # Initialization
         torch.nn.init.kaiming_uniform_(self.lokr_w1, a=math.sqrt(5))
@@ -154,14 +174,31 @@ class LoKrModule(torch.nn.Module):
             w2 = self.lokr_w2_a @ self.lokr_w2_b
         return make_kron(w1, w2, self.scale)
 
+    def _full_update(self, x):
+        # (A kron B) vec(X) in row-major order, without forming a dense H3 weight.
+        w1, w2 = self.lokr_w1, self.lokr_w2
+        if not torch.is_autocast_enabled(x.device.type):
+            x = x.to(w2.dtype)
+        x = x.unflatten(-1, (w1.size(1), w2.size(1)))
+        inner = F.linear(x, w2)
+        return torch.matmul(w1, inner).flatten(-2)
+
+    def delta_norm_sq(self):
+        w2 = self.lokr_w2 if self.use_w2 else self.lokr_w2_a.float() @ self.lokr_w2_b.float()
+        return self.lokr_w1.float().square().sum() * w2.float().square().sum() * (self.scale * self.multiplier) ** 2
+
     def forward(self, x):
         org_forwarded = self.org_forward(x)
+        if not self.enabled:
+            return org_forwarded
 
         # module dropout
         if self.module_dropout is not None and self.training:
             if torch.rand(1) < self.module_dropout:
                 return org_forwarded
 
+        if self.factorized_forward and self.use_w2 and not self.rank_dropout:
+            return org_forwarded + (self._full_update(x) * self.multiplier).to(org_forwarded.dtype)
         diff_weight = self.get_diff_weight()
 
         # rank dropout
@@ -190,7 +227,16 @@ class LoKrInfModule(LoKrModule):
     ):
         # no dropout for inference; pass factor from kwargs if present
         factor = kwargs.pop("factor", -1)
-        super().__init__(lora_name, org_module, multiplier, lora_dim, alpha, factor=factor)
+        super().__init__(
+            lora_name,
+            org_module,
+            multiplier,
+            lora_dim,
+            alpha,
+            factor=factor,
+            saved_factors=kwargs.get("saved_factors"),
+            full_matrix=kwargs.get("full_matrix", False),
+        )
 
         self.org_module_ref = [org_module]
         self.enabled = True
@@ -245,8 +291,11 @@ class LoKrInfModule(LoKrModule):
         return weight
 
     def default_forward(self, x):
-        diff_weight = self.get_diff_weight()
-        return self.org_forward(x) + F.linear(x, diff_weight) * self.multiplier
+        if not self.factorized_forward:
+            return self.org_forward(x) + F.linear(x, self.get_diff_weight()) * self.multiplier
+        out = self.org_forward(x)
+        delta = self._full_update(x) if self.use_w2 else F.linear(x.to(self.lokr_w1.dtype), self.get_diff_weight())
+        return out + (delta * self.multiplier).to(out.dtype)
 
     def forward(self, x):
         if not self.enabled:
@@ -265,6 +314,15 @@ def create_arch_network(
     **kwargs,
 ):
     """Create a LoKr network with auto-detected architecture."""
+    if any(type(m).__name__ == "MiniMaxH3TransformerBlock" for m in unet.modules()):
+        from . import lora_minimax_h3
+
+        kwargs.setdefault("algo", "lokr")
+        if kwargs["algo"] != "lokr":
+            raise ValueError("networks.lokr requires algo=lokr")
+        return lora_minimax_h3.create_arch_network(
+            multiplier, network_dim, network_alpha, vae, text_encoders, unet, neuron_dropout, **kwargs
+        )
     target_replace_modules, default_excludes = detect_arch_config(unet)
 
     # merge user exclude_patterns with defaults
@@ -276,9 +334,11 @@ def create_arch_network(
     exclude_patterns.extend(default_excludes)
     kwargs["exclude_patterns"] = exclude_patterns
 
-    # extract factor from kwargs
-    factor = kwargs.pop("factor", -1)
-    factor = int(factor)
+    if "factor" in kwargs and "fraction" in kwargs:
+        raise ValueError("Specify only one LoKr factor or fraction")
+    factor = int(kwargs.pop("factor", kwargs.pop("fraction", -1)))
+    if factor == 0 or factor < -1:
+        raise ValueError("LoKr factor must be positive or -1 for automatic factorization")
 
     return lora_module.create_network(
         target_replace_modules,
@@ -312,23 +372,39 @@ def create_network_from_weights(
         if "." not in key:
             continue
 
-        lora_name = key.split(".")[0]
-        if "alpha" in key:
+        lora_name, suffix = key.split(".", 1)
+        if suffix == "alpha":
             modules_alpha[lora_name] = value
-        elif "lokr_w2_a" in key:
-            # low-rank mode: dim = w2_a.shape[1]
-            dim = value.shape[1]
-            modules_dim[lora_name] = dim
-        elif "lokr_w2" in key and "lokr_w2_a" not in key and "lokr_w2_b" not in key:
-            # full matrix mode: set dim large enough to trigger full-matrix path
-            if lora_name not in modules_dim:
-                modules_dim[lora_name] = max(value.shape)
+        elif suffix in ("lokr_w2_a", "lokr_w2"):
+            if value.ndim != 2 or min(value.shape) == 0:
+                raise ValueError(f"Invalid LoKr matrix {key}")
+            if suffix == "lokr_w2_a":
+                modules_dim[lora_name] = value.shape[1]
+            else:
+                # Full matrices always use unit scale, independently of rank.
+                modules_dim[lora_name] = 1 if kwargs.get("full_matrix") else max(value.shape)
 
-    # extract factor for LoKr (user must specify via --network_args factor=N if different from default)
-    factor = int(kwargs.pop("factor", -1))
+    # Saved dimensions can differ on every projection, even for one requested factor.
+    if kwargs.get("full_matrix"):
+        for key in weights_sd:
+            name, _, suffix = key.partition(".")
+            if suffix not in {"alpha", "lokr_w1", "lokr_w2"} or name not in modules_dim:
+                raise ValueError(f"H3 requires a full-matrix LoKr adapter, unexpected or incomplete tensor {key}")
+    saved_factors = {}
+    for name in modules_dim:
+        w1 = weights_sd.get(f"{name}.lokr_w1")
+        if w1 is None or w1.ndim != 2:
+            raise ValueError(f"Missing or invalid LoKr matrix {name}.lokr_w1")
+        full = f"{name}.lokr_w2" in weights_sd
+        has_a = f"{name}.lokr_w2_a" in weights_sd
+        has_b = f"{name}.lokr_w2_b" in weights_sd
+        if has_a != has_b or full == has_a:
+            raise ValueError(f"Incomplete or ambiguous LoKr factors for {name}")
+        saved_factors[name] = (*w1.shape, full)
+        modules_alpha.setdefault(name, modules_dim[name])
 
     module_class = LoKrInfModule if for_inference else LoKrModule
-    module_kwargs = {"factor": factor}
+    module_kwargs = {"saved_factors": saved_factors, "full_matrix": kwargs.get("full_matrix", False)}
 
     network = lora_module.LoRANetwork(
         target_replace_modules,
@@ -353,6 +429,10 @@ def create_arch_network_from_weights(
     **kwargs,
 ) -> lora_module.LoRANetwork:
     """Create LoKr network from saved weights with auto-detected architecture."""
+    if any(type(m).__name__ == "MiniMaxH3TransformerBlock" for m in unet.modules()):
+        return create_network_from_weights(
+            None, multiplier, weights_sd, text_encoders, unet, for_inference, full_matrix=True, **kwargs
+        )
     target_replace_modules, _ = detect_arch_config(unet)
     return create_network_from_weights(target_replace_modules, multiplier, weights_sd, text_encoders, unet, for_inference, **kwargs)
 

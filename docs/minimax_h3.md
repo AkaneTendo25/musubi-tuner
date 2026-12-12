@@ -895,7 +895,24 @@ Resume with `--save_state` and `--resume`, retaining rank, alpha, and SDS argume
 
 Linear adapters only. Incompatible with NoRA, `init=bimi`, split adapters, dropout options, `--dim_from_weights`, `--scale_weight_norms`, `--fused_backward_pass`, H3 adapter EMA, `--h3_lora_fused_bf16` and `--h3_convrot_int8_lora_fused`.
 
-LoHa/LoKr are unsupported. Regional `torch.compile` covers all 50 main blocks and both text-refiner blocks; use `--compile` and optionally
+**Full-matrix LoKr** trains two matrices per selected Linear layer. For attention and MLP in the last 30 blocks, use
+
+```bash
+--network_module networks.lora_minimax_h3 \
+    --h3_lora_targets "attention:20-49;mlp:20-49" \
+    --network_args algo=lokr factor=8
+```
+
+`factor` (alias `fraction`, default 8) sets the upper bound for each dimension of the smaller matrix. Each axis uses
+the largest divisor within that bound. Both matrices are dense and the update has unit scale, so `--network_dim`
+and `--network_alpha` have no effect. `--network_module networks.lokr` also selects this mode.
+Budget about 690 MiB for an FP32 adapter with these targets on the 50-block H3 model.
+If preview decoding exhausts host RAM, use `--h3_sample_keep_dit_resident` when the GPU has room for the decoder.
+Omit NoRA, LoRA+, SDS, dropout, weight-norm scaling and LoRA-specific fusion flags.
+Use `--lora_weight` for H3 inference. To start from an adapter, use `--network_weights FILE --dim_from_weights`
+and omit `factor` and `fraction`. To resume optimizer state, use `--resume` with the original settings.
+
+LoHa is unsupported. Regional `torch.compile` covers all 50 main blocks and both text-refiner blocks; use `--compile` and optionally
 `--compile_auto_cache_size_limit`, `--compile_fallback_to_eager`, or `--inductor_config KEY=VALUE ...`. GPU compilation requires
 a working Triton installation; on Windows, install a `triton-windows` build compatible with the installed PyTorch and Python
 versions.

@@ -35,7 +35,7 @@ def _cpu_only(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
 
-def _build(route, weights=None, ratio=None, module="networks.lora_minimax_h3", alpha=2):
+def _build(route, weights=None, ratio=None, module="networks.lora_minimax_h3", alpha=2, nora=None):
     torch.manual_seed(11)
     model = _Transformer()
     flags = ["--sdpa", "--network_module", module, "--network_dim", "2", "--network_alpha", str(alpha)]
@@ -45,6 +45,8 @@ def _build(route, weights=None, ratio=None, module="networks.lora_minimax_h3", a
         flags.append("--dim_from_weights")
     if ratio is not None:
         flags.extend(["--network_args", "loraplus_lr_ratio=9", f"loraplus_lr_ratio={ratio}"])
+    if nora is not None:
+        flags.extend([f"nora={nora}"] if ratio is not None else ["--network_args", f"nora={nora}"])
     args = create_parser().parse_args(flags)
     accelerator = SimpleNamespace(device=torch.device("cpu"), print=lambda *_a, **_kw: None)
     network = MiniMaxH3NetworkTrainer()._build_network(args, accelerator, model, None, torch.float32)
@@ -52,6 +54,21 @@ def _build(route, weights=None, ratio=None, module="networks.lora_minimax_h3", a
         for lora in network.unet_loras:
             nn.init.constant_(lora.lora_up.weight, 0.1)
     return model, network
+
+
+@pytest.mark.parametrize("mode", ["forward", "init"])
+def test_nora_with_inferred_rank_keeps_forward_policy_and_loraplus(adapter_weights, mode):
+    model, network = _build("dim_from_weights", adapter_weights, ratio="2", nora=mode)
+    reference, _ = _build("weights", adapter_weights, ratio="2", nora=mode)
+    assert {m.nora for m in network.unet_loras} == {mode}
+    x = torch.randn(4, 4)
+    torch.testing.assert_close(model(x), reference(x))
+    assert [g["lr"] for g in network.prepare_optimizer_params(unet_lr=0.01)[0]] == [0.01, 0.02]
+
+
+def test_inferred_rank_rejects_bad_nora(adapter_weights):
+    with pytest.raises(ValueError, match="nora"):
+        _build("dim_from_weights", adapter_weights, nora="typo")
 
 
 @pytest.fixture
