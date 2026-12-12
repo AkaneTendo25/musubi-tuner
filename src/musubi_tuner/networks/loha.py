@@ -7,11 +7,13 @@
 
 import ast
 import logging
+import math
 from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from . import lora as lora_module
 from .network_arch import detect_arch_config
@@ -50,6 +52,41 @@ class HadaWeight(torch.autograd.Function):
         return grad_w1a, grad_w1b, grad_w2a, grad_w2b, None
 
 
+def validate_h3_weights(weights):
+    """Check all four linear factors before selecting or merging H3 projections."""
+    names = {key.partition(".")[0] for key in weights}
+    factors = ("hada_w1_a", "hada_w1_b", "hada_w2_a", "hada_w2_b")
+    if not names or set(weights) != {f"{name}.{key}" for name in names for key in (*factors, "alpha")}:
+        raise ValueError("Mixed or incomplete H3 LoHa weights. Expected four hada factors and alpha per projection.")
+    for name in names:
+        a, b, c, d = (weights[f"{name}.{key}"] for key in factors)
+        alpha = weights[f"{name}.alpha"]
+        if (
+            a.ndim != 2
+            or b.ndim != 2
+            or a.shape != c.shape
+            or b.shape != d.shape
+            or a.shape[1] != b.shape[0]
+            or not a.shape[1]
+            or alpha.ndim != 0
+            or not math.isfinite(float(alpha))
+            or float(alpha) <= 0
+        ):
+            raise ValueError(f"Invalid H3 LoHa shape or alpha for {name}")
+
+
+def _pair_factors(a, b, c, d):
+    # (AB) * (CD) = sum_ij (A_i * C_j) (B_i * D_j). Avoid the dense H3 delta.
+    up = (a.unsqueeze(2) * c.unsqueeze(1)).flatten(1)
+    down = (b.unsqueeze(1) * d.unsqueeze(0)).flatten(0, 1)
+    return up, down
+
+
+def _pair_linear(x, a, b, c, d):
+    up, down = _pair_factors(a, b, c, d)
+    return F.linear(F.linear(x, down), up)
+
+
 class LoHaModule(torch.nn.Module):
     """LoHa module for training. Replaces forward method of the original Linear."""
 
@@ -66,6 +103,8 @@ class LoHaModule(torch.nn.Module):
         **kwargs,
     ):
         super().__init__()
+        self.enabled = True
+        self.factorized = kwargs.get("factorized", False)
         self.lora_name = lora_name
         self.lora_dim = lora_dim
 
@@ -89,10 +128,12 @@ class LoHaModule(torch.nn.Module):
         torch.nn.init.normal_(self.hada_w2_b, std=1.0)
 
         if type(alpha) == torch.Tensor:
-            alpha = alpha.detach().float().numpy()
+            alpha = alpha.detach().item()
         alpha = lora_dim if alpha is None or alpha == 0 else alpha
+        if self.factorized and (lora_dim < 1 or not math.isfinite(alpha) or alpha <= 0):
+            raise ValueError("H3 LoHa requires positive rank and finite positive alpha")
         self.scale = alpha / self.lora_dim
-        self.register_buffer("alpha", torch.tensor(alpha))
+        self.register_buffer("alpha", torch.tensor(alpha, dtype=torch.float32))
 
         self.multiplier = multiplier
         self.org_module = org_module  # remove in applying
@@ -100,10 +141,44 @@ class LoHaModule(torch.nn.Module):
         self.rank_dropout = rank_dropout
         self.module_dropout = module_dropout
 
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        if self.factorized:
+            alpha = float(self.alpha)
+            if not math.isfinite(alpha) or alpha <= 0:
+                raise ValueError("H3 LoHa requires finite positive alpha")
+            self.scale = alpha / self.lora_dim
+
+    def _factorized_forward(self, x):
+        if not torch.is_autocast_enabled(x.device.type):
+            x = x.to(self.hada_w1_a.dtype)
+        if self.lora_dim <= 16:
+            return _pair_linear(x, self.hada_w1_a, self.hada_w1_b, self.hada_w2_a, self.hada_w2_b)
+        # Recompute larger ranks in tiles so backward never retains all rank² pairs.
+        result = None
+        for a, b in zip(self.hada_w1_a.split(16, 1), self.hada_w1_b.split(16)):
+            for c, d in zip(self.hada_w2_a.split(16, 1), self.hada_w2_b.split(16)):
+                if torch.is_grad_enabled():
+                    part = checkpoint(_pair_linear, x, a, b, c, d, use_reentrant=False, preserve_rng_state=False)
+                else:
+                    part = _pair_linear(x, a, b, c, d)
+                result = part if result is None else result + part
+        return result
+
     def apply_to(self):
         self.org_forward = self.org_module.forward
         self.org_module.forward = self.forward
         del self.org_module
+
+    @torch.no_grad()
+    def delta_norm_sq(self):
+        a, b, c, d = (p.float() for p in (self.hada_w1_a, self.hada_w1_b, self.hada_w2_a, self.hada_w2_b))
+        if self.lora_dim <= 16:
+            total = lora_module.linear_lora_norm_sq(*_pair_factors(a, b, c, d))
+        else:
+            with torch.autocast(device_type=a.device.type, enabled=False):
+                total = sum(((u @ b) * (v @ d)).square().sum() for u, v in zip(a.split(256), c.split(256)))
+        return total * (self.scale * self.multiplier) ** 2
 
     def get_diff_weight(self):
         """Return materialized weight delta."""
@@ -112,6 +187,11 @@ class LoHaModule(torch.nn.Module):
 
     def forward(self, x):
         org_forwarded = self.org_forward(x)
+
+        if not self.enabled:
+            return org_forwarded
+        if self.factorized:
+            return org_forwarded + (self._factorized_forward(x) * (self.scale * self.multiplier)).to(org_forwarded.dtype)
 
         # module dropout
         if self.module_dropout is not None and self.training:
@@ -146,7 +226,7 @@ class LoHaInfModule(LoHaModule):
         **kwargs,
     ):
         # no dropout for inference
-        super().__init__(lora_name, org_module, multiplier, lora_dim, alpha)
+        super().__init__(lora_name, org_module, multiplier, lora_dim, alpha, factorized=kwargs.get("factorized", False))
 
         self.org_module_ref = [org_module]
         self.enabled = True
@@ -196,8 +276,7 @@ class LoHaInfModule(LoHaModule):
         return weight
 
     def default_forward(self, x):
-        diff_weight = self.get_diff_weight()
-        return self.org_forward(x) + F.linear(x, diff_weight) * self.multiplier
+        return super().forward(x)
 
     def forward(self, x):
         if not self.enabled:
@@ -216,6 +295,14 @@ def create_arch_network(
     **kwargs,
 ):
     """Create a LoHa network with auto-detected architecture."""
+    if any(type(m).__name__ == "MiniMaxH3TransformerBlock" for m in unet.modules()):
+        from . import lora_minimax_h3
+
+        if kwargs.setdefault("algo", "loha") != "loha":
+            raise ValueError("networks.loha requires algo=loha")
+        return lora_minimax_h3.create_arch_network(
+            multiplier, network_dim, network_alpha, vae, text_encoders, unet, neuron_dropout, **kwargs
+        )
     target_replace_modules, default_excludes = detect_arch_config(unet)
 
     # merge user exclude_patterns with defaults
@@ -252,6 +339,9 @@ def create_network_from_weights(
     **kwargs,
 ) -> lora_module.LoRANetwork:
     """Create LoHa network from saved weights (internal)."""
+    factorized = kwargs.get("factorized", False)
+    if factorized:
+        validate_h3_weights(weights_sd)
     modules_dim = {}
     modules_alpha = {}
     for key, value in weights_sd.items():
@@ -276,6 +366,7 @@ def create_network_from_weights(
         modules_dim=modules_dim,
         modules_alpha=modules_alpha,
         module_class=module_class,
+        module_kwargs={"factorized": factorized},
     )
     return network
 
@@ -289,6 +380,8 @@ def create_arch_network_from_weights(
     **kwargs,
 ) -> lora_module.LoRANetwork:
     """Create LoHa network from saved weights with auto-detected architecture."""
+    if any(type(m).__name__ == "MiniMaxH3TransformerBlock" for m in unet.modules()):
+        return create_network_from_weights(None, multiplier, weights_sd, text_encoders, unet, for_inference, factorized=True)
     target_replace_modules, _ = detect_arch_config(unet)
     return create_network_from_weights(target_replace_modules, multiplier, weights_sd, text_encoders, unet, for_inference, **kwargs)
 
@@ -320,6 +413,11 @@ def merge_weights_to_tensor(
     w2a = lora_sd[w2a_key].to(calc_device)
     w2b = lora_sd[w2b_key].to(calc_device)
 
+    if any(
+        a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0] or (a.shape[0], b.shape[1]) != model_weight.shape
+        for a, b in ((w1a, w1b), (w2a, w2b))
+    ):
+        raise ValueError(f"LoHa projection shape mismatch for {lora_name}")
     dim = w1b.shape[0]
     alpha = lora_sd.get(alpha_key, torch.tensor(dim))
     if isinstance(alpha, torch.Tensor):
@@ -332,8 +430,12 @@ def merge_weights_to_tensor(
         w1a, w1b, w2a, w2b = w1a.to(torch.float16), w1b.to(torch.float16), w2a.to(torch.float16), w2b.to(torch.float16)
 
     # ΔW = ((w1a @ w1b) * (w2a @ w2b)) * scale
-    diff_weight = ((w1a @ w1b) * (w2a @ w2b)) * scale
-    model_weight = model_weight + multiplier * diff_weight
+    if model_weight.dtype == torch.float32:
+        w1a, w1b, w2a, w2b = (w.float() for w in (w1a, w1b, w2a, w2b))
+    result = model_weight.clone()
+    for dest, a, c in zip(result.split(256), w1a.split(256), w2a.split(256)):
+        dest.add_((a @ w1b) * (c @ w2b), alpha=multiplier * scale)
+    model_weight = result
 
     if original_dtype.itemsize == 1:
         model_weight = model_weight.to(original_dtype)

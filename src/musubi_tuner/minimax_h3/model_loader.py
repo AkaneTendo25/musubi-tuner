@@ -81,12 +81,19 @@ def _validate_base_lora_matches(
     model_weight_keys = [key for key in model_keys if key.endswith(".weight")]
     for index, lora_weights in enumerate(lora_weights_list):
         matched = 0
+        if any(".hada_" in key for key in lora_weights):
+            from musubi_tuner.networks.loha import validate_h3_weights
+
+            validate_h3_weights(lora_weights)
         for model_weight_key in model_weight_keys:
             lora_name = _lora_name_for_model_weight(model_weight_key)
             down_key = f"{lora_name}.lora_down.weight"
             up_key = f"{lora_name}.lora_up.weight"
             has_down = down_key in lora_weights
             has_up = up_key in lora_weights
+            if f"{lora_name}.hada_w1_a" in lora_weights:
+                matched += 1
+                continue
             if f"{lora_name}.lokr_w1" in lora_weights:
                 full = f"{lora_name}.lokr_w2" in lora_weights
                 a = f"{lora_name}.lokr_w2_a" in lora_weights
@@ -141,7 +148,11 @@ def _merge_base_loras_into_int8_state_dict(
         for index, lora_weights in enumerate(lora_weights_list):
             down_key = f"{lora_name}.lora_down.weight"
             up_key = f"{lora_name}.lora_up.weight"
-            if f"{lora_name}.lokr_w1" in lora_weights or (down_key in lora_weights and up_key in lora_weights):
+            if (
+                f"{lora_name}.hada_w1_a" in lora_weights
+                or f"{lora_name}.lokr_w1" in lora_weights
+                or (down_key in lora_weights and up_key in lora_weights)
+            ):
                 matches.append((index, down_key, up_key, f"{lora_name}.alpha"))
         if not matches:
             continue
@@ -169,8 +180,10 @@ def _merge_base_loras_into_int8_state_dict(
 
         for index, down_key, up_key, alpha_key in matches:
             lora_weights = lora_weights_list[index]
-            if f"{lora_name}.lokr_w1" in lora_weights:
-                from musubi_tuner.networks.lokr import merge_weights_to_tensor
+            if f"{lora_name}.hada_w1_a" in lora_weights or f"{lora_name}.lokr_w1" in lora_weights:
+                from musubi_tuner.networks import loha, lokr
+
+                merge_weights_to_tensor = (loha if f"{lora_name}.hada_w1_a" in lora_weights else lokr).merge_weights_to_tensor
 
                 merged_weight = merge_weights_to_tensor(
                     merged_weight, lora_name, lora_weights, remaining_keys[index], multipliers[index], calc_device

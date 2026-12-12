@@ -92,14 +92,7 @@ def create_arch_network(
     algo = str(kwargs.pop("algo", "lora")).lower()
     if {"lokr", "lokr_factor", "use_lokr"} & kwargs.keys():
         raise ValueError("Use --network_args algo=lokr factor=8 for H3 LoKr")
-    if algo == "lokr":
-        from .lokr import LoKrModule
-
-        if "factor" in kwargs and "fraction" in kwargs:
-            raise ValueError("Specify only one LoKr factor or fraction")
-        factor = int(kwargs.pop("factor", kwargs.pop("fraction", 8)))
-        if factor < 1:
-            raise ValueError("H3 LoKr factor must be positive")
+    if algo in ("lokr", "loha"):
         if (
             neuron_dropout
             or kwargs.get("loraplus_lr_ratio") is not None
@@ -107,7 +100,23 @@ def create_arch_network(
             or kwargs.get("init", "default") != "default"
             or any(float(kwargs.get(key) or 0) for key in ("rank_dropout", "module_dropout"))
         ):
-            raise ValueError("H3 LoKr does not support dropout, LoRA+, NoRA or custom LoRA initialization")
+            raise ValueError(
+                f"H3 {'LoKr' if algo == 'lokr' else 'LoHa'} does not support dropout, LoRA+, NoRA or custom LoRA initialization"
+            )
+    if algo == "loha":
+        from .loha import LoHaModule
+
+        if {"factor", "fraction"} & kwargs.keys():
+            raise ValueError("LoKr factor and fraction do not apply to LoHa")
+        kwargs.update(module_class=LoHaModule, module_kwargs={"factorized": True})
+    elif algo == "lokr":
+        from .lokr import LoKrModule
+
+        if "factor" in kwargs and "fraction" in kwargs:
+            raise ValueError("Specify only one LoKr factor or fraction")
+        factor = int(kwargs.pop("factor", kwargs.pop("fraction", 8)))
+        if factor < 1:
+            raise ValueError("H3 LoKr factor must be positive")
         # Full-matrix LoKr has no rank. Use unit alpha and scale for portable export.
         network_dim = network_alpha = 1
         kwargs.update(module_class=LoKrModule, module_kwargs={"factor": factor, "full_matrix": True})
@@ -251,6 +260,10 @@ def create_arch_network_from_weights(
     for_inference: bool = False,
     **kwargs,
 ) -> lora.LoRANetwork:
+    if any(".hada_" in key for key in weights_sd):
+        from .loha import create_network_from_weights
+
+        return create_network_from_weights(None, multiplier, weights_sd, text_encoders, unet, for_inference, factorized=True)
     if any(".lokr_" in key for key in weights_sd):
         from .lokr import create_network_from_weights
 

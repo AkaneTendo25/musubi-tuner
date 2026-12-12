@@ -912,7 +912,18 @@ Omit NoRA, LoRA+, SDS, dropout, weight-norm scaling and LoRA-specific fusion fla
 Use `--lora_weight` for H3 inference. To start from an adapter, use `--network_weights FILE --dim_from_weights`
 and omit `factor` and `fraction`. To resume optimizer state, use `--resume` with the original settings.
 
-LoHa is unsupported. Regional `torch.compile` covers all 50 main blocks and both text-refiner blocks; use `--compile` and optionally
+**LoHa** uses the same block ranges and reload options as LoKr. For example, use
+
+```bash
+--network_module networks.loha --network_dim 8 --network_alpha 8 \
+    --h3_lora_targets "attention:20-49;mlp:20-49"
+```
+
+Alternatively, use `networks.lora_minimax_h3` with `--network_args algo=loha`.
+LoHa scales the update by alpha divided by rank. Doubling the rank quadruples the number of factor pairs.
+Omit `factor`, `fraction`, NoRA, LoRA+, SDS, dropout, custom initialization, weight-norm scaling and LoRA-specific fusion flags.
+
+Regional `torch.compile` covers all 50 main blocks and both text-refiner blocks; use `--compile` and optionally
 `--compile_auto_cache_size_limit`, `--compile_fallback_to_eager`, or `--inductor_config KEY=VALUE ...`. GPU compilation requires
 a working Triton installation; on Windows, install a `triton-windows` build compatible with the installed PyTorch and Python
 versions.

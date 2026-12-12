@@ -158,7 +158,7 @@ def test_streamed_adapter_retires_after_replay(monkeypatch, h3, mode):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA block swap")
-@pytest.mark.parametrize("algo,pool", [("nora", 1), ("lokr", 3)])
+@pytest.mark.parametrize("algo,pool", [("nora", 1), ("lokr", 3), ("loha", 3)])
 def test_named_lora_range_replays_first_trainable_block_on_device(algo, pool):
     from test_minimax_h3_model import _tiny_config, _tiny_inputs
 
@@ -176,7 +176,7 @@ def test_named_lora_range_replays_first_trainable_block_on_device(algo, pool):
         38, BlockSwapConfig(device=device, supports_backward=True, h2d_only=True, use_pinned_memory=True, pin_pool_blocks=pool)
     )
     options = dict(item.split("=", 1) for item in args.network_args)
-    options.update({"nora": "forward"} if algo == "nora" else {"algo": "lokr", "factor": "8"})
+    options.update({"nora": {"nora": "forward"}, "loha": {"algo": "loha"}, "lokr": {"algo": "lokr", "factor": "8"}}[algo])
     network = create_arch_network(1.0, 4, 4, None, [], model, **options)
     network.apply_to(None, model, apply_text_encoder=False, apply_unet=True)
     network.to(device)
@@ -197,5 +197,10 @@ def test_named_lora_range_replays_first_trainable_block_on_device(algo, pool):
     assert model.blocks[20].adaln_proj.linear.weight.device.type == "cpu"
     (output.video.square().mean() + output.audio.square().mean()).backward()
     for adapter in first:
-        grad = adapter.lora_up.weight.grad if algo == "nora" else adapter.lokr_w2.grad
+        if algo == "nora":
+            grad = adapter.lora_up.weight.grad
+        elif algo == "loha":
+            grad = adapter.hada_w2_a.grad
+        else:
+            grad = adapter.lokr_w2.grad
         assert grad is not None and grad.is_cuda and torch.isfinite(grad).all() and grad.count_nonzero()
