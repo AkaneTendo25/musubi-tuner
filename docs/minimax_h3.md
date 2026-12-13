@@ -924,7 +924,6 @@ Linear adapters only. Incompatible with NoRA, `init=bimi`, split adapters, dropo
 `factor` (alias `fraction`, default 8) sets the upper bound for each dimension of the smaller matrix. Each axis uses
 the largest divisor within that bound. Both matrices are dense and the update has unit scale, so `--network_dim`
 and `--network_alpha` have no effect. `--network_module networks.lokr` also selects this mode.
-Budget about 690 MiB for an FP32 adapter with these targets on the 50-block H3 model.
 If preview decoding exhausts host RAM, use `--h3_sample_keep_dit_resident` when the GPU has room for the decoder.
 Omit NoRA, LoRA+, SDS, dropout, weight-norm scaling and LoRA-specific fusion flags.
 Use `--lora_weight` for H3 inference. To start from an adapter, use `--network_weights FILE --dim_from_weights`
