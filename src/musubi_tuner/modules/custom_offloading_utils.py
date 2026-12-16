@@ -699,6 +699,10 @@ class TrainableBlockRingOffloader:
 
     def commit(self):
         """Write every resident slot to its CPU master, then restore a forward-ready ring."""
+        # Wait for the default compute stream before D2H writeback so any deferred
+        # backward/optimizer update (e.g. rank 0 when all blocks live in the ring)
+        # has finished before its slot is evicted to the CPU master.
+        self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
         self.copy_stream.synchronize()
         for slot in range(self.B):
             self._evict(slot, writeback=True)
@@ -709,6 +713,7 @@ class TrainableBlockRingOffloader:
         self._phase, self._last_wait_rank = "forward", None
 
     def offload_to_cpu(self, blocks):
+        self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
         self.copy_stream.synchronize()
         for slot in range(self.B):
             self._evict(slot, writeback=True)
@@ -793,6 +798,11 @@ class ModelOffloader(Offloader):
     def prepare_block_devices_before_forward(self, blocks: list[nn.Module]):
         if self.blocks_to_swap is None or self.blocks_to_swap == 0:
             return
+
+        # Drain any outstanding wrap-around worker transfers from a previous
+        # forward pass before synchronously relocating weights on the main thread.
+        for block_idx in list(self.futures.keys()):
+            self._wait_blocks_move(block_idx)
 
         if self.debug:
             print(f"[{self.block_type}] Prepare block devices before forward")
@@ -944,8 +954,12 @@ class _StagedCopier:
             self._staging = [torch.empty(nbytes, dtype=torch.uint8).pin_memory(device=self.device) for _ in range(self.num_staging)]
             self._staging_free = [None] * self.num_staging
 
+    @torch.inference_mode()
     def _run(self, dst_flat: torch.Tensor, src_flat: torch.Tensor, gate_event):
         # runs on the worker thread: pageable->pinned memcpy, then enqueue the async pinned->device H2D
+        # Inference mode is thread-local: inference-created staging/ring buffers
+        # cannot be mutated by this worker unless it enters the mode itself.
+        # These are frozen-weight transport buffers, never autograd operations.
         idx = self._rr
         self._rr = (idx + 1) % self.num_staging
         staging = self._staging[idx]

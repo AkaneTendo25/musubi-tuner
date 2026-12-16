@@ -437,7 +437,8 @@ class Kandinsky6NetworkTrainer(NetworkTrainer):
         references = None
         if reference_paths:
             resources.video_vae.to(accelerator.device)
-            latents = encode_reference_paths(resources.video_vae, reference_paths, width, height, args.ref_pad_value)
+            ref_seed = None if seed is None else int(seed) + 2
+            latents = encode_reference_paths(resources.video_vae, reference_paths, width, height, args.ref_pad_value, seed=ref_seed)
             resources.video_vae.to("cpu")
             clean_memory_on_device(accelerator.device)
             references = latents.permute(0, 2, 3, 1).unsqueeze(0)  # [1,N,h,w,C]

@@ -640,3 +640,36 @@ def test_training_reference_tail_is_clean_and_unsupervised():
     assert captured[0][:, 2:, ..., 32].eq(1).all()
     loss.backward()
     assert model.visual_ref_slot_embeddings.weight.grad.abs().sum(dim=1).gt(0).all()
+
+
+def test_encode_reference_images_seed_is_deterministic_against_global_rng():
+    from types import SimpleNamespace
+    import numpy as np
+    from musubi_tuner.kandinsky6.reference import encode_reference_images
+
+    class _Dist:
+        def __init__(self, shape):
+            self.shape = shape
+
+        def sample(self, generator=None):
+            return torch.randn(self.shape, generator=generator)
+
+    class _StubVAE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.anchor = torch.nn.Parameter(torch.zeros(1))
+            self.config = SimpleNamespace(scaling_factor=0.5)
+
+        def encode(self, pixels):
+            return SimpleNamespace(latent_dist=_Dist((1, 4, 1, 2, 2)))
+
+    vae = _StubVAE()
+    img = np.zeros((16, 16, 3), dtype=np.uint8)
+    first = encode_reference_images(vae, [img], seed=123)
+    torch.manual_seed(999)
+    torch.randn(100)
+    second = encode_reference_images(vae, [img], seed=123)
+    different = encode_reference_images(vae, [img], seed=124)
+
+    assert torch.equal(first, second)
+    assert not torch.equal(first, different)

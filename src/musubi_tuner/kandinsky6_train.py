@@ -329,6 +329,45 @@ class Kandinsky6Trainer(Kandinsky6NetworkTrainer):
         del args, logs
         return getattr(self, "_dense_step_metrics", {})
 
+    @staticmethod
+    def _validate_r2av_reference_coverage(train_dataloader, transformer) -> None:
+        dataset = getattr(train_dataloader, "dataset", None)
+        sub_datasets = getattr(dataset, "datasets", None)
+        if not sub_datasets:
+            return
+        cache_paths: set[str] = set()
+        for sub in sub_datasets:
+            batch_manager = getattr(sub, "batch_manager", None)
+            buckets = getattr(batch_manager, "buckets", None) if batch_manager is not None else None
+            if not buckets:
+                continue
+            for bucket in buckets:
+                for item in bucket:
+                    path = getattr(item, "latent_cache_path", None)
+                    if path and Path(path).is_file():
+                        cache_paths.add(path)
+        if not cache_paths:
+            return
+        from safetensors import safe_open
+
+        with_refs = 0
+        for path in sorted(cache_paths):
+            with safe_open(path, framework="pt") as handle:
+                if any(key.startswith(("varlen_latents_refs_", "latents_refs_")) for key in handle.keys()):
+                    with_refs += 1
+        total = len(cache_paths)
+        logger.info("Kandinsky 6 R2AV dataset reference coverage: %d/%d cached items contain reference latents", with_refs, total)
+        if with_refs == 0:
+            suffix = (
+                " (checkpoint has freshly added, untrained reference slots)"
+                if getattr(transformer, "reference_extension_is_fresh", False)
+                else ""
+            )
+            raise ValueError(
+                f"--task r2av found 0/{total} cached items with reference latents{suffix}; "
+                "verify JSONL 'references' entries and rebuild the latent cache before training"
+            )
+
     def _prepare_with_accelerator(
         self,
         args,
@@ -359,6 +398,8 @@ class Kandinsky6Trainer(Kandinsky6NetworkTrainer):
 
         optimizer, train_dataloader, lr_scheduler = accelerator.prepare(optimizer, train_dataloader, lr_scheduler)
         transformer = accelerator.unwrap_model(network).transformer
+        if args.task == "r2av":
+            self._validate_r2av_reference_coverage(train_dataloader, transformer)
         transformer.train()
         self._install_fused_optimizer(args, accelerator, optimizer)
         # The weights are the trained tensors, so the model runs in BF16 end to end.
@@ -518,19 +559,22 @@ class Kandinsky6Trainer(Kandinsky6NetworkTrainer):
 
         optimizer.step_param = raw_optimizer.step_param
 
-        def make_hook(parameter: torch.nn.Parameter, param_group: dict):
+        def make_hook(parameter: torch.nn.Parameter, group_index: int):
             def grad_hook(_tensor: torch.Tensor) -> None:
                 if not accelerator.sync_gradients:
                     return
-                optimizer.step_param(parameter, param_group)
+                # Look up param_groups dynamically: optimizer.load_state_dict()
+                # on --resume replaces the param_group dict objects, so a
+                # closed-over dict would freeze LR at its pre-resume value.
+                optimizer.step_param(parameter, raw_optimizer.param_groups[group_index])
                 parameter.grad = None
 
             return grad_hook
 
-        for param_group in raw_optimizer.param_groups:
+        for group_index, param_group in enumerate(raw_optimizer.param_groups):
             for parameter in param_group["params"]:
                 if parameter.requires_grad:
-                    parameter.register_post_accumulate_grad_hook(make_hook(parameter, param_group))
+                    parameter.register_post_accumulate_grad_hook(make_hook(parameter, group_index))
 
     def extra_metadata(self, args: argparse.Namespace) -> dict:
         metadata = super().extra_metadata(args)

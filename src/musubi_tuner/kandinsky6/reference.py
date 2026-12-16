@@ -70,17 +70,27 @@ def load_reference_image(path: str) -> Image.Image:
 
 
 @torch.no_grad()
-def encode_reference_images(video_vae, images: Sequence[np.ndarray]) -> Tensor:
+def encode_reference_images(
+    video_vae,
+    images: Sequence[np.ndarray],
+    *,
+    generator: torch.Generator | None = None,
+    seed: int | None = None,
+) -> Tensor:
     """VAE-encode letterboxed uint8 [H,W,3] images to ``[N, C, h, w]`` scaled latents."""
     if not images:
         raise ValueError("encode_reference_images needs at least one image")
     device = next(video_vae.parameters()).device
     dtype = next(video_vae.parameters()).dtype
+    if generator is None and seed is not None:
+        generator = torch.Generator(device=device).manual_seed(int(seed))
     latents = []
     for image in images:
         pixels = torch.from_numpy(np.ascontiguousarray(image)).permute(2, 0, 1).float().div_(127.5).sub_(1.0)
         pixels = pixels[:, None].unsqueeze(0).to(device=device, dtype=dtype)  # [1,3,1,H,W]
-        latent = video_vae.encode(pixels).latent_dist.sample()[0] * video_vae.config.scaling_factor  # [C,1,h,w]
+        dist = video_vae.encode(pixels).latent_dist
+        sampled = dist.sample(generator=generator) if generator is not None else dist.sample()
+        latent = sampled[0] * video_vae.config.scaling_factor  # [C,1,h,w]
         if latent.shape[1] != 1:
             raise ValueError(f"a reference image must encode to one latent frame, got {latent.shape[1]}")
         latents.append(latent[:, 0].float().cpu())
@@ -88,11 +98,18 @@ def encode_reference_images(video_vae, images: Sequence[np.ndarray]) -> Tensor:
 
 
 def encode_reference_paths(
-    video_vae, paths: Sequence[str], width: int, height: int, pad_value: int = DEFAULT_REF_PAD_VALUE
+    video_vae,
+    paths: Sequence[str],
+    width: int,
+    height: int,
+    pad_value: int = DEFAULT_REF_PAD_VALUE,
+    *,
+    generator: torch.Generator | None = None,
+    seed: int | None = None,
 ) -> Tensor:
     """Load, letterbox to ``width x height`` and encode reference images -> ``[N,C,h,w]``."""
     images = [letterbox_reference(load_reference_image(path), width, height, pad_value) for path in paths]
-    return encode_reference_images(video_vae, images)
+    return encode_reference_images(video_vae, images, generator=generator, seed=seed)
 
 
 # ----------------------------------------------------------------------------------------

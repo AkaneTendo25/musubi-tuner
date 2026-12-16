@@ -132,7 +132,7 @@ def main(argv: list[str] | None = None) -> None:
     video_vae.requires_grad_(False).eval()
     references = None
     if args.ref:
-        latents = encode_reference_paths(video_vae, args.ref, width, height, args.ref_pad_value)
+        latents = encode_reference_paths(video_vae, args.ref, width, height, args.ref_pad_value, seed=args.seed + 2)
         references = latents.permute(0, 2, 3, 1).unsqueeze(0)  # [1,N,h,w,C]
     video_vae.to(cpu)
 

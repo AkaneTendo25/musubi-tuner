@@ -691,3 +691,54 @@ def test_triton_public_step_falls_back_for_unsupported_bf16_parameters(shape, be
     no_grad_optimizer.step_param(untouched, no_grad_optimizer.param_groups[0])
     assert torch.equal(untouched, before)
     assert no_grad_optimizer.state[untouched] == {}
+
+
+def test_fused_adafactor_reads_post_resume_lr_after_load_state_dict():
+    from types import SimpleNamespace
+    from transformers import Adafactor
+
+    torch.manual_seed(7)
+    param = torch.nn.Parameter(torch.ones(8, 8, dtype=torch.bfloat16))
+    optimizer = Adafactor(
+        [param],
+        lr=0.0,
+        scale_parameter=False,
+        relative_step=False,
+        warmup_init=False,
+    )
+    accelerator = SimpleNamespace(num_processes=1, sync_gradients=True)
+    args = SimpleNamespace(optimizer_type="Adafactor", fused_backward_pass=True, adafactor_triton=False)
+    ft.Kandinsky6Trainer._install_fused_optimizer(args, accelerator, optimizer)
+
+    # Simulate resume replacing param_groups dicts with a non-zero LR.
+    saved = optimizer.state_dict()
+    saved["param_groups"][0]["lr"] = 1e-1
+    optimizer.load_state_dict(saved)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-1)
+
+    before = param.detach().clone()
+    loss = (param.float() ** 2).sum()
+    loss.backward()
+    assert param.grad is None
+    assert not torch.equal(param, before), "fused backward hook used stale pre-resume param_group with lr=0"
+
+
+def test_r2av_reference_coverage_guard_rejects_empty_refs_and_accepts_populated(tmp_path):
+    from types import SimpleNamespace
+    from safetensors.torch import save_file
+
+    plain_cache = tmp_path / "plain_k6.safetensors"
+    save_file({"latents_2x2": torch.zeros(1, 16, 2, 2)}, str(plain_cache))
+    ref_cache = tmp_path / "ref_k6.safetensors"
+    save_file({"latents_2x2": torch.zeros(1, 16, 2, 2), "varlen_latents_refs_2x2": torch.zeros(1, 16, 2, 2)}, str(ref_cache))
+
+    def _loader(paths):
+        items = [SimpleNamespace(latent_cache_path=str(p)) for p in paths]
+        sub = SimpleNamespace(batch_manager=SimpleNamespace(buckets=[items]))
+        return SimpleNamespace(dataset=SimpleNamespace(datasets=[sub]))
+
+    transformer = SimpleNamespace(reference_extension_is_fresh=True)
+    with pytest.raises(ValueError, match="0/1 cached items with reference latents"):
+        ft.Kandinsky6Trainer._validate_r2av_reference_coverage(_loader([plain_cache]), transformer)
+
+    ft.Kandinsky6Trainer._validate_r2av_reference_coverage(_loader([plain_cache, ref_cache]), transformer)
