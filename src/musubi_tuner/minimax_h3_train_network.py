@@ -284,6 +284,78 @@ def _eval_cfg_consistency_scale(
     return scale.reshape(-1, *([1] * (target.ndim - 1)))
 
 
+def _apply_token_refiner_lr_scale(
+    trainable_params,
+    network,
+    scale: float,
+    default_lr: float,
+):
+    """Split optimizer parameter groups so token_refiner adapter parameters use scaled LR."""
+    if not math.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"--h3_token_refiner_lr_scale must be finite and > 0; got {scale!r}")
+    if scale == 1.0:
+        return trainable_params
+    if network is None:
+        raise ValueError("--h3_token_refiner_lr_scale != 1.0 requires a trainable adapter network")
+
+    refiner_param_ids: set[int] = set()
+    unet_loras = getattr(network, "unet_loras", None)
+    if unet_loras is not None:
+        for module in unet_loras:
+            name = str(getattr(module, "lora_name", "") or getattr(module, "org_module_name", ""))
+            if "token_refiner" in name:
+                for param in module.parameters():
+                    refiner_param_ids.add(id(param))
+    else:
+        for name, param in network.named_parameters():
+            if "token_refiner" in name:
+                refiner_param_ids.add(id(param))
+
+    if not refiner_param_ids:
+        raise ValueError(
+            "--h3_token_refiner_lr_scale != 1.0 requires trainable token_refiner adapter parameters "
+            "(enable --h3_lora_token_refiner)"
+        )
+
+    if not trainable_params:
+        raise ValueError("--h3_token_refiner_lr_scale != 1.0 received empty trainable_params")
+
+    # Handle flat parameter list as a single implicit group.
+    if not isinstance(trainable_params[0], dict):
+        params = list(trainable_params)
+        ordinary = [p for p in params if id(p) not in refiner_param_ids]
+        refiner = [p for p in params if id(p) in refiner_param_ids]
+        if not refiner:
+            raise ValueError("--h3_token_refiner_lr_scale != 1.0 found no token_refiner parameters in trainable_params")
+        groups = []
+        if ordinary:
+            groups.append({"params": ordinary, "lr": float(default_lr)})
+        groups.append({"params": refiner, "lr": float(default_lr) * float(scale)})
+        return groups
+
+    groups = []
+    matched_refiner = 0
+    for group in trainable_params:
+        params = list(group["params"])
+        ordinary = [p for p in params if id(p) not in refiner_param_ids]
+        refiner = [p for p in params if id(p) in refiner_param_ids]
+        if ordinary:
+            ordinary_group = dict(group)
+            ordinary_group["params"] = ordinary
+            groups.append(ordinary_group)
+        if refiner:
+            matched_refiner += len(refiner)
+            refiner_group = dict(group)
+            refiner_group["params"] = refiner
+            base_lr = float(group["lr"]) if "lr" in group and group["lr"] is not None else float(default_lr)
+            refiner_group["lr"] = base_lr * float(scale)
+            groups.append(refiner_group)
+
+    if matched_refiner == 0:
+        raise ValueError("--h3_token_refiner_lr_scale != 1.0 found no token_refiner parameters in trainable_params")
+    return groups
+
+
 def cfg_consistency_loss(
     adapted_prompt: H3ModelPrediction,
     adapted_empty: H3ModelPrediction,
@@ -5175,10 +5247,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             )
         cfg_weight = float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)
         cfg_prob = float(getattr(args, "h3_cfg_consistency_probability", 1.0))
+        refiner_lr_scale = float(getattr(args, "h3_token_refiner_lr_scale", 1.0))
         if not math.isfinite(cfg_weight) or cfg_weight < 0:
             raise ValueError("--h3_cfg_consistency_weight must be finite and non-negative")
         if not math.isfinite(cfg_prob) or not (0.0 < cfg_prob <= 1.0):
             raise ValueError("--h3_cfg_consistency_probability must lie in (0, 1]")
+        if not math.isfinite(refiner_lr_scale) or refiner_lr_scale <= 0.0:
+            raise ValueError("--h3_token_refiner_lr_scale must be finite and > 0")
         if cfg_weight > 0:
             self._cfg_consistency_video_scales = _parse_cfg_consistency_scales(
                 getattr(args, "h3_cfg_consistency_video_scale", "1.07,2.09,3.31,3.59"),
@@ -7091,6 +7166,15 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if getattr(args, "h3_rollout_supervision", False):
                 self._register_rollout_inactive_state_hooks(args, accelerator)
                 self._register_privileged_teacher_ema_state_hooks(args, accelerator, transformer, network)
+            refiner_lr_scale = float(getattr(args, "h3_token_refiner_lr_scale", 1.0))
+            if refiner_lr_scale != 1.0:
+                unwrapped_net = accelerator.unwrap_model(network) if network is not None else None
+                trainable_params = _apply_token_refiner_lr_scale(
+                    trainable_params,
+                    unwrapped_net,
+                    refiner_lr_scale,
+                    float(getattr(args, "learning_rate", 0.0) or 0.0),
+                )
         del args, network, transformer
         if self._crepa is None:
             return trainable_params
@@ -12876,6 +12960,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0) > 0
                 else {}
             ),
+            **(
+                {
+                    "ss_h3_token_refiner_lr_scale": str(float(getattr(args, "h3_token_refiner_lr_scale", 1.0))),
+                }
+                if float(getattr(args, "h3_token_refiner_lr_scale", 1.0)) != 1.0
+                else {}
+            ),
             "ss_h3_projection_scale": str(getattr(args, "h3_projection_scale", None) or "off"),
             "ss_h3_guidance_null_anchor_weight": str(getattr(args, "h3_guidance_null_anchor_weight", 0.0)),
             "ss_h3_guidance_null_anchor_weight_end": str(getattr(args, "h3_guidance_null_anchor_weight_end", None)),
@@ -14133,6 +14224,12 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--h3_cfg_consistency_staged",
         action="store_true",
         help="stage the empty-branch backward before the prompted forward to avoid holding two live autograd graphs in VRAM",
+    )
+    parser.add_argument(
+        "--h3_token_refiner_lr_scale",
+        type=float,
+        default=1.0,
+        help="opt-in learning-rate multiplier for trainable token_refiner adapter parameter groups (default 1.0 = unchanged)",
     )
     parser.add_argument(
         "--h3_projection_scale",
