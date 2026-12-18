@@ -331,6 +331,7 @@ def test_public_h3_training_options_have_dashboard_fields() -> None:
         "h3_freeze_blocks",
         "h3_freeze_params",
         "h3_token_refiner_lr_scale",
+        "h3_lora_lr_multipliers",
         "h3_log_step_telemetry",
     }
     assert not ((dense - adapter) | dense_only) - cli_only - type(project.h3_full_finetune).model_fields.keys()

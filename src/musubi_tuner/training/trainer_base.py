@@ -207,8 +207,10 @@ class NetworkTrainer:
 
         lrs = lr_scheduler.get_last_lr()
         for i, lr in enumerate(lrs):
-            if lr_descriptions is not None:
+            if lr_descriptions is not None and i < len(lr_descriptions):
                 lr_desc = lr_descriptions[i]
+            elif lr_descriptions is not None:
+                lr_desc = f"group{i}"
             else:
                 idx = i - (0 if network_train_unet_only else 1)
                 if idx == -1:
@@ -1973,6 +1975,8 @@ class NetworkTrainer:
         optimizer_name, optimizer_args, optimizer, optimizer_train_fn, optimizer_eval_fn = self.get_optimizer(
             args, trainable_params
         )
+        if lr_descriptions is not None and len(optimizer.param_groups) != len(lr_descriptions):
+            lr_descriptions = [f"group{idx}" for idx in range(len(optimizer.param_groups))]
 
         # prepare dataloader
 

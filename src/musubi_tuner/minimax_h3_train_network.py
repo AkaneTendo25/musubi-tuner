@@ -284,6 +284,197 @@ def _eval_cfg_consistency_scale(
     return scale.reshape(-1, *([1] * (target.ndim - 1)))
 
 
+def _split_lora_lr_multiplier_entries(spec: str) -> list[str]:
+    """Split a comma- or semicolon-delimited regex=mult spec outside brackets/braces/parens."""
+    entries: list[str] = []
+    buf: list[str] = []
+    char_class_stage = 0  # 0=outside, 1=just saw '[', 2=just saw '[^', 3=inside body
+    brace_depth = 0
+    paren_depth = 0
+    escaped = False
+    for ch in spec:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            if char_class_stage in (1, 2):
+                char_class_stage = 3
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if char_class_stage > 0:
+            buf.append(ch)
+            if char_class_stage == 1:
+                char_class_stage = 2 if ch == "^" else 3
+            elif char_class_stage == 2:
+                char_class_stage = 3
+            elif ch == "]":
+                char_class_stage = 0
+            continue
+        if ch == "[":
+            char_class_stage = 1
+            buf.append(ch)
+        elif ch == "{":
+            brace_depth += 1
+            buf.append(ch)
+        elif ch == "}" and brace_depth > 0:
+            brace_depth -= 1
+            buf.append(ch)
+        elif ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+        elif ch in (",", ";") and brace_depth == 0 and paren_depth == 0:
+            item = "".join(buf).strip()
+            if not item:
+                raise ValueError(f"--h3_lora_lr_multipliers contains an empty entry in {spec!r}")
+            entries.append(item)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if not tail:
+        raise ValueError(f"--h3_lora_lr_multipliers contains an empty trailing entry in {spec!r}")
+    entries.append(tail)
+    return entries
+
+
+def _parse_lora_lr_multipliers(spec: str | None) -> list[tuple[str, re.Pattern[str], float]]:
+    """Parse --h3_lora_lr_multipliers into validated (pattern_str, regex, mult) rules."""
+    raw = str(spec or "").strip()
+    if not raw:
+        return []
+    rules: list[tuple[str, re.Pattern[str], float]] = []
+    seen_patterns: set[str] = set()
+    for entry in _split_lora_lr_multiplier_entries(raw):
+        if "=" not in entry:
+            raise ValueError(f"--h3_lora_lr_multipliers entry {entry!r} must have 'PATTERN=MULTIPLIER' syntax")
+        pattern_str, mult_str = entry.rsplit("=", 1)
+        pattern_str = pattern_str.strip()
+        mult_str = mult_str.strip()
+        if not pattern_str:
+            raise ValueError(f"--h3_lora_lr_multipliers entry {entry!r} has an empty pattern")
+        if pattern_str in seen_patterns:
+            raise ValueError(f"--h3_lora_lr_multipliers contains duplicate pattern {pattern_str!r}")
+        try:
+            compiled = re.compile(pattern_str)
+        except re.error as exc:
+            raise ValueError(f"--h3_lora_lr_multipliers invalid regex {pattern_str!r}: {exc}") from exc
+        try:
+            mult = float(mult_str)
+        except ValueError as exc:
+            raise ValueError(f"--h3_lora_lr_multipliers invalid multiplier {mult_str!r} for pattern {pattern_str!r}") from exc
+        if not math.isfinite(mult) or mult <= 0.0:
+            raise ValueError(f"--h3_lora_lr_multipliers multiplier must be finite and > 0; got {mult!r} for {pattern_str!r}")
+        seen_patterns.add(pattern_str)
+        rules.append((pattern_str, compiled, mult))
+    return rules
+
+
+def _apply_lora_lr_multipliers(
+    trainable_params,
+    network,
+    spec: str | None,
+    default_lr: float,
+):
+    """Split optimizer parameter groups by non-overlapping regex LR multipliers on LoRA module names."""
+    rules = _parse_lora_lr_multipliers(spec)
+    if not rules:
+        return trainable_params
+    if network is None:
+        raise ValueError("--h3_lora_lr_multipliers requires a trainable adapter network")
+    if not trainable_params:
+        raise ValueError("--h3_lora_lr_multipliers received empty trainable_params")
+
+    param_to_rule: dict[int, int] = {}
+    rule_module_counts = [0] * len(rules)
+    unmatched_modules = 0
+
+    unet_loras = getattr(network, "unet_loras", None)
+    if unet_loras is not None:
+        named_items = [
+            (str(getattr(module, "lora_name", "") or getattr(module, "org_module_name", "")), list(module.parameters()))
+            for module in unet_loras
+        ]
+    else:
+        named_items = [(name, [param]) for name, param in network.named_parameters()]
+
+    for name, params in named_items:
+        matched_indices = [idx for idx, (_, regex, _) in enumerate(rules) if regex.search(name) is not None]
+        if len(matched_indices) > 1:
+            conflict = ", ".join(repr(rules[idx][0]) for idx in matched_indices)
+            raise ValueError(f"--h3_lora_lr_multipliers module {name!r} matched multiple patterns: {conflict}")
+        if len(matched_indices) == 1:
+            rule_idx = matched_indices[0]
+            rule_module_counts[rule_idx] += 1
+            for param in params:
+                param_to_rule[id(param)] = rule_idx
+        else:
+            unmatched_modules += 1
+
+    unused_module_rules = [rules[idx][0] for idx, count in enumerate(rule_module_counts) if count == 0]
+    if unused_module_rules:
+        raise ValueError(
+            "--h3_lora_lr_multipliers pattern(s) matched 0 adapter modules: " + ", ".join(repr(p) for p in unused_module_rules)
+        )
+
+    if not isinstance(trainable_params[0], dict):
+        input_groups = [{"params": list(trainable_params), "lr": float(default_lr)}]
+    else:
+        input_groups = trainable_params
+
+    groups: list[dict] = []
+    rule_param_counts = [0] * len(rules)
+    unmatched_param_count = 0
+    seen_param_ids: set[int] = set()
+    for group in input_groups:
+        buckets: dict[int | None, list[torch.nn.Parameter]] = {}
+        for param in group["params"]:
+            pid = id(param)
+            if pid in seen_param_ids:
+                raise ValueError("--h3_lora_lr_multipliers received duplicate parameter across trainable_params")
+            seen_param_ids.add(pid)
+            ridx = param_to_rule.get(pid)
+            buckets.setdefault(ridx, []).append(param)
+        base_lr = float(group["lr"]) if "lr" in group and group["lr"] is not None else float(default_lr)
+        ordered_keys: list[int | None] = ([None] if None in buckets else []) + [idx for idx in range(len(rules)) if idx in buckets]
+        for ridx in ordered_keys:
+            bucket_params = buckets[ridx]
+            new_group = dict(group)
+            new_group["params"] = bucket_params
+            if ridx is None:
+                unmatched_param_count += len(bucket_params)
+                if "lr" not in new_group or new_group["lr"] is None:
+                    new_group["lr"] = base_lr
+            else:
+                rule_param_counts[ridx] += len(bucket_params)
+                new_group["lr"] = base_lr * float(rules[ridx][2])
+            groups.append(new_group)
+
+    unused_param_rules = [rules[idx][0] for idx, count in enumerate(rule_param_counts) if count == 0]
+    if unused_param_rules:
+        raise ValueError(
+            "--h3_lora_lr_multipliers pattern(s) matched 0 trainable parameters: " + ", ".join(repr(p) for p in unused_param_rules)
+        )
+
+    summary_parts = [
+        f"{rules[idx][0]}={rules[idx][2]:g} ({rule_module_counts[idx]} mods/{rule_param_counts[idx]} params)"
+        for idx in range(len(rules))
+    ]
+    logger.info(
+        "Applied --h3_lora_lr_multipliers (%d rules, %d unmatched default-1.0 modules / %d params, %d optimizer groups): %s",
+        len(rules),
+        unmatched_modules,
+        unmatched_param_count,
+        len(groups),
+        "; ".join(summary_parts),
+    )
+    return groups
+
+
 def _apply_token_refiner_lr_scale(
     trainable_params,
     network,
@@ -5285,12 +5476,17 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         cfg_weight = float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)
         cfg_prob = float(getattr(args, "h3_cfg_consistency_probability", 1.0))
         refiner_lr_scale = float(getattr(args, "h3_token_refiner_lr_scale", 1.0))
+        lora_lr_multipliers = str(getattr(args, "h3_lora_lr_multipliers", "") or "").strip()
         if not math.isfinite(cfg_weight) or cfg_weight < 0:
             raise ValueError("--h3_cfg_consistency_weight must be finite and non-negative")
         if not math.isfinite(cfg_prob) or not (0.0 < cfg_prob <= 1.0):
             raise ValueError("--h3_cfg_consistency_probability must lie in (0, 1]")
         if not math.isfinite(refiner_lr_scale) or refiner_lr_scale <= 0.0:
             raise ValueError("--h3_token_refiner_lr_scale must be finite and > 0")
+        if lora_lr_multipliers:
+            _parse_lora_lr_multipliers(lora_lr_multipliers)
+            if refiner_lr_scale != 1.0:
+                raise ValueError("--h3_lora_lr_multipliers cannot be combined with --h3_token_refiner_lr_scale != 1.0")
         if cfg_weight > 0:
             self._cfg_consistency_video_scales = _parse_cfg_consistency_scales(
                 getattr(args, "h3_cfg_consistency_video_scale", "1.07,2.09,3.31,3.59"),
@@ -7207,6 +7403,15 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 self._register_rollout_inactive_state_hooks(args, accelerator)
                 self._register_privileged_teacher_ema_state_hooks(args, accelerator, transformer, network)
             refiner_lr_scale = float(getattr(args, "h3_token_refiner_lr_scale", 1.0))
+            lora_lr_multipliers = str(getattr(args, "h3_lora_lr_multipliers", "") or "").strip()
+            base_group_template = (
+                {k: v for k, v in trainable_params[0].items() if k != "params"}
+                if trainable_params and isinstance(trainable_params[0], dict)
+                else {"lr": float(getattr(args, "learning_rate", 0.0) or 0.0)}
+            )
+            lr_groups_split = False
+            if lora_lr_multipliers and refiner_lr_scale != 1.0:
+                raise ValueError("--h3_lora_lr_multipliers cannot be combined with --h3_token_refiner_lr_scale != 1.0")
             if refiner_lr_scale != 1.0:
                 unwrapped_net = accelerator.unwrap_model(network) if network is not None else None
                 trainable_params = _apply_token_refiner_lr_scale(
@@ -7215,6 +7420,23 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     refiner_lr_scale,
                     float(getattr(args, "learning_rate", 0.0) or 0.0),
                 )
+                lr_groups_split = True
+            elif lora_lr_multipliers:
+                unwrapped_net = accelerator.unwrap_model(network) if network is not None else None
+                trainable_params = _apply_lora_lr_multipliers(
+                    trainable_params,
+                    unwrapped_net,
+                    lora_lr_multipliers,
+                    float(getattr(args, "learning_rate", 0.0) or 0.0),
+                )
+                lr_groups_split = True
+        else:
+            base_group_template = (
+                {k: v for k, v in trainable_params[0].items() if k != "params"}
+                if trainable_params and isinstance(trainable_params[0], dict)
+                else {}
+            )
+            lr_groups_split = False
         del args, network, transformer
         if self._crepa is None:
             return trainable_params
@@ -7222,7 +7444,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if not trainable_params or not isinstance(trainable_params[0], dict) or "params" not in trainable_params[0]:
             raise TypeError("MiniMax H3 CREPA requires the network optimizer parameters to use named parameter groups")
         groups = [dict(group) for group in trainable_params]
-        groups[0]["params"] = [*groups[0]["params"], *self._crepa.projector.parameters()]
+        if lr_groups_split:
+            crepa_group = dict(base_group_template)
+            crepa_group["params"] = list(self._crepa.projector.parameters())
+            groups.append(crepa_group)
+        else:
+            groups[0]["params"] = [*groups[0]["params"], *self._crepa.projector.parameters()]
         return groups
 
     def extra_gradient_params(self) -> list[torch.nn.Parameter]:
@@ -13036,6 +13263,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if float(getattr(args, "h3_token_refiner_lr_scale", 1.0)) != 1.0
                 else {}
             ),
+            **(
+                {
+                    "ss_h3_lora_lr_multipliers": str(getattr(args, "h3_lora_lr_multipliers", "")).strip(),
+                }
+                if str(getattr(args, "h3_lora_lr_multipliers", "") or "").strip()
+                else {}
+            ),
             "ss_h3_projection_scale": str(getattr(args, "h3_projection_scale", None) or "off"),
             "ss_h3_guidance_null_anchor_weight": str(getattr(args, "h3_guidance_null_anchor_weight", 0.0)),
             "ss_h3_guidance_null_anchor_weight_end": str(getattr(args, "h3_guidance_null_anchor_weight_end", None)),
@@ -14307,6 +14541,16 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         type=float,
         default=1.0,
         help="opt-in learning-rate multiplier for trainable token_refiner adapter parameter groups (default 1.0 = unchanged)",
+    )
+    parser.add_argument(
+        "--h3_lora_lr_multipliers",
+        type=str,
+        default="",
+        help=(
+            "opt-in comma- or semicolon-separated regex=multiplier rules applied to trainable LoRA module names "
+            "(each rule must match >=1 module, modules may match at most 1 rule, unmatched modules keep 1.0x; "
+            "mutually exclusive with --h3_token_refiner_lr_scale != 1.0)"
+        ),
     )
     parser.add_argument(
         "--h3_projection_scale",
