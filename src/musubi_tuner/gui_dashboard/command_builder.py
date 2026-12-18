@@ -1313,6 +1313,7 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
             "h3_null_anchor_reuse_empty",
             "h3_null_anchor_shared_draws",
             "h3_cfg_consistency_staged",
+            "h3_log_step_telemetry",
             "h3_varlen_padding",
             "h3_sample_keep_dit_resident",
         )

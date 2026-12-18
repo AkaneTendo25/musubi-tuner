@@ -4878,6 +4878,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError("--h3_reamplify_scale is supported only for stock LoRA training")
 
     def handle_model_specific_args(self, args: argparse.Namespace):
+        self._h3_nan_guard_enabled = bool(getattr(args, "h3_log_step_telemetry", False))
         self._validate_fused_precision(args)
         if getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4":
             raise ValueError("--h3_quartet2_backward supports nvfp4 only")
@@ -6006,6 +6007,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             return
         # Apply the same correction after auxiliary, item or group weighting.
         loss = self._scale_backward_loss(loss)
+        if getattr(self, "_h3_nan_guard_enabled", False) and not bool(torch.isfinite(loss).all().item()):
+            sample_val = loss.detach().float().reshape(-1)[0].item() if loss.numel() else float("nan")
+            raise FloatingPointError(f"Non-finite H3 training loss detected before backward: {sample_val!r}")
         # The hook and trainer share this accelerator, including on autograd
         # worker threads. A live loss returned to backward_loss is always final.
         if final or not getattr(accelerator, "_h3_final_backward", False):
@@ -10466,11 +10470,38 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._batch_backward_performed = not self._batch_read_only
         return torch.stack(losses).mean(), averaged_metrics
 
+    def _step_telemetry_metrics(self, batch: dict, inputs, *, conditioning: str = "prompt") -> dict[str, float]:
+        """Lightweight per-step observability for --h3_log_step_telemetry."""
+        out: dict[str, float] = {}
+        if getattr(inputs, "video_sigma", None) is not None:
+            out["h3/video_sigma_effective"] = float(_step_video_sigma(inputs))
+        task_raw = batch.get(H3_CONDITIONING_TASK_KEY)
+        task_ids: list[int] = []
+        if isinstance(task_raw, torch.Tensor):
+            if task_raw.numel() > 0:
+                task_ids = [int(v) for v in task_raw.detach().reshape(-1).tolist()]
+        elif isinstance(task_raw, (list, tuple)):
+            for elem in task_raw:
+                if isinstance(elem, torch.Tensor) and elem.numel() > 0:
+                    task_ids.extend(int(v) for v in elem.detach().reshape(-1).tolist())
+                elif isinstance(elem, (int, float)):
+                    task_ids.append(int(elem))
+        elif isinstance(task_raw, (int, float)):
+            task_ids = [int(task_raw)]
+        if task_ids:
+            out["h3/mode_t2va"] = sum(1.0 for t in task_ids if t == H3_CONDITIONING_TASK_IDS["t2va"]) / len(task_ids)
+            out["h3/mode_i2va"] = sum(1.0 for t in task_ids if t == H3_CONDITIONING_TASK_IDS["i2va"]) / len(task_ids)
+        out["h3/caption_dropped"] = float(conditioning == "empty")
+        return out
+
     def backward_loss(self, accelerator: Accelerator, loss: torch.Tensor) -> None:
         try:
             if getattr(self, "_batch_backward_performed", False):
                 self._batch_backward_performed = False
                 return
+            if getattr(self, "_h3_nan_guard_enabled", False) and not bool(torch.isfinite(loss).all().item()):
+                sample_val = loss.detach().float().reshape(-1)[0].item() if loss.numel() else float("nan")
+                raise FloatingPointError(f"Non-finite H3 training loss detected in backward_loss: {sample_val!r}")
             super().backward_loss(accelerator, loss)
         finally:
             # Checkpoint recomputation needs the hook capture through backward,
@@ -12128,6 +12159,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             # Only reported when the feature is on, so an existing run's metric
             # set is unchanged.
             metrics["h3/caption_dropped"] = float(conditioning == "empty")
+        if getattr(args, "h3_log_step_telemetry", False):
+            metrics.update(self._step_telemetry_metrics(batch, inputs, conditioning=conditioning))
         if args.h3_qwen_control_dropout_rate > 0:
             # Only reported when the feature is on, so an existing run's metric
             # set is unchanged.
@@ -13952,6 +13985,14 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help=(
             "report the data step's video loss under loss/video/bin<k> for the shifted-sigma bin it fell in "
             "(edges 0.5, 0.8, 0.9), so where learning happens along the schedule is visible during training"
+        ),
+    )
+    parser.add_argument(
+        "--h3_log_step_telemetry",
+        action="store_true",
+        help=(
+            "report effective video sigma, conditioning mode fractions (t2va/i2va), and caption_dropped per step, "
+            "and fail fast on non-finite training loss before backward"
         ),
     )
     parser.add_argument(

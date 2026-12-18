@@ -327,7 +327,12 @@ def test_public_h3_training_options_have_dashboard_fields() -> None:
     dense_only = {"h3_quartet2_ffn", "h3_quartet2_backward", "h3_quartet2_bf16_tail"}
     assert not adapter - shared_cache - dense_only - type(project.training).model_fields.keys()
     assert shared_cache <= type(project.caching).model_fields.keys()
-    cli_only = {"h3_freeze_blocks", "h3_freeze_params", "h3_token_refiner_lr_scale"}
+    cli_only = {
+        "h3_freeze_blocks",
+        "h3_freeze_params",
+        "h3_token_refiner_lr_scale",
+        "h3_log_step_telemetry",
+    }
     assert not ((dense - adapter) | dense_only) - cli_only - type(project.h3_full_finetune).model_fields.keys()
 
     dashboard = Path(__file__).resolve().parents[1] / "src/musubi_tuner/gui_dashboard"

@@ -427,6 +427,7 @@ class TrainingConfig(BaseModel):
     h3_cfg_consistency_audio_scale: str = ""
     h3_cfg_consistency_staged: bool = False
     h3_token_refiner_lr_scale: float = 1.0
+    h3_log_step_telemetry: bool = False
     block_swap_pin_pool_blocks: int = 1
     h3_validation_field_probe: bool = False
     h3_validation_rollout_probe: int = 0

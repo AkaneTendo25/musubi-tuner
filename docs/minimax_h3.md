@@ -2412,6 +2412,7 @@ Field length alone does not measure alignment, so check the cosine too.
 | `loss/cfg_consistency`, `loss/cfg_consistency_video`, `loss/cfg_consistency_audio` | `--h3_cfg_consistency_weight` | Mean squared error after dividing the guided prediction error by the guidance scale, before weighting by `W / P`. |
 | `val/field_if_null_pinned` | field probe | Field length the adapter would have if its empty branch were held at the base's. |
 | `h3/sigma_video`, `h3/sigma_audio` | always | Mean shifted sigma of the step's draw per modality. |
+| `h3/video_sigma_effective`, `h3/mode_t2va`, `h3/mode_i2va`, `h3/caption_dropped` | `--h3_log_step_telemetry` | Effective video sigma, per-step `t2va`/`i2va` conditioning fractions, and empty-caption indicator; also enables a fast-fail non-finite loss check before backward. |
 | `h3/*_active`, `h3/caption_dropped`, `h3/no_active_target` | the corresponding flag | 1.0 on steps where that path fired (guidance branch, base preservation, DOP, null anchor, rollout, caption or control dropout); `no_active_target` flags a step with nothing to supervise. |
 | `*_std` | `--h3_validation_std` | Per-clip standard deviation of the pooled metric. |
 
