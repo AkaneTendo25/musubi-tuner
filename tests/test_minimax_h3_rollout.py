@@ -1801,7 +1801,7 @@ def test_rollout_is_recorded_in_adapter_metadata(tmp_path):
     assert metadata["ss_h3_rollout_probability"] == "0.25"
     assert metadata["ss_h3_rollout_steps"] == "6"
     assert metadata["ss_h3_rollout_window"] == "3"
-    assert metadata["ss_h3_rollout_teacher"] == str(teacher)
+    assert metadata["ss_h3_rollout_teacher"] == teacher.name
     assert MiniMaxH3NetworkTrainer().extra_metadata(_flag_args())["ss_h3_rollout_supervision"] == "False"
 
 

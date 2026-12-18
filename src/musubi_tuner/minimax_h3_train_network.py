@@ -1795,6 +1795,42 @@ class _H3StepMetrics(dict[str, float | torch.Tensor]):
         self.element_counts = [] if result is None else [(result.video_elements, result.audio_elements)]
 
 
+def _metadata_path_name(value: object, *, default: str = "none") -> str:
+    """Strip directory components from path-valued checkpoint metadata."""
+    if value is None:
+        return default
+    raw = str(value).strip()
+    if not raw or raw.lower() == default:
+        return default
+    cleaned = raw.rstrip("/\\")
+    if not cleaned:
+        return default
+    parts = [part for part in re.split(r"[/\\]+", cleaned) if part]
+    if not parts or re.fullmatch(r"[A-Za-z]:", parts[-1]):
+        return default
+    return parts[-1]
+
+
+def _sanitize_crepa_metadata_json(crepa_config: object | None) -> str:
+    """Serialize CREPA config for checkpoint metadata without leaking local paths."""
+    if crepa_config is None:
+        return "disabled"
+    payload = json.loads(crepa_config.to_json())
+    dino_model = payload.get("dino_model")
+    if isinstance(dino_model, str):
+        raw = dino_model.strip()
+        is_local_path = (
+            raw.startswith(("/", "\\", "~", "./", "../", ".\\", "..\\"))
+            or "\\" in raw
+            or bool(re.match(r"^[A-Za-z]:", raw))
+            or raw.count("/") > 1
+            or (bool(raw) and os.path.exists(raw))
+        )
+        if is_local_path:
+            payload["dino_model"] = _metadata_path_name(raw, default="") or raw
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
 class MiniMaxH3NetworkTrainer(NetworkTrainer):
     @staticmethod
     def _build_audio_only_spatial_tokens(audio_latents: torch.Tensor) -> torch.Tensor:
@@ -12922,7 +12958,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 else f"{self._guidance_scale_range[0]},{self._guidance_scale_range[1]}"
             ),
             "ss_h3_guidance_distillation_probability": str(args.h3_guidance_distillation_probability),
-            "ss_h3_overlay_weights": str(getattr(args, "h3_overlay_weights", None) or "none"),
+            "ss_h3_overlay_weights": _metadata_path_name(getattr(args, "h3_overlay_weights", None)),
             "ss_h3_base_weights_runtime_attach": str(bool(getattr(args, "h3_base_weights_runtime_attach", False))),
             "ss_h3_overlay_weights_multiplier": str(getattr(args, "h3_overlay_weights_multiplier", 1.0)),
             "ss_h3_overlay_training_only": str(bool(getattr(args, "h3_overlay_training_only", False))),
@@ -13026,9 +13062,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_adapter_prompt_only": str(bool(getattr(args, "h3_adapter_prompt_only", False))),
             "ss_h3_guidance_scale_sigma_max": str(float(getattr(args, "h3_guidance_scale_sigma_max", 1.0))),
             "ss_h3_adapter_ema_decay": str(float(getattr(args, "h3_adapter_ema_decay", 0.0) or 0.0)),
-            "ss_h3_measured_variance_weighting": str(getattr(args, "h3_measured_variance_weighting", None) or "none"),
+            "ss_h3_measured_variance_weighting": _metadata_path_name(getattr(args, "h3_measured_variance_weighting", None)),
             "ss_h3_measured_variance_weight_max": str(float(getattr(args, "h3_measured_variance_weight_max", 4.0))),
-            "ss_h3_rollout_teacher": str(getattr(args, "h3_rollout_teacher_config", None) or "none"),
+            "ss_h3_rollout_teacher": _metadata_path_name(getattr(args, "h3_rollout_teacher_config", None)),
             "ss_h3_rollout_teacher_privilege": str(getattr(args, "h3_rollout_teacher_privilege", "auto")),
             # Recorded although it defines no objective: it is the one rollout
             # knob that changes how the step is executed rather than what it
@@ -13054,7 +13090,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_dop_trigger": args.h3_dop_trigger or "none",
             "ss_h3_dop_class_prompt": args.h3_dop_class_prompt or "none",
             "ss_h3_dop_caption_mode": args.h3_dop_caption_mode,
-            "ss_h3_two_teacher_weights": str(getattr(args, "h3_two_teacher_weights", None) or "none"),
+            "ss_h3_two_teacher_weights": _metadata_path_name(getattr(args, "h3_two_teacher_weights", None)),
             "ss_h3_two_teacher_loss_weight": str(float(getattr(args, "h3_two_teacher_loss_weight", 0.0) or 0.0)),
             "ss_h3_two_teacher_bare_weight": str(float(getattr(args, "h3_two_teacher_bare_weight", 1.0))),
             "ss_h3_two_teacher_data_weight": str(float(getattr(args, "h3_two_teacher_data_weight", 0.0) or 0.0)),
@@ -13069,7 +13105,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_timestep_focus_min": str(args.h3_timestep_focus_min),
             "ss_h3_timestep_focus_max": str(args.h3_timestep_focus_max),
             "ss_h3_timestep_focus_probability": str(args.h3_timestep_focus_probability),
-            "ss_h3_crepa": self._crepa_config.to_json() if self._crepa_config is not None else "disabled",
+            "ss_h3_crepa": _sanitize_crepa_metadata_json(self._crepa_config),
         }
 
 
