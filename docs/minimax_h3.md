@@ -2177,6 +2177,9 @@ The default weight is `0` (off). The term is excluded from `loss/average`.
   evenly spaced `base_sigma` bin centers.
 - `--h3_cfg_consistency_staged` runs the empty backward first to reduce peak VRAM. Classic block swap enables
   staging automatically. Fused LoRA Adafactor waits for the final backward before updating weights.
+- `--h3_cfg_consistency_detach_empty` stops gradients through the adapted empty branch in CFG-consistency,
+  computing it under `torch.no_grad()` and skipping the staged empty backward so CFG-consistency updates only
+  the prompted branch.
 - Incompatible with `--h3_adapter_prompt_only`, `--h3_reusable_activation_offload`, and merged `--base_weights`.
   Use `--h3_base_weights_runtime_attach` or `--h3_overlay_weights` for removable weights.
 

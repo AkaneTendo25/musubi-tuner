@@ -651,6 +651,7 @@ def test_cfg_consistency_cli_defaults_validation_and_metadata(tmp_path):
     assert args.h3_cfg_consistency_weight == 0.0
     assert args.h3_cfg_consistency_probability == 1.0
     assert args.h3_cfg_consistency_staged is False
+    assert args.h3_cfg_consistency_detach_empty is False
 
     invalid_cases = [
         (["--h3_cfg_consistency_weight", "0.3", "--h3_cfg_consistency_probability", "0"], "h3_cfg_consistency_probability"),
@@ -779,3 +780,158 @@ def test_cfg_field_shared_forwards_match_separate_gradients(mode):
         assert separate.count(("prompt", True, False, True)) == {"joint": 0, "staged": 1, "swap": 2}[mode]
         torch.testing.assert_close(loss, reference, rtol=0, atol=0)
         torch.testing.assert_close(grads, expected)
+
+
+def test_cfg_consistency_detach_empty_stop_grad_and_no_probe():
+    """Verify --h3_cfg_consistency_detach_empty stops empty gradients, skips probe/aux backward, and matches joint/staged/swap."""
+
+    def run_mode(extra_flags: list[str], *, classic_swap: bool = False):
+        transformer, network = _build_tiny_model(seed=19)
+        swap_events: list[str] = []
+        swap_state = {"mode": "training"}
+        if classic_swap:
+
+            def _to_inf():
+                swap_state["mode"] = "inference"
+                swap_events.append("inference")
+
+            def _to_train():
+                swap_state["mode"] = "training"
+                swap_events.append("training")
+
+            transformer.switch_block_swap_for_inference = _to_inf
+            transformer.switch_block_swap_for_training = _to_train
+
+        args = create_parser().parse_args(
+            [
+                "--sdpa",
+                "--seed",
+                "1234",
+                "--h3_cfg_consistency_weight",
+                "0.45",
+                "--h3_cfg_consistency_probability",
+                "1.0",
+                "--h3_video_loss_weight",
+                "1.0",
+                "--h3_audio_loss_weight",
+                "0.65",
+                *extra_flags,
+            ]
+        )
+        trainer = _make_trainer(args, transformer)
+        if classic_swap:
+            trainer.blocks_to_swap = 1
+        calls: list[tuple[str, bool, bool]] = []
+        orig_predict = trainer._predict
+
+        def _tracking_predict(*p_args, **p_kwargs):
+            calls.append((p_kwargs["conditioning"], network.is_enabled(), torch.is_grad_enabled()))
+            return orig_predict(*p_args, **p_kwargs)
+
+        trainer._predict = _tracking_predict
+        internal_backwards: list[bool] = []
+        orig_internal_backward = trainer._internal_backward
+
+        def _tracking_internal_backward(acc, term, *b_args, **b_kwargs):
+            internal_backwards.append(bool(b_kwargs.get("final", False)))
+            return orig_internal_backward(acc, term, *b_args, **b_kwargs)
+
+        trainer._internal_backward = _tracking_internal_backward
+        batch, video, noise = _av_packed_batch(batch_size=2, include_empty=True)
+        torch.manual_seed(777)
+        loss, metrics = trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=0,
+        )
+        grads = {name: param.grad.detach().clone() for name, param in network.named_parameters() if param.grad is not None}
+        return loss.item(), metrics, grads, calls, internal_backwards, swap_state["mode"], swap_events
+
+    loss_live, _, grads_live, calls_live, bw_live, _, _ = run_mode([])
+    loss_det, metrics_det, grads_det, calls_det, bw_det, _, _ = run_mode(["--h3_cfg_consistency_detach_empty"])
+    loss_staged, _, grads_staged, calls_staged, bw_staged, _, _ = run_mode(
+        ["--h3_cfg_consistency_detach_empty", "--h3_cfg_consistency_staged"]
+    )
+    loss_swap, _, grads_swap, calls_swap, bw_swap, swap_mode, swap_events = run_mode(
+        ["--h3_cfg_consistency_detach_empty", "--blocks_to_swap", "1"], classic_swap=True
+    )
+
+    # Scalar loss is identical; gradients differ because empty-branch gradients are stopped.
+    assert metrics_det["h3/cfg_consistency_active"] == 1.0
+    assert math.isclose(loss_det, loss_live, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(loss_det, loss_staged, rel_tol=1e-6, abs_tol=1e-6)
+    assert math.isclose(loss_det, loss_swap, rel_tol=1e-6, abs_tol=1e-6)
+    max_diff = max((grads_det[k] - grads_live[k]).abs().max().item() for k in grads_det)
+    assert max_diff > 1e-5
+
+    # All three detach_empty modes match exactly, run empty under no_grad, skip probe, and do 0 extra aux backwards.
+    expected_calls = [
+        ("prompt", False, False),  # frozen base_prompt
+        ("empty", True, False),  # adapted empty under torch.no_grad()
+        ("prompt", True, True),  # live primary prompt
+    ] * 2
+    for grads, calls, bw in (
+        (grads_det, calls_det, bw_det),
+        (grads_staged, calls_staged, bw_staged),
+        (grads_swap, calls_swap, bw_swap),
+    ):
+        for name in grads_det:
+            torch.testing.assert_close(grads[name], grads_det[name], atol=1e-6, rtol=1e-5)
+        assert calls == expected_calls
+        assert len(bw) == 2  # 1 primary backward per packed item, 0 staged empty backwards
+    assert bw_live == [False, True]
+    assert calls_live.count(("empty", True, True)) == 2
+    assert swap_mode == "training"
+    assert swap_events.count("inference") == swap_events.count("training") == 4
+
+
+@pytest.mark.parametrize("mode", ["joint", "staged", "swap"])
+def test_cfg_detach_empty_with_shared_field_preservation_matches_separate(mode):
+    """When field preservation shares forwards with CFG consistency, detach_empty stops only CFG's empty gradient."""
+
+    def run(separate: bool):
+        transformer, network = _build_tiny_model(seed=23)
+        args = create_parser().parse_args(["--sdpa", "--seed", "42"])
+        args.h3_cfg_consistency_weight = 0.35
+        args.h3_cfg_consistency_detach_empty = True
+        args.h3_field_preservation_weight = 0.6
+        args.h3_cfg_consistency_staged = mode == "staged"
+        if separate:
+            args.network_dropout = 0.1
+        trainer = _make_trainer(args, transformer)
+        if mode == "swap":
+            trainer.blocks_to_swap = 1
+            transformer.switch_block_swap_for_inference = lambda: None
+            transformer.switch_block_swap_for_training = lambda: None
+        batch, video, noise = _av_packed_batch(batch_size=1)
+        loss, _ = trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=0,
+        )
+        loss.backward()
+        grads = {name: p.grad.clone() for name, p in network.named_parameters() if p.grad is not None}
+        return loss.detach(), grads
+
+    loss_shared, grads_shared = run(separate=False)
+    loss_sep, grads_sep = run(separate=True)
+    torch.testing.assert_close(loss_shared, loss_sep, rtol=0, atol=0)
+    torch.testing.assert_close(grads_shared, grads_sep, atol=1e-5, rtol=1e-4)

@@ -11329,7 +11329,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
         # Resolve staged routes before even the first teacher forward. Retaining
         # dense gradients between backwards would defeat fused training's memory bound.
-        staged_cfg = cfg_consistency_active and (classic_swap or bool(getattr(args, "h3_cfg_consistency_staged", False)))
+        cfg_consistency_detach_empty = bool(getattr(args, "h3_cfg_consistency_detach_empty", False))
+        staged_cfg = (
+            cfg_consistency_active
+            and not cfg_consistency_detach_empty
+            and (classic_swap or bool(getattr(args, "h3_cfg_consistency_staged", False)))
+        )
         # Both objectives below consume the very same batch, inputs, prompt/empty
         # presentations and fork_rng entry. CFG alone strips overlays and runtime
         # bases. Keep separate draws if another teacher can intervene or dropout
@@ -11823,21 +11828,27 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             devices = [accelerator.device] if accelerator.device.type == "cuda" else []
             base_prompt = cfg_base_prompt
             base_empty = None
+            empty = None
+            empty_no_grad = (not field) and cfg and cfg_consistency_detach_empty
             if auxiliary_block_swap:
                 transformer.switch_block_swap_for_inference()
             try:
                 if field:
                     base_prompt = frozen_field_branch("prompt")
                     base_empty = frozen_field_branch("empty")
-                if staged:
+                if empty_no_grad:
+                    with torch.random.fork_rng(devices=devices), torch.no_grad():
+                        empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
+                elif staged:
                     with torch.random.fork_rng(devices=devices), torch.no_grad():
                         probe = self._predict(accelerator, transformer, batch, inputs, conditioning="prompt")
             finally:
                 if auxiliary_block_swap:
                     transformer.switch_block_swap_for_training()
-            with torch.random.fork_rng(devices=devices):
-                empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
-            if staged:
+            if empty is None:
+                with torch.random.fork_rng(devices=devices):
+                    empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
+            if staged and not empty_no_grad:
                 probe = detached_prediction(probe)
                 options = dict(
                     video_mask=effective_video_mask,
@@ -11853,7 +11864,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if field:
                     preserved = guidance_field_preservation_loss(probe, empty, base_prompt, base_empty, **options)
                     partial = float(args.h3_field_preservation_weight) * preserved.loss
-                if cfg:
+                if cfg and not cfg_consistency_detach_empty:
                     consistency = cfg_consistency_loss(
                         probe,
                         empty,
@@ -12226,7 +12237,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if cfg_consistency_active:
             cfg_consistency_res = cfg_consistency_loss(
                 raw_prediction,
-                cfg_adapted_empty,
+                detached_prediction(cfg_adapted_empty) if cfg_consistency_detach_empty else cfg_adapted_empty,
                 cfg_base_prompt,
                 base_sigma,
                 video_scales=self._cfg_consistency_video_scales,
@@ -13249,9 +13260,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         getattr(args, "h3_cfg_consistency_audio_scale", "1.16,1.69,2.04,2.07")
                     ),
                     "ss_h3_cfg_consistency_staged": str(
-                        bool(getattr(args, "h3_cfg_consistency_staged", False))
-                        or (bool(getattr(args, "blocks_to_swap", 0) or 0) and not getattr(args, "block_swap_h2d_only", False))
+                        (not bool(getattr(args, "h3_cfg_consistency_detach_empty", False)))
+                        and (
+                            bool(getattr(args, "h3_cfg_consistency_staged", False))
+                            or (bool(getattr(args, "blocks_to_swap", 0) or 0) and not getattr(args, "block_swap_h2d_only", False))
+                        )
                     ),
+                    "ss_h3_cfg_consistency_detach_empty": str(bool(getattr(args, "h3_cfg_consistency_detach_empty", False))),
                 }
                 if float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0) > 0
                 else {}
@@ -14535,6 +14550,14 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--h3_cfg_consistency_staged",
         action="store_true",
         help="stage the empty-branch backward before the prompted forward to avoid holding two live autograd graphs in VRAM",
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_detach_empty",
+        action="store_true",
+        help=(
+            "stop gradients through the adapted empty branch in CFG-consistency so only the prompted branch "
+            "receives CFG-consistency gradients (runs empty under torch.no_grad and skips staged empty backward)"
+        ),
     )
     parser.add_argument(
         "--h3_token_refiner_lr_scale",
