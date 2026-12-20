@@ -2008,6 +2008,9 @@ class MiniMaxH3Transformer(nn.Module):
         hidden_states.index_copy_(1, text_indices, text)
         hidden_states.index_copy_(1, video_indices, video.to(text.dtype))
         hidden_states.index_copy_(1, audio_indices, audio.to(text.dtype))
+        self._last_video_indices = video_indices
+        self._last_text_indices = text_indices
+        self._last_seq_len = int(sequence_length)
         # RoPE is shared by all 50 blocks. Cast it once here instead of casting
         # cos/sin independently for Q and K inside every attention call.
         rotary_emb = tuple(component.to(hidden_states.dtype) for component in rotary_emb)

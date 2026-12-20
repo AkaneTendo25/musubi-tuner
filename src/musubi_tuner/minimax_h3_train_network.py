@@ -74,6 +74,11 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEXT_VISUAL_MAX_PIXELS_KEY,
     H3_VIDEO_GEOMETRY_KEY,
 )
+from musubi_tuner.minimax_h3.attn_vid_iso import (
+    H3AttnVidIsoCollector,
+    H3AttnVidIsoConfig,
+    parse_attn_vid_iso_weights,
+)
 from musubi_tuner.minimax_h3.component_loader import load_audio_vae_decoder, load_video_vae_decoder
 from musubi_tuner.minimax_h3.crepa import H3CREPA, H3CREPAConfig, parse_crepa_config
 from musubi_tuner.minimax_h3.dataset import _modality_for_path, create_h3_dataset_group
@@ -3217,6 +3222,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         super().__init__()
         self.backend: H3TrainingBackend | None = None
         self._crepa_config: H3CREPAConfig | None = None
+        self._attn_vid_iso: H3AttnVidIsoCollector | None = None
+        self._last_iso_log_step: int = -1
         self._guidance_probability_generator: torch.Generator | None = None
         self._guidance_scale_generator: torch.Generator | None = None
         self._guidance_scale_range: tuple[float, float] | None = None
@@ -5211,6 +5218,45 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self.default_discrete_flow_shift = 1.0
         self.vae_frame_stride = 17
         self._crepa_config = parse_crepa_config(args.crepa)
+        raw_iso_weight = getattr(args, "h3_attn_vid_iso_weight", 0.0) or 0.0
+        if isinstance(raw_iso_weight, bool):
+            raise ValueError("--h3_attn_vid_iso_weight must be a real number")
+        iso_weight = float(raw_iso_weight)
+        if not math.isfinite(iso_weight) or iso_weight < 0.0:
+            raise ValueError("--h3_attn_vid_iso_weight must be finite and non-negative")
+        if iso_weight > 0.0:
+            qw, kw, vw, ow = parse_attn_vid_iso_weights(getattr(args, "h3_attn_vid_iso_qkv_out_weights", "0.1,1.0,1.0,0.5"))
+            iso_max_tokens = int(getattr(args, "h3_attn_vid_iso_max_tokens", 256))
+            if iso_max_tokens < 1:
+                raise ValueError("--h3_attn_vid_iso_max_tokens must be at least 1")
+            iso_out_mode = str(getattr(args, "h3_attn_vid_iso_out_mode", "empty"))
+            if iso_out_mode not in ("empty", "all"):
+                raise ValueError("--h3_attn_vid_iso_out_mode must be 'empty' or 'all'")
+            iso_loss_mode = str(getattr(args, "h3_attn_vid_iso_loss_mode", "mse"))
+            if iso_loss_mode not in ("mse", "rms"):
+                raise ValueError("--h3_attn_vid_iso_loss_mode must be 'mse' or 'rms'")
+            raw_empty_text_w = getattr(args, "h3_attn_vid_iso_empty_text_weight", 0.0) or 0.0
+            if isinstance(raw_empty_text_w, bool):
+                raise ValueError("--h3_attn_vid_iso_empty_text_weight must be a real number")
+            iso_empty_text_weight = float(raw_empty_text_w)
+            if not math.isfinite(iso_empty_text_weight) or iso_empty_text_weight < 0.0:
+                raise ValueError("--h3_attn_vid_iso_empty_text_weight must be finite and non-negative")
+            self._attn_vid_iso = H3AttnVidIsoCollector(
+                H3AttnVidIsoConfig(
+                    weight=iso_weight,
+                    q_weight=qw,
+                    k_weight=kw,
+                    v_weight=vw,
+                    out_weight=ow,
+                    blocks_spec=str(getattr(args, "h3_attn_vid_iso_blocks", "0:10")),
+                    max_tokens=iso_max_tokens,
+                    out_mode=iso_out_mode,
+                    loss_mode=iso_loss_mode,
+                    empty_text_weight=iso_empty_text_weight,
+                )
+            )
+        else:
+            self._attn_vid_iso = None
         args.h3_load_dino_features = self._crepa_config is not None and self._crepa_config.mode == "dino"
         args.h3_dino_model = self._crepa_config.dino_model if args.h3_load_dino_features else None
         if args.validation_dataset_config:
@@ -5474,11 +5520,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 "prompted branch, so it cannot use --fused_backward_pass, whose hooks would step parameters between them"
             )
         cfg_weight = float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)
+        cfg_fm_weight = float(getattr(args, "h3_cfg_consistency_fm_weight", 1.0))
         cfg_prob = float(getattr(args, "h3_cfg_consistency_probability", 1.0))
         refiner_lr_scale = float(getattr(args, "h3_token_refiner_lr_scale", 1.0))
         lora_lr_multipliers = str(getattr(args, "h3_lora_lr_multipliers", "") or "").strip()
         if not math.isfinite(cfg_weight) or cfg_weight < 0:
             raise ValueError("--h3_cfg_consistency_weight must be finite and non-negative")
+        if not math.isfinite(cfg_fm_weight) or cfg_fm_weight < 0:
+            raise ValueError("--h3_cfg_consistency_fm_weight must be finite and non-negative")
         if not math.isfinite(cfg_prob) or not (0.0 < cfg_prob <= 1.0):
             raise ValueError("--h3_cfg_consistency_probability must lie in (0, 1]")
         if not math.isfinite(refiner_lr_scale) or refiner_lr_scale <= 0.0:
@@ -11401,6 +11450,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         )
                     finally:
                         preservation_toggle(True)
+            attn_vid_iso = self._attn_vid_iso
+            if attn_vid_iso is not None:
+                attn_vid_iso.begin_step()
             if repair_active:
                 missing = [key for key in (H3_EMPTY_TEXT_HIDDEN_KEY, H3_EMPTY_TEXT_TOKEN_TAGS_KEY) if key not in batch]
                 if missing:
@@ -11429,7 +11481,16 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     if args.h3_repair_reference == "caption" and repair_caption_active
                     else None
                 )
-                conditioned_teacher = frozen_repair_branch(batch, conditioning)
+                if conditioning == "empty" and attn_vid_iso is not None and has_video:
+                    with attn_vid_iso.capture(
+                        accelerator.unwrap_model(transformer),
+                        accelerator.unwrap_model(network),
+                        role="empty",
+                        include_out=True,
+                    ):
+                        conditioned_teacher = frozen_repair_branch(batch, conditioning)
+                else:
+                    conditioned_teacher = frozen_repair_branch(batch, conditioning)
                 repair_anchor_can_apply = args.h3_repair_null_anchor_weight > 0 and (
                     conditioning == "empty"
                     or (args.h3_repair_reference == "caption" and repair_caption_active and args.h3_repair_reference_weight > 0)
@@ -11438,7 +11499,18 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     args.h3_repair_reference == "empty" or args.h3_repair_caption_probability < 1.0 or repair_anchor_can_apply
                 )
                 if needs_empty:
-                    empty_reference = conditioned_teacher if conditioning == "empty" else frozen_repair_branch(batch, "empty")
+                    if conditioning == "empty":
+                        empty_reference = conditioned_teacher
+                    elif attn_vid_iso is not None and has_video:
+                        with attn_vid_iso.capture(
+                            accelerator.unwrap_model(transformer),
+                            accelerator.unwrap_model(network),
+                            role="empty",
+                            include_out=True,
+                        ):
+                            empty_reference = frozen_repair_branch(batch, "empty")
+                    else:
+                        empty_reference = frozen_repair_branch(batch, "empty")
                     repair_empty_frozen = (conditioned_teacher, empty_reference)
                 if args.h3_repair_reference == "empty":
                     repair_frozen = repair_empty_frozen
@@ -11837,7 +11909,17 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     base_prompt = frozen_field_branch("prompt")
                     base_empty = frozen_field_branch("empty")
                 if empty_no_grad:
-                    with torch.random.fork_rng(devices=devices), torch.no_grad():
+                    empty_iso_ctx = (
+                        attn_vid_iso.capture(
+                            accelerator.unwrap_model(transformer),
+                            accelerator.unwrap_model(network),
+                            role="empty",
+                            include_out=True,
+                        )
+                        if (attn_vid_iso is not None and has_video and not attn_vid_iso.has_role("empty"))
+                        else nullcontext()
+                    )
+                    with torch.random.fork_rng(devices=devices), torch.no_grad(), empty_iso_ctx:
                         empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
                 elif staged:
                     with torch.random.fork_rng(devices=devices), torch.no_grad():
@@ -11846,7 +11928,17 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if auxiliary_block_swap:
                     transformer.switch_block_swap_for_training()
             if empty is None:
-                with torch.random.fork_rng(devices=devices):
+                empty_iso_ctx = (
+                    attn_vid_iso.capture(
+                        accelerator.unwrap_model(transformer),
+                        accelerator.unwrap_model(network),
+                        role="empty",
+                        include_out=True,
+                    )
+                    if (attn_vid_iso is not None and has_video and not attn_vid_iso.has_role("empty"))
+                    else nullcontext()
+                )
+                with torch.random.fork_rng(devices=devices), empty_iso_ctx:
                     empty = self._predict(accelerator, transformer, batch, inputs, conditioning="empty")
             if staged and not empty_no_grad:
                 probe = detached_prediction(probe)
@@ -12142,8 +12234,18 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         use_crepa = self._crepa is not None and has_video and not is_image and observed != "video"
         if self._crepa is not None:
             self._crepa.begin_step(use_crepa, global_step)
+        primary_iso_ctx = nullcontext()
+        if attn_vid_iso is not None and has_video and not objective.eval_only and fused_primary_prediction is None:
+            primary_iso_role = "empty" if conditioning == "empty" else "prompt"
+            if not (primary_iso_role == "empty" and attn_vid_iso.has_role("empty")):
+                primary_iso_ctx = attn_vid_iso.capture(
+                    accelerator.unwrap_model(transformer),
+                    accelerator.unwrap_model(network),
+                    role=primary_iso_role,
+                    include_out=(primary_iso_role == "empty" or attn_vid_iso.config.out_mode == "all"),
+                )
         try:
-            with torch.no_grad() if objective.eval_only else nullcontext():
+            with torch.no_grad() if objective.eval_only else nullcontext(), primary_iso_ctx:
                 if fused_primary_prediction is not None:
                     raw_prediction = fused_primary_prediction
                 elif primary_replay_rng is None and audio_student_arm is not None:
@@ -12176,6 +12278,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         except Exception:
             if self._crepa is not None:
                 self._crepa.clear_step()
+            if attn_vid_iso is not None:
+                attn_vid_iso.clear_step()
             raise
         prediction = raw_prediction
         if audio_student_arm is not None and audio_student_prediction is None:
@@ -12788,6 +12892,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0) > 0:
             metrics.setdefault("loss/field_preservation", 0.0)
         if cfg_consistency_term is not None:
+            cfg_fm_weight = float(getattr(args, "h3_cfg_consistency_fm_weight", 1.0))
+            if cfg_fm_weight != 1.0:
+                loss = loss * cfg_fm_weight
             loss = loss + cfg_consistency_term
             metrics["loss/cfg_consistency"] = cfg_consistency_res.loss.detach()
             metrics["loss/cfg_consistency_weighted"] = cfg_consistency_term.detach()
@@ -12816,6 +12923,43 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             metrics["loss/repair_null_anchor"] = repair_null_anchor_term.detach()
         elif repair_null_anchor_weight > 0:
             metrics["loss/repair_null_anchor"] = 0.0
+        if attn_vid_iso is not None:
+            iso_result = attn_vid_iso.compute_loss(loss.device)
+            if iso_result is not None:
+                attn_vid_iso_term = float(attn_vid_iso.config.weight) * iso_result.loss
+                loss = loss + attn_vid_iso_term
+                metrics["loss/attn_vid_iso"] = iso_result.loss.detach()
+                metrics["loss/attn_vid_iso_weighted"] = attn_vid_iso_term.detach()
+                metrics["h3/attn_vid_iso_qkv_rel_rms"] = iso_result.qkv_rel_rms
+                metrics["h3/attn_vid_iso_out_rel_rms"] = iso_result.out_rel_rms
+                metrics["h3/attn_vid_iso_empty_text_rel_rms"] = iso_result.empty_text_rel_rms
+                if (
+                    getattr(args, "h3_log_step_telemetry", False)
+                    and accelerator.is_main_process
+                    and global_step != self._last_iso_log_step
+                    and (global_step <= 5 or global_step % 10 == 0)
+                ):
+                    self._last_iso_log_step = global_step
+                    logger.info(
+                        "H3 attn_vid_iso: step=%d mode=%s loss=%.6f weighted=%.6f qkv_rms=%.5f etxt_rms=%.5f out_rms=%.5f n=(%d,%d,%d) cfg=%.5f",
+                        global_step,
+                        attn_vid_iso.config.loss_mode,
+                        float(iso_result.loss.detach().item()),
+                        float(attn_vid_iso_term.detach().item()),
+                        float(iso_result.qkv_rel_rms.item()),
+                        float(iso_result.empty_text_rel_rms.item()),
+                        float(iso_result.out_rel_rms.item()),
+                        iso_result.num_qkv,
+                        iso_result.num_empty_text,
+                        iso_result.num_out,
+                        float(cfg_consistency_term.detach().item()) if cfg_consistency_term is not None else 0.0,
+                    )
+            else:
+                metrics["loss/attn_vid_iso"] = 0.0
+                metrics["loss/attn_vid_iso_weighted"] = 0.0
+                metrics["h3/attn_vid_iso_qkv_rel_rms"] = 0.0
+                metrics["h3/attn_vid_iso_out_rel_rms"] = 0.0
+                metrics["h3/attn_vid_iso_empty_text_rel_rms"] = 0.0
         sparse_teacher_term = None
         if sparse_teacher_prediction is not None:
             sparse_teacher = joint_prediction_loss(
@@ -13180,6 +13324,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_repair_scale": str(getattr(args, "h3_repair_scale", None) or "none"),
             "ss_h3_repair_reference_weight": str(getattr(args, "h3_repair_reference_weight", 0.0)),
             "ss_h3_repair_null_anchor_weight": str(getattr(args, "h3_repair_null_anchor_weight", 0.0)),
+            "ss_h3_attn_vid_iso_weight": str(getattr(args, "h3_attn_vid_iso_weight", 0.0)),
+            "ss_h3_attn_vid_iso_qkv_out_weights": str(getattr(args, "h3_attn_vid_iso_qkv_out_weights", "0.1,1.0,1.0,0.5")),
+            "ss_h3_attn_vid_iso_blocks": str(getattr(args, "h3_attn_vid_iso_blocks", "0:10")),
+            "ss_h3_attn_vid_iso_out_mode": str(getattr(args, "h3_attn_vid_iso_out_mode", "empty")),
+            "ss_h3_attn_vid_iso_loss_mode": str(getattr(args, "h3_attn_vid_iso_loss_mode", "mse")),
+            "ss_h3_attn_vid_iso_empty_text_weight": str(getattr(args, "h3_attn_vid_iso_empty_text_weight", 0.0)),
             "ss_h3_repair_preservation_probability": str(getattr(args, "h3_repair_preservation_probability", 0.0)),
             "ss_h3_repair_caption_anchors": str(int(getattr(args, "h3_repair_caption_anchors", 4))),
             "ss_h3_repair_caption_probability": str(float(getattr(args, "h3_repair_caption_probability", 1.0))),
@@ -13252,6 +13402,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             **(
                 {
                     "ss_h3_cfg_consistency_weight": str(float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)),
+                    "ss_h3_cfg_consistency_fm_weight": str(float(getattr(args, "h3_cfg_consistency_fm_weight", 1.0))),
                     "ss_h3_cfg_consistency_probability": str(float(getattr(args, "h3_cfg_consistency_probability", 1.0))),
                     "ss_h3_cfg_consistency_video_scale": str(
                         getattr(args, "h3_cfg_consistency_video_scale", "1.07,2.09,3.31,3.59")
@@ -13396,6 +13547,53 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help=("hold an already-evaluated trainable empty branch to the frozen base empty branch; never adds a trainable forward"),
+    )
+    parser.add_argument(
+        "--h3_attn_vid_iso_weight",
+        type=float,
+        default=0.0,
+        help=(
+            "video-token attention isolation penalty weight on detached video activations in blocks.<idx>.attn.{qkv,out}_proj; "
+            "0 disables"
+        ),
+    )
+    parser.add_argument(
+        "--h3_attn_vid_iso_qkv_out_weights",
+        type=str,
+        default="0.1,1.0,1.0,0.5",
+        help="comma-separated relative weights q,k,v,out for --h3_attn_vid_iso_weight (default 0.1,1.0,1.0,0.5)",
+    )
+    parser.add_argument(
+        "--h3_attn_vid_iso_blocks",
+        type=str,
+        default="0:10",
+        help="transformer block indices/slice targeted by --h3_attn_vid_iso_weight (default 0:10; supports 'all' or '0,1,2')",
+    )
+    parser.add_argument(
+        "--h3_attn_vid_iso_max_tokens",
+        type=int,
+        default=256,
+        help="maximum number of video tokens subsampled per block for --h3_attn_vid_iso_weight (default 256)",
+    )
+    parser.add_argument(
+        "--h3_attn_vid_iso_out_mode",
+        type=str,
+        choices=("empty", "all"),
+        default="empty",
+        help="when to apply out_proj video-token isolation: strictly on empty branch ('empty', default) or all branches ('all')",
+    )
+    parser.add_argument(
+        "--h3_attn_vid_iso_loss_mode",
+        type=str,
+        choices=("mse", "rms"),
+        default="mse",
+        help="scale mode for --h3_attn_vid_iso_weight: 'mse' (relative mean-square, default) or 'rms' (smooth Charbonnier relative RMS)",
+    )
+    parser.add_argument(
+        "--h3_attn_vid_iso_empty_text_weight",
+        type=float,
+        default=0.0,
+        help="relative weight for isolating empty-prompt text tokens on the empty branch in --h3_attn_vid_iso_weight (0 disables)",
     )
     parser.add_argument(
         "--h3_repair_preservation_probability",
@@ -14526,6 +14724,15 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             "opt-in reverse-distillation CFG-consistency term with a trainable empty branch: "
             "minimizes ||(A(empty) + s(sigma)*(A(prompt)-A(empty)) - g_base(prompt)) / s(sigma)||^2; "
             "requires --cache_guidance_empty. 0 disables"
+        ),
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_fm_weight",
+        type=float,
+        default=1.0,
+        help=(
+            "multiplier applied to the primary flow-matching loss on steps where CFG-consistency is active "
+            "(default 1.0 = unchanged; 0.0 runs pure CFG-consistency without FM loss)"
         ),
     )
     parser.add_argument(

@@ -2172,6 +2172,8 @@ The default weight is `0` (off). The term is excluded from `loss/average`.
 
 - `--h3_cfg_consistency_probability P` (default `1`) selects batches with probability `0 < P <= 1`.
   Only prompted items contribute. Selected losses are weighted by `W / P`.
+- `--h3_cfg_consistency_fm_weight W` (default `1`) multiplies the primary flow-matching loss on steps where
+  CFG-consistency is active (`0` runs pure CFG-consistency without flow-matching loss).
 - `--h3_cfg_consistency_video_scale` (default `1.07,2.09,3.31,3.59`) and `--h3_cfg_consistency_audio_scale`
   (default `1.16,1.69,2.04,2.07`) set guidance scales of at least 1. Values interpolate linearly between
   evenly spaced `base_sigma` bin centers.
@@ -2180,6 +2182,13 @@ The default weight is `0` (off). The term is excluded from `loss/average`.
 - `--h3_cfg_consistency_detach_empty` stops gradients through the adapted empty branch in CFG-consistency,
   computing it under `torch.no_grad()` and skipping the staged empty backward so CFG-consistency updates only
   the prompted branch.
+- `--h3_attn_vid_iso_weight W` (default `0`, off) adds a video-token attention isolation regularizer on detached
+  video activations in early transformer attention projections (`blocks.<idx>.attn.{qkv_proj,out_proj}`).
+  Relative projection weights are set by `--h3_attn_vid_iso_qkv_out_weights` (default `0.1,1.0,1.0,0.5`),
+  targeted blocks by `--h3_attn_vid_iso_blocks` (default `0:10`, or `all` / comma list), token subsample cap by
+  `--h3_attn_vid_iso_max_tokens` (default `256`), `out_proj` branch scope by `--h3_attn_vid_iso_out_mode`
+  (`empty` default, or `all`), scale mode by `--h3_attn_vid_iso_loss_mode` (`mse` default, or `rms`), and
+  optional empty-branch text isolation by `--h3_attn_vid_iso_empty_text_weight` (default `0`).
 - Incompatible with `--h3_adapter_prompt_only`, `--h3_reusable_activation_offload`, and merged `--base_weights`.
   Use `--h3_base_weights_runtime_attach` or `--h3_overlay_weights` for removable weights.
 
