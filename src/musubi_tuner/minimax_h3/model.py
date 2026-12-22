@@ -481,6 +481,7 @@ class MiniMaxH3Attention(nn.Module):
         self.auto_dispatch = False
         self.attn_autotune = False
         self.varlen_padding = False
+        self.warn_on_masked_fallback = True
         self.int8_attention = False
         self.block_sparse_config: BlockSparseConfig | None = None
         self.block_sparse_plan: SequencePlan | None = None
@@ -746,6 +747,7 @@ class MiniMaxH3Attention(nn.Module):
             # Caller masks can exclude keys while retaining every query.
             if (
                 attention_mask is not None
+                and self.warn_on_masked_fallback
                 and not MiniMaxH3Attention._masked_fallback_warned
                 and (
                     self.block_sparse_config is not None
@@ -924,11 +926,23 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             config.qk_norm_eps,
             attention_mode,
         )
+        # Token refiner only runs on the short text prefix, where a boolean
+        # padding mask uses SDPA directly without bypassing the main DiT path.
+        self.attn.warn_on_masked_fallback = False
         self.norm2 = nn.RMSNorm(config.hidden_size, eps=config.norm_eps)
         self.mlp = MiniMaxH3FeedForward(config.hidden_size, config.ffn_dim)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(self.norm1(hidden_states))
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        attention_mask_is_padding: bool = False,
+    ) -> torch.Tensor:
+        hidden_states = hidden_states + self.attn(
+            self.norm1(hidden_states),
+            attention_mask=attention_mask,
+            attention_mask_is_padding=attention_mask_is_padding,
+        )
         return hidden_states + self.mlp(self.norm2(hidden_states))
 
 
@@ -938,12 +952,24 @@ class MiniMaxH3TokenRefiner(nn.Module):
         self.blocks = nn.ModuleList([MiniMaxH3TokenRefinerBlock(config, attention_mode) for _ in range(config.num_refiner_layers)])
         self.final_norm = nn.RMSNorm(config.hidden_size, eps=config.final_norm_eps)
 
-    def forward(self, hidden_states: torch.Tensor, gradient_checkpointing: bool = False) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        gradient_checkpointing: bool = False,
+        attention_mask: torch.Tensor | None = None,
+        attention_mask_is_padding: bool = False,
+    ) -> torch.Tensor:
         for block in self.blocks:
             if torch.is_grad_enabled() and gradient_checkpointing:
-                hidden_states = checkpoint(block, hidden_states, use_reentrant=False)
+                if attention_mask is None:
+                    hidden_states = checkpoint(block, hidden_states, use_reentrant=False)
+                else:
+                    hidden_states = checkpoint(block, hidden_states, attention_mask, attention_mask_is_padding, use_reentrant=False)
             else:
-                hidden_states = block(hidden_states)
+                if attention_mask is None:
+                    hidden_states = block(hidden_states)
+                else:
+                    hidden_states = block(hidden_states, attention_mask, attention_mask_is_padding)
         return self.final_norm(hidden_states)
 
 
@@ -958,6 +984,9 @@ class MiniMaxH3TransformerBlock(nn.Module):
             config.qk_norm_eps,
             attention_mode,
         )
+        # Token refiner only runs on the short text prefix, where a boolean
+        # padding mask uses SDPA directly without bypassing the main DiT path.
+        self.attn.warn_on_masked_fallback = False
         self.norm2 = nn.RMSNorm(config.hidden_size, eps=config.norm_eps)
         self.mlp = MiniMaxH3FeedForward(config.hidden_size, config.ffn_dim)
         self.adaln_proj = MiniMaxH3AdaLNProjection(
@@ -1946,8 +1975,33 @@ class MiniMaxH3Transformer(nn.Module):
             tuple(versions),
         )
 
-    def _refined_text(self, encoder_hidden_states: torch.Tensor) -> torch.Tensor:
+    def _refined_text(
+        self,
+        encoder_hidden_states: torch.Tensor,
+        text_is_padding: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Reuse only graph-free results of an unchanged frozen refiner."""
+        if text_is_padding is not None:
+            self.clear_refiner_cache()
+            # Padded rows (tag == -1) must never attend to or dilute live text
+            # tokens inside the token refiner. Zeroing inputs and outputs around
+            # a [B, 1, N] key-validity mask keeps forward values and parameter
+            # gradients identical to an unpadded forward with zero host syncs.
+            pad_2d = (
+                text_is_padding[None, :].expand(encoder_hidden_states.shape[0], -1)
+                if text_is_padding.ndim == 1
+                else text_is_padding
+            )
+            clean_input = encoder_hidden_states.masked_fill(pad_2d.unsqueeze(-1), 0)
+            text = self.condition_proj(clean_input.to(self.condition_proj.weight.dtype))
+            refiner_mask = ~pad_2d[:, None, :]
+            with h3_profile_scope("h3.refiner"):
+                text = self.token_refiner(
+                    text,
+                    self.gradient_checkpointing,
+                    attention_mask=refiner_mask,
+                )
+            return text.masked_fill(pad_2d.unsqueeze(-1), 0)
         key = self._refiner_cache_key(encoder_hidden_states)
         cached = self._refiner_cache
         if key is not None and cached is not None and cached[0] is encoder_hidden_states and cached[1] == key:
@@ -1994,15 +2048,23 @@ class MiniMaxH3Transformer(nn.Module):
                 raise ValueError("H3 reference-sparse attention requires one unpadded, unmasked sequence")
             reference_sparse_layout.validate(sequence_length)
 
-        # A pairwise attention mask forces every block onto the dense path, so
-        # the plan the refresh builds could never be consulted; skip its host
-        # syncs (nonzero/unique) in that case.
-        if attention_mask is None:
+        if token_tags_have_padding is None:
+            # No host-side knowledge of the tags: read the predicate from the
+            # device (one round-trip per forward). The in-repo packer passes
+            # the flag computed from its CPU-side tensor, so training skips this.
+            has_padding = bool((token_tags < 0).any())
+        else:
+            has_padding = token_tags_have_padding
+
+        # A pairwise attention mask or padding mask forces blocks off the
+        # block-sparse path, so skip its host syncs (nonzero/unique) in that case.
+        if attention_mask is None and not has_padding:
             self._refresh_block_sparse_plan(position_ids, token_tags)
         rotary_emb = self.rope(position_ids)
         video = self.video_patch_proj(video_hidden_states.to(self.video_patch_proj.weight.dtype))
         audio = self.audio_patch_proj(audio_hidden_states.to(self.audio_patch_proj.weight.dtype))
-        text = self._refined_text(encoder_hidden_states)
+        text_is_padding = (token_tags[..., text_indices] < 0) if has_padding else None
+        text = self._refined_text(encoder_hidden_states, text_is_padding=text_is_padding)
 
         hidden_states = text.new_zeros((text.shape[0], sequence_length, text.shape[-1]))
         hidden_states.index_copy_(1, text_indices, text)
@@ -2010,6 +2072,7 @@ class MiniMaxH3Transformer(nn.Module):
         hidden_states.index_copy_(1, audio_indices, audio.to(text.dtype))
         self._last_video_indices = video_indices
         self._last_text_indices = text_indices
+        self._last_text_is_padding = text_is_padding
         self._last_seq_len = int(sequence_length)
         # RoPE is shared by all 50 blocks. Cast it once here instead of casting
         # cos/sin independently for Q and K inside every attention call.
@@ -2041,24 +2104,19 @@ class MiniMaxH3Transformer(nn.Module):
             if attention_mask.shape not in allowed_shapes:
                 raise ValueError(f"H3 attention mask must be one of {allowed_shapes}, got {tuple(attention_mask.shape)}")
             attention_mask = attention_mask.to(device=hidden_states.device)
-        if token_tags_have_padding is None:
-            # No host-side knowledge of the tags: read the predicate from the
-            # device (one round-trip per forward). The in-repo packer never
-            # emits negative tags and passes the flag computed from its CPU-side
-            # tensor, so training skips this entirely.
-            has_padding = bool((token_tags < 0).any())
-        else:
-            has_padding = token_tags_have_padding
-        attention_mask_is_padding = has_padding and token_tags.ndim == 2 and attention_mask is None
+        attention_mask_is_padding = has_padding and attention_mask is None
         if has_padding:
             is_padding = token_tags < 0
-            if is_padding.ndim == 2:
-                # Key-side validity per item: padded rows cannot be attended to;
-                # their own outputs are discarded by every decoder downstream.
-                padding_mask = ~is_padding[:, None, :]
+            if attention_mask is None:
+                # Key-side validity per item [B, 1, S]: padded rows cannot be
+                # attended to; their own outputs are discarded by every decoder
+                # downstream. Uniform [B, 1, S] keeps O(S) mask memory and
+                # enables flash_attn_varlen_func for both B=1 and B>1.
+                is_padding_2d = is_padding[None, :].expand(hidden_states.shape[0], -1) if is_padding.ndim == 1 else is_padding
+                attention_mask = ~is_padding_2d[:, None, :]
             else:
-                padding_mask = is_padding[None, :] == is_padding[:, None]
-            attention_mask = padding_mask if attention_mask is None else attention_mask & padding_mask
+                padding_mask = ~is_padding[:, None, :] if is_padding.ndim == 2 else ~is_padding[None, :]
+                attention_mask = attention_mask & padding_mask
 
         # Only the packer's padding mask permits dropping the same rows from
         # Q, K and V. Share this compact layout across blocks and their replays.

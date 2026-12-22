@@ -20,6 +20,8 @@ from musubi_tuner.minimax_h3.cache import (
     H3_DOP_CONFIG_CACHE_KEY,
     H3_DOP_TEXT_HIDDEN_KEY,
     H3_DOP_TEXT_TOKEN_TAGS_KEY,
+    H3_EMPTY_CONDITIONING_VERSION,
+    H3_EMPTY_CONDITIONING_VERSION_KEY,
     H3_EMPTY_TEXT_HIDDEN_KEY,
     H3_EMPTY_TEXT_TOKEN_TAGS_KEY,
     H3_KEYFRAME_VISUALS_KEY,
@@ -656,24 +658,35 @@ class MiniMaxH3ConditioningEncoder:
         prompt_ids = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
         if self.max_caption_tokens > 0:
             prompt_ids = prompt_ids[: self.max_caption_tokens]
+        pad_tail = 0
         if null_instruction:
-            # The unconditional branch must drop the instruction without dropping
-            # its rows. H3's media rotary clock originates at the number of text
-            # rows (packing.py, num_text_rows), so a null branch encoded from ""
-            # is shorter and silently relocates every audio and video coordinate
-            # -- and for T2VA, where the instruction is the entire presentation,
-            # it collapses to zero tokens. Substituting padding in place keeps the
-            # row count, the tags and every media coordinate identical between
-            # branches while carrying no instruction content.
-            prompt_ids = [self._null_token_id()] * len(prompt_ids)
+            # The unconditional branch must drop the instruction without moving
+            # H3's media rotary clock (which starts at num_text_rows) or
+            # repeating [PAD] N times through Qwen3-VL's causal self-attention.
+            # Feeding N identical PAD tokens produces N bitwise-identical rank-1
+            # rows (erank=1, sv1=1) that coherently blow up early MLP gradients.
+            # Instead, encode only a minimal live null prefix matching the
+            # released single-PAD/visual-only convention (1 PAD for text-only
+            # T2VA; 0 PAD when visual spans already precede the caption) and
+            # append zeroed padding rows carrying tag -1 to keep the exact
+            # layout length and media rotary origin.
+            prompt_len = len(prompt_ids)
+            if not token_ids:
+                prompt_ids = [self._null_token_id()]
+                pad_tail = max(0, prompt_len - 1)
+            elif prompt_len > 0:
+                prompt_ids = []
+                pad_tail = prompt_len
         token_ids.extend(prompt_ids)
         token_tags.extend([int(MiniMaxH3TokenTag.TEXT)] * len(prompt_ids))
+        if pad_tail > 0:
+            token_tags.extend([-1] * pad_tail)
         if not token_ids:
             hidden = torch.empty((0, self.model.config.text_config.hidden_size), dtype=self.output_dtype)
             tags = torch.empty((0,), dtype=torch.long)
-            return {"token_ids": token_ids, "tags": tags, "empty": True}
-        if len(token_ids) > 32_768:
-            raise ValueError(f"MiniMax H3 Qwen3-VL presentation has {len(token_ids)} tokens; maximum is 32768")
+            return {"token_ids": token_ids, "tags": tags, "empty": True, "pad_tail": 0}
+        if len(token_ids) + pad_tail > 32_768:
+            raise ValueError(f"MiniMax H3 Qwen3-VL presentation has {len(token_ids) + pad_tail} tokens; maximum is 32768")
         return {
             "token_ids": token_ids,
             "tags": torch.tensor(token_tags, dtype=torch.long),
@@ -682,6 +695,7 @@ class MiniMaxH3ConditioningEncoder:
             "pixel_values_videos": pixel_values_videos,
             "video_grid_thw": video_grid_thw,
             "empty": False,
+            "pad_tail": pad_tail,
         }
 
     def _run_presentation_jobs(self, jobs: list[dict[str, Any]], chunk_size: int = _MAX_PRESENTATIONS) -> list[torch.Tensor]:
@@ -770,7 +784,13 @@ class MiniMaxH3ConditioningEncoder:
                 run_chunk(chunk[midpoint:])
                 return
             for row, (index, length) in enumerate(zip(chunk, lengths)):
-                outputs[index] = hidden[row, :length].to(dtype=self.output_dtype, device="cpu")
+                live = hidden[row, :length].to(dtype=self.output_dtype, device="cpu")
+                pad_tail = int(jobs[index].get("pad_tail", 0))
+                if pad_tail > 0:
+                    filler = torch.zeros((pad_tail, live.shape[-1]), dtype=self.output_dtype)
+                    outputs[index] = torch.cat((live, filler), dim=0)
+                else:
+                    outputs[index] = live
 
         for start in range(0, len(order), chunk_size):
             run_chunk(order[start : start + chunk_size])
@@ -1133,6 +1153,7 @@ class MiniMaxH3ConditioningEncoder:
                         H3_REFERENCE_TEMPORAL_CONTRACT_VERSION, dtype=torch.long
                     )
             if include_empty:
+                tensors[H3_EMPTY_CONDITIONING_VERSION_KEY] = torch.tensor(H3_EMPTY_CONDITIONING_VERSION, dtype=torch.long)
                 enqueue(
                     H3_EMPTY_TEXT_HIDDEN_KEY,
                     H3_EMPTY_TEXT_TOKEN_TAGS_KEY,

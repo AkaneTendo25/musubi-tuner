@@ -209,9 +209,36 @@ class H3CaptionAnchorPool:
         raise ValueError(f"only {len(chosen)} of {count} caption anchors were usable; the corpus is too small")
 
 
-def substituted_caption_batch(batch: dict[str, Any], empty_hidden_key: str, replacement: torch.Tensor) -> dict[str, Any]:
+def align_anchor_tags(anchor_rows: int, empty_tags: torch.Tensor) -> torch.Tensor:
+    """Align empty-branch token tags to a substituted caption anchor.
+
+    When ``empty_tags`` carries v2 masked padding rows (``-1``), unmask exactly
+    the ``min(anchor_rows, rows)`` live caption tokens as TEXT (``1``) and keep
+    any trailing filler rows masked (``-1``). Legacy all-active tags stay intact.
+    """
+    if empty_tags.ndim != 1:
+        raise ValueError(f"empty token tags must be 1D, got {tuple(empty_tags.shape)}")
+    if not bool((empty_tags < 0).any()):
+        return empty_tags
+    rows = empty_tags.shape[0]
+    live = min(max(int(anchor_rows), 0), rows)
+    aligned = torch.full_like(empty_tags, -1)
+    aligned[:live] = 1
+    return aligned
+
+
+def substituted_caption_batch(
+    batch: dict[str, Any],
+    empty_hidden_key: str,
+    replacement: torch.Tensor,
+    *,
+    empty_tags_key: str | None = None,
+    replacement_tags: torch.Tensor | None = None,
+) -> dict[str, Any]:
     clone = dict(batch)
     clone[empty_hidden_key] = [replacement]
+    if empty_tags_key is not None and replacement_tags is not None:
+        clone[empty_tags_key] = [replacement_tags]
     return clone
 
 

@@ -48,6 +48,11 @@ H3_MAX_CAPTION_TOKENS_KEY = "mmh3_max_caption_tokens"
 H3_TEXT_VISUAL_MAX_PIXELS_KEY = "mmh3_text_visual_max_pixels"
 H3_EMPTY_TEXT_HIDDEN_KEY = "mmh3_empty_hidden_states"
 H3_EMPTY_TEXT_TOKEN_TAGS_KEY = "mmh3_empty_token_tags"
+# Scalar version marker for empty-prompt conditioning caches: absent/1 means
+# legacy [PAD]*N active rows; 2 means single-PAD (T2VA) or visual-only
+# (FL2VA/I2VA/L2VA/Ref2VA) active prefix followed by zeroed tag=-1 padding rows.
+H3_EMPTY_CONDITIONING_VERSION_KEY = "mmh3_empty_conditioning_version"
+H3_EMPTY_CONDITIONING_VERSION = 2
 H3_DOP_TEXT_HIDDEN_KEY = "mmh3_dop_hidden_states"
 H3_DOP_TEXT_TOKEN_TAGS_KEY = "mmh3_dop_token_tags"
 H3_DOP_CONFIG_KEY = "mmh3_dop_config"
@@ -510,6 +515,17 @@ def save_text_encoder_output_cache_minimax_h3(
             )
     if empty_keys <= logical_keys:
         validate_pair(H3_EMPTY_TEXT_HIDDEN_KEY, H3_EMPTY_TEXT_TOKEN_TAGS_KEY)
+    empty_version_matches = [
+        tensor for key, tensor in cache_tensors.items() if logical_cache_key(key) == H3_EMPTY_CONDITIONING_VERSION_KEY
+    ]
+    if empty_version_matches:
+        if not empty_keys <= logical_keys:
+            raise ValueError(f"H3 {H3_EMPTY_CONDITIONING_VERSION_KEY} requires cached empty conditioning")
+        if len(empty_version_matches) != 1:
+            raise ValueError(f"H3 conditioning cache must contain at most one {H3_EMPTY_CONDITIONING_VERSION_KEY} tensor")
+        empty_version = empty_version_matches[0]
+        if empty_version.dtype is not torch.long or empty_version.ndim != 0 or int(empty_version) != H3_EMPTY_CONDITIONING_VERSION:
+            raise ValueError(f"H3 {H3_EMPTY_CONDITIONING_VERSION_KEY} must be scalar int64 version {H3_EMPTY_CONDITIONING_VERSION}")
     if dop_keys <= logical_keys:
         validate_pair(H3_DOP_TEXT_HIDDEN_KEY, H3_DOP_TEXT_TOKEN_TAGS_KEY)
         dop_config = tensor_for(H3_DOP_CONFIG_KEY)

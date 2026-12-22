@@ -21,6 +21,8 @@ from musubi_tuner.minimax_h3.cache import (
     H3_DOP_CONFIG_KEY,
     H3_DOP_TEXT_HIDDEN_KEY,
     H3_DOP_TEXT_TOKEN_TAGS_KEY,
+    H3_EMPTY_CONDITIONING_VERSION,
+    H3_EMPTY_CONDITIONING_VERSION_KEY,
     H3_EMPTY_TEXT_HIDDEN_KEY,
     H3_EMPTY_TEXT_TOKEN_TAGS_KEY,
     H3_KEYFRAME_VISUALS_KEY,
@@ -426,8 +428,18 @@ def main(argv: Sequence[str] | None = None) -> None:
                         return False
                 elif H3_REFERENCE_TEMPORAL_CONTRACT_KEY in keys:
                     return False
-                if args.cache_guidance_empty and not {H3_EMPTY_TEXT_HIDDEN_KEY, H3_EMPTY_TEXT_TOKEN_TAGS_KEY} <= logical_keys:
-                    return False
+                if args.cache_guidance_empty:
+                    if not {H3_EMPTY_TEXT_HIDDEN_KEY, H3_EMPTY_TEXT_TOKEN_TAGS_KEY} <= logical_keys:
+                        return False
+                    if H3_EMPTY_CONDITIONING_VERSION_KEY not in keys:
+                        return False
+                    empty_version = handle.get_tensor(H3_EMPTY_CONDITIONING_VERSION_KEY)
+                    if (
+                        empty_version.dtype is not torch.long
+                        or empty_version.ndim != 0
+                        or int(empty_version) != H3_EMPTY_CONDITIONING_VERSION
+                    ):
+                        return False
                 dop_keys = {H3_DOP_TEXT_HIDDEN_KEY, H3_DOP_TEXT_TOKEN_TAGS_KEY, H3_DOP_CONFIG_KEY}
                 if args.h3_dop_trigger:
                     if not dop_keys <= logical_keys:

@@ -155,6 +155,7 @@ from musubi_tuner.minimax_h3.rollout import (
 )
 from musubi_tuner.minimax_h3.marginal_repair import (
     H3CaptionAnchorPool,
+    align_anchor_tags,
     anchor_hidden_states,
     caption_marginal_reference,
     guidance_recovered_target,
@@ -2774,18 +2775,22 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         value = batch[key]
         return value[0] if isinstance(value, (list, tuple)) else value
 
-    def _repair_caption_anchors(self, batch: dict, count: int) -> list[torch.Tensor]:
+    def _repair_caption_anchors(self, batch: dict, count: int) -> list[tuple[torch.Tensor, torch.Tensor | None]]:
         if self._repair_anchor_pool is None:
             raise RuntimeError("--h3_repair_reference caption was configured without a caption anchor pool")
         if self._repair_anchor_random is None:
             self._repair_anchor_random = random.Random(int(torch.randint(0, 1 << 62, (), device="cpu").item()))
         empty_hidden = self._one(batch, H3_EMPTY_TEXT_HIDDEN_KEY)
+        empty_tags = self._one(batch, H3_EMPTY_TEXT_TOKEN_TAGS_KEY) if H3_EMPTY_TEXT_TOKEN_TAGS_KEY in batch else None
         drawn = self._repair_anchor_pool.draw(
             count,
             generator=self._repair_anchor_random,
             exclude=self._one(batch, H3_TEXT_HIDDEN_KEY),
         )
-        return anchor_hidden_states(drawn, empty_hidden)
+        aligned_hiddens = anchor_hidden_states(drawn, empty_hidden)
+        if empty_tags is None or not bool((empty_tags < 0).any()):
+            return [(hidden, None) for hidden in aligned_hiddens]
+        return [(hidden, align_anchor_tags(raw.shape[0], empty_tags)) for raw, hidden in zip(drawn, aligned_hiddens)]
 
     @staticmethod
     def _sparse_branch_choice(accelerator: Accelerator, weights, generator: torch.Generator | None = None) -> int:
@@ -11592,10 +11597,16 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 elif repair_caption_active:
                     caption_predictions = [
                         frozen_repair_branch(
-                            substituted_caption_batch(batch, H3_EMPTY_TEXT_HIDDEN_KEY, anchor),
+                            substituted_caption_batch(
+                                batch,
+                                H3_EMPTY_TEXT_HIDDEN_KEY,
+                                anchor_hidden,
+                                empty_tags_key=H3_EMPTY_TEXT_TOKEN_TAGS_KEY if anchor_tags is not None else None,
+                                replacement_tags=anchor_tags,
+                            ),
                             "empty",
                         )
-                        for anchor in anchors
+                        for anchor_hidden, anchor_tags in anchors
                     ]
                     repair_frozen = (conditioned_teacher, caption_marginal_reference(caption_predictions))
             if field_preservation_active:

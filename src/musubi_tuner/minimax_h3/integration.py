@@ -44,8 +44,11 @@ from musubi_tuner.minimax_h3.cache import (
     H3_CONDITIONING_TASK_KEY,
     H3_DOP_TEXT_HIDDEN_KEY,
     H3_DOP_TEXT_TOKEN_TAGS_KEY,
+    H3_EMPTY_CONDITIONING_VERSION,
+    H3_EMPTY_CONDITIONING_VERSION_KEY,
     H3_EMPTY_TEXT_HIDDEN_KEY,
     H3_EMPTY_TEXT_TOKEN_TAGS_KEY,
+    TEXT_DIM,
     H3_KEYFRAME_VIDEO_ROWS_KEY,
     H3_KEYFRAME_VISUAL_LAST,
     H3_KEYFRAME_VISUALS_KEY,
@@ -1219,6 +1222,7 @@ class _NativeGenerator:
             base_kwargs["null_guidance"] = H3NullGuidance(
                 scale=self.null_guidance_scale,
                 null_text_hidden=self._null_conditioning[H3_TEXT_HIDDEN_KEY],
+                null_token_tags=self._null_conditioning[H3_TEXT_TOKEN_TAGS_KEY],
                 # The adapters are runtime LoRA modules: multiplier 0 is the
                 # frozen checkpoint, None restores the configured multipliers.
                 set_adapter=lambda on, nets=networks: self._set_lora_multiplier(nets, None if on else 0.0),
@@ -1740,7 +1744,100 @@ class _NativeTrainingBackend:
             predictions.append(H3ModelPrediction(video=video, audio=audio))
         return predictions
 
-    def _validate_presentation(self, batch, config, text_hidden, text_tags, hidden_key, tags_key, condition_video_anchors):
+    _legacy_empty_rank1_warned: bool = False
+
+    @classmethod
+    def _sanitize_legacy_empty_conditioning(
+        cls,
+        batch: dict,
+        hidden: torch.Tensor,
+        tags: torch.Tensor,
+        *,
+        prompt_hidden_key: str = H3_TEXT_HIDDEN_KEY,
+        prompt_tags_key: str = H3_TEXT_TOKEN_TAGS_KEY,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Collapse legacy [PAD]*N empty caches to v2 single-PAD / visual-only + tag=-1 padding.
+
+        Older caches encoded null instructions as N active PAD tokens:
+        - T2VA: N bitwise-identical rank-1 rows (`tags == [1]*N`), which caused
+          coherent 37x rank-1 MLP gradient blowups. Keeping row 0 and zeroing
+          rows 1..N-1 with tag=-1 matches v2 bit-for-bit.
+        - Visual-conditioned tasks (FL2VA/I2VA/L2VA/Ref2VA): visual prefix
+          identical to the prompted presentation followed by an active PAD
+          instruction tail. Zeroing the diverging trailing TEXT rows with
+          tag=-1 recovers the visual-only v2 layout without re-running Qwen.
+        """
+        version = batch.get(H3_EMPTY_CONDITIONING_VERSION_KEY)
+        if version is not None:
+            scalar = version[0] if isinstance(version, (list, tuple)) else version
+            if isinstance(scalar, torch.Tensor) and scalar.numel() == 1 and int(scalar.item()) >= H3_EMPTY_CONDITIONING_VERSION:
+                return hidden, tags
+        if hidden.ndim != 2 or hidden.shape[1] != TEXT_DIM or tags.ndim != 1 or tags.shape[0] != hidden.shape[0]:
+            return hidden, tags
+        text_tag = int(MiniMaxH3TokenTag.TEXT)
+        if (
+            hidden.shape[0] > 1
+            and bool((tags == text_tag).all())
+            and bool(hidden[0].any())
+            and bool(torch.equal(hidden[1:], hidden[:1].expand_as(hidden[1:])))
+        ):
+            if not cls._legacy_empty_rank1_warned:
+                cls._legacy_empty_rank1_warned = True
+                logger.warning(
+                    "Detected legacy rank-1 [PAD]*N H3 empty-prompt cache; normalizing to 1 live PAD token + masked "
+                    "padding rows (tag=-1). Re-cache with --cache_guidance_empty to persist v2 caches."
+                )
+            sanitized_hidden = torch.zeros_like(hidden)
+            sanitized_hidden[0] = hidden[0]
+            sanitized_tags = torch.full_like(tags, -1)
+            sanitized_tags[0] = text_tag
+            return sanitized_hidden, sanitized_tags
+        if bool((tags >= 0).all()) and bool((tags != text_tag).any()) and prompt_hidden_key in batch and prompt_tags_key in batch:
+            raw_prompt_h = batch[prompt_hidden_key]
+            raw_prompt_t = batch[prompt_tags_key]
+            prompt_h = raw_prompt_h[0] if isinstance(raw_prompt_h, (list, tuple)) and len(raw_prompt_h) == 1 else raw_prompt_h
+            prompt_t = raw_prompt_t[0] if isinstance(raw_prompt_t, (list, tuple)) and len(raw_prompt_t) == 1 else raw_prompt_t
+            if (
+                isinstance(prompt_h, torch.Tensor)
+                and isinstance(prompt_t, torch.Tensor)
+                and prompt_h.shape == hidden.shape
+                and prompt_h.dtype == hidden.dtype
+                and prompt_h.device == hidden.device
+                and prompt_t.shape == tags.shape
+                and prompt_t.device == tags.device
+                and bool(torch.equal(prompt_t, tags))
+            ):
+                last_non_text = int((tags != text_tag).nonzero(as_tuple=False)[-1].item())
+                if bool(torch.equal(hidden[: last_non_text + 1], prompt_h[: last_non_text + 1])):
+                    tail_start = last_non_text + 1
+                    while tail_start < hidden.shape[0] and bool(torch.equal(hidden[tail_start], prompt_h[tail_start])):
+                        tail_start += 1
+                    if tail_start < hidden.shape[0] and bool((tags[tail_start:] == text_tag).all()):
+                        if not cls._legacy_empty_rank1_warned:
+                            cls._legacy_empty_rank1_warned = True
+                            logger.warning(
+                                "Detected legacy visual-prefix + [PAD]*N H3 empty-prompt cache; masking trailing "
+                                "PAD instruction rows (tag=-1). Re-cache with --cache_guidance_empty to persist v2 caches."
+                            )
+                        sanitized_hidden = hidden.clone()
+                        sanitized_hidden[tail_start:] = 0
+                        sanitized_tags = tags.clone()
+                        sanitized_tags[tail_start:] = -1
+                        return sanitized_hidden, sanitized_tags
+        return hidden, tags
+
+    def _validate_presentation(
+        self,
+        batch,
+        config,
+        text_hidden,
+        text_tags,
+        hidden_key,
+        tags_key,
+        condition_video_anchors,
+        *,
+        allow_padding_tags: bool = False,
+    ):
         conditioning_task = self._one_conditioning_item(batch, H3_CONDITIONING_TASK_KEY, expected_ndim=0)
         cached_caption_cap = batch.get(H3_MAX_CAPTION_TOKENS_KEY)
         if cached_caption_cap is None:
@@ -1833,7 +1930,8 @@ class _NativeTrainingBackend:
             raise ValueError(f"H3 {hidden_key} must have shape [batch, tokens, {config.text_dim}]")
         if text_tags.dtype != torch.long or text_tags.shape != (text_hidden.shape[1],):
             raise ValueError(f"H3 {tags_key} must be int64 with one tag per text token")
-        if bool(((text_tags < int(MiniMaxH3TokenTag.VIDEO)) | (text_tags > int(MiniMaxH3TokenTag.TEXT))).any()):
+        min_tag = -1 if allow_padding_tags else int(MiniMaxH3TokenTag.VIDEO)
+        if bool(((text_tags < min_tag) | (text_tags > int(MiniMaxH3TokenTag.TEXT))).any()) or not bool((text_tags >= 0).any()):
             raise ValueError("MiniMax H3 text cache contains invalid Ref2VA modality tags")
         if conditioning_task.dtype != torch.long:
             raise ValueError(f"H3 {H3_CONDITIONING_TASK_KEY} must be int64")
@@ -1970,19 +2068,32 @@ class _NativeTrainingBackend:
                         "--h3_qwen_control_dropout_rate requires a text cache written with --h3_qwen_control_dropout; missing "
                         + ", ".join(missing)
                     )
-            text_presentations.append(
-                (
-                    self._one_conditioning_item(batch, hidden_key, expected_ndim=2),
-                    self._one_conditioning_item(batch, tags_key, expected_ndim=1),
-                    hidden_key,
-                    tags_key,
+            pres_hidden = self._one_conditioning_item(batch, hidden_key, expected_ndim=2)
+            pres_tags = self._one_conditioning_item(batch, tags_key, expected_ndim=1)
+            if presentation == "empty":
+                prompt_h_key, prompt_t_key = H3_TEXT_HIDDEN_KEY, H3_TEXT_TOKEN_TAGS_KEY
+                if reference_modality != "av":
+                    prompt_h_key = reference_variant_key(prompt_h_key, reference_modality)
+                    prompt_t_key = reference_variant_key(prompt_t_key, reference_modality)
+                if qwen_control_dropout and has_qwen_controls:
+                    prompt_h_key = qwen_control_dropout_key(prompt_h_key)
+                    prompt_t_key = qwen_control_dropout_key(prompt_t_key)
+                pres_hidden, pres_tags = self._sanitize_legacy_empty_conditioning(
+                    batch,
+                    pres_hidden,
+                    pres_tags,
+                    prompt_hidden_key=prompt_h_key,
+                    prompt_tags_key=prompt_t_key,
                 )
-            )
+            text_presentations.append((pres_hidden, pres_tags, hidden_key, tags_key, presentation))
 
-        text_hidden, text_tags, hidden_key, tags_key = text_presentations[0]
+        text_hidden, text_tags, hidden_key, tags_key, _ = text_presentations[0]
+        per_presentation_tags: list[torch.Tensor] | None = None
         if len(text_presentations) > 1:
-            for paired_hidden, paired_tags, paired_hidden_key, paired_tags_key in text_presentations[1:]:
-                if paired_hidden.shape != text_hidden.shape or not torch.equal(paired_tags, text_tags):
+            merged_tags = text_tags.clone()
+            tags_differ = False
+            for paired_hidden, paired_tags, paired_hidden_key, paired_tags_key, paired_kind in text_presentations[1:]:
+                if paired_hidden.shape != text_hidden.shape:
                     raise H3PairedConditioningUnsupportedError(
                         "H3 prompt and empty conditioning do not share one packed text layout; using sequential teachers"
                     )
@@ -1994,7 +2105,33 @@ class _NativeTrainingBackend:
                     raise H3PairedConditioningUnsupportedError(
                         f"H3 {tags_key} and {paired_tags_key} use different dtypes; using sequential teachers"
                     )
+                if paired_tags.shape != text_tags.shape:
+                    raise H3PairedConditioningUnsupportedError(
+                        "H3 prompt and empty conditioning do not share one packed text layout; using sequential teachers"
+                    )
+                if not torch.equal(paired_tags, text_tags):
+                    min_tag_first = -1 if text_presentations[0][4] == "empty" else int(MiniMaxH3TokenTag.VIDEO)
+                    min_tag_other = -1 if paired_kind == "empty" else int(MiniMaxH3TokenTag.VIDEO)
+                    if (
+                        bool(((text_tags < min_tag_first) | (text_tags > int(MiniMaxH3TokenTag.TEXT))).any())
+                        or bool(((paired_tags < min_tag_other) | (paired_tags > int(MiniMaxH3TokenTag.TEXT))).any())
+                        or not bool((paired_tags >= 0).any())
+                        or not bool((text_tags >= 0).any())
+                    ):
+                        raise H3PairedConditioningUnsupportedError(
+                            "H3 prompt and empty conditioning do not share one packed text layout; using sequential teachers"
+                        )
+                    both_valid = (paired_tags >= 0) & (text_tags >= 0)
+                    if not bool(torch.equal(paired_tags[both_valid], text_tags[both_valid])):
+                        raise H3PairedConditioningUnsupportedError(
+                            "H3 prompt and empty conditioning do not share one packed text layout; using sequential teachers"
+                        )
+                    merged_tags = torch.maximum(merged_tags, paired_tags)
+                    tags_differ = True
             text_hidden = torch.stack([value[0] for value in text_presentations])
+            if tags_differ:
+                text_tags = merged_tags
+                per_presentation_tags = [value[1] for value in text_presentations]
         else:
             text_hidden = text_hidden[None]
         # At most eight presentations of the current batch. Metadata tensors
@@ -2047,6 +2184,7 @@ class _NativeTrainingBackend:
             config.text_dim,
             torch.is_inference_mode_enabled(),
             conditionings,
+            tuple(_layout_metadata(value[1]) for value in text_presentations),
             reference_modality,
             qwen_control_dropout,
             has_qwen_controls,
@@ -2076,7 +2214,14 @@ class _NativeTrainingBackend:
             static = self._packing_entries.setdefault(key, {})
         if "presentation" not in static:
             static["presentation"] = self._validate_presentation(
-                batch, config, text_hidden, text_tags, hidden_key, tags_key, condition_video_anchors
+                batch,
+                config,
+                text_hidden,
+                text_tags,
+                hidden_key,
+                tags_key,
+                condition_video_anchors,
+                allow_padding_tags=("empty" in conditionings),
             )
         (task, qwen_images_presented, dit_rows_kept, has_vision, cached_keyframe_visuals, aligned_guide_count, text_only_ref2va) = (
             static["presentation"]
@@ -2673,6 +2818,16 @@ class _NativeTrainingBackend:
                     (padded_text_hidden.shape[0], pad_target - token_count, padded_text_hidden.shape[-1])
                 )
                 padded_text_hidden = torch.cat((padded_text_hidden, filler), dim=1)
+        token_tags_out = device_layout.token_tags
+        has_padding_out = has_padding
+        if per_presentation_tags is not None:
+            paired_token_tags = device_layout.token_tags.unsqueeze(0).repeat(presentation_batch, 1)
+            for row_idx, pres_tags in enumerate(per_presentation_tags):
+                paired_token_tags[row_idx, : pres_tags.shape[0]] = pres_tags.to(
+                    device=paired_token_tags.device, dtype=paired_token_tags.dtype
+                )
+            token_tags_out = paired_token_tags
+            has_padding_out = has_padding or any(bool((pres_tags < 0).any()) for pres_tags in per_presentation_tags)
         return _PreparedTrainingForward(
             kwargs={
                 "video_hidden_states": video_rows,
@@ -2680,12 +2835,12 @@ class _NativeTrainingBackend:
                 "encoder_hidden_states": padded_text_hidden.to(model_device),
                 "timestep": timestep.to(model_device),
                 "timestep_indices": timestep_indices.to(model_device),
-                "token_tags": device_layout.token_tags,
+                "token_tags": token_tags_out,
                 # Resolved from the packer's CPU-side tags so ``_prepare`` does
                 # not pay a device round-trip for a predicate the host already
                 # knows; with text padding active it is True exactly for the
                 # items whose prompt fell short of the batch maximum.
-                "token_tags_have_padding": has_padding,
+                "token_tags_have_padding": has_padding_out,
                 "position_ids": device_layout.position_ids,
                 "video_indices": device_layout.video_indices,
                 "audio_indices": device_layout.audio_indices,

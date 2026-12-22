@@ -363,8 +363,10 @@ def build_t2va_packed_sequence(
     """
     if text_token_tags.ndim != 1 or text_token_tags.numel() == 0:
         raise ValueError("H3 text token tags must be a non-empty one-dimensional tensor")
-    if bool(((text_token_tags < 0) | (text_token_tags > int(MiniMaxH3TokenTag.AUDIO))).any()):
-        raise ValueError("H3 text token tags must be valid video, text, or audio modality tags")
+    if bool(((text_token_tags < -1) | (text_token_tags > int(MiniMaxH3TokenTag.AUDIO))).any()):
+        raise ValueError("H3 text token tags must be valid video, text, audio, or padding (-1) modality tags")
+    if not bool((text_token_tags >= 0).any()):
+        raise ValueError("H3 text token tags must include at least one non-padding token")
     if pad_text_rows_to is not None and (
         isinstance(pad_text_rows_to, bool) or not isinstance(pad_text_rows_to, int) or pad_text_rows_to < 0
     ):
@@ -555,6 +557,10 @@ def build_ref2va_packed_sequence(
     """
     if text_token_tags.ndim != 1 or text_token_tags.numel() == 0:
         raise ValueError("H3 Ref2VA text token tags must be a non-empty vector")
+    if bool(((text_token_tags < -1) | (text_token_tags > int(MiniMaxH3TokenTag.AUDIO))).any()):
+        raise ValueError("H3 Ref2VA text token tags must be valid video, text, audio, or padding (-1) modality tags")
+    if not bool((text_token_tags >= 0).any()):
+        raise ValueError("H3 Ref2VA text token tags must include at least one non-padding token")
     if pad_text_rows_to is not None and (
         isinstance(pad_text_rows_to, bool) or not isinstance(pad_text_rows_to, int) or pad_text_rows_to < 0
     ):

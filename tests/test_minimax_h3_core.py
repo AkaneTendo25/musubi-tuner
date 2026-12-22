@@ -2845,17 +2845,26 @@ def test_skip_existing_rejects_reference_text_caches_with_another_subsampling_ra
 
 def test_skip_existing_rejects_text_caches_without_the_requested_empty_pair(monkeypatch, tmp_path):
     prompt_only = _identity_text_cache(tmp_path / "prompt.safetensors")
+    legacy_empty = _identity_text_cache(
+        tmp_path / "legacy_empty.safetensors",
+        tensors={
+            "varlen_mmh3_empty_hidden_states_bfloat16": torch.zeros(1, dtype=torch.bfloat16),
+            "varlen_mmh3_empty_token_tags_int64": torch.zeros(1, dtype=torch.long),
+        },
+    )
     with_empty = _identity_text_cache(
         tmp_path / "empty.safetensors",
         tensors={
             "varlen_mmh3_empty_hidden_states_bfloat16": torch.zeros(1, dtype=torch.bfloat16),
             "varlen_mmh3_empty_token_tags_int64": torch.zeros(1, dtype=torch.long),
+            "mmh3_empty_conditioning_version": torch.tensor(2, dtype=torch.long),
         },
     )
     item = SimpleNamespace(caption="")
 
     assert _text_cache_predicate(monkeypatch, ["--task", "fl2va"])(item, prompt_only) is True
     assert _text_cache_predicate(monkeypatch, ["--task", "fl2va", "--cache_guidance_empty"])(item, prompt_only) is False
+    assert _text_cache_predicate(monkeypatch, ["--task", "fl2va", "--cache_guidance_empty"])(item, legacy_empty) is False
     assert _text_cache_predicate(monkeypatch, ["--task", "fl2va", "--cache_guidance_empty"])(item, with_empty) is True
 
 

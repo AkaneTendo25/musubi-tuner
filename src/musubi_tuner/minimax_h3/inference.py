@@ -161,6 +161,12 @@ class H3NullGuidance:
     scale: float
     null_text_hidden: torch.Tensor
     set_adapter: Callable[[bool], None] | None = None
+    null_token_tags: torch.Tensor | None = None
+    null_token_tags_have_padding: bool | None = None
+
+    def __post_init__(self) -> None:
+        if self.null_token_tags is not None and self.null_token_tags_have_padding is None:
+            object.__setattr__(self, "null_token_tags_have_padding", bool((self.null_token_tags < 0).any()))
 
 
 def _guided_transformer_call(transformer, null_guidance: "H3NullGuidance | None", **kwargs):
@@ -178,10 +184,27 @@ def _guided_transformer_call(transformer, null_guidance: "H3NullGuidance | None"
             f"MiniMax H3 null guidance needs a layout-preserving null presentation: prompted text is "
             f"{tuple(prompted_hidden.shape)}, null is {tuple(null_hidden.shape)}"
         )
+    null_kwargs = {**kwargs, "encoder_hidden_states": null_hidden}
+    if null_guidance.null_token_tags is not None and "token_tags" in kwargs and "text_indices" in kwargs:
+        null_text_tags = null_guidance.null_token_tags
+        if null_text_tags.ndim != 1 or null_text_tags.shape[0] != prompted_hidden.shape[1]:
+            raise ValueError(
+                f"MiniMax H3 null guidance token tags must match prompted text rows {prompted_hidden.shape[1]}, "
+                f"got {tuple(null_text_tags.shape)}"
+            )
+        base_tags = kwargs["token_tags"].clone()
+        text_idx = kwargs["text_indices"].to(device=base_tags.device)
+        tags_dev = null_text_tags.to(device=base_tags.device, dtype=base_tags.dtype)
+        if base_tags.ndim == 2:
+            base_tags[:, text_idx] = tags_dev[None, :]
+        else:
+            base_tags[text_idx] = tags_dev
+        null_kwargs["token_tags"] = base_tags
+        null_kwargs["token_tags_have_padding"] = bool(null_guidance.null_token_tags_have_padding)
     if null_guidance.set_adapter is not None:
         null_guidance.set_adapter(False)
     try:
-        null = transformer(**{**kwargs, "encoder_hidden_states": null_hidden})
+        null = transformer(**null_kwargs)
     finally:
         if null_guidance.set_adapter is not None:
             null_guidance.set_adapter(True)

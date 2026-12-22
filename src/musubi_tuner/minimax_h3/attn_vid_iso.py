@@ -175,6 +175,7 @@ class _CapturedActivation:
     token_group: str  # "video" or "empty_text"
     h_tok: torch.Tensor
     energies: tuple[torch.Tensor, ...]
+    token_mask: torch.Tensor | None = None
 
 
 class H3AttnVidIsoCollector:
@@ -273,7 +274,7 @@ class H3AttnVidIsoCollector:
         explicit_txt = text_indices
         capture_empty_text = role == "empty" and self.config.empty_text_weight > 0.0
         handles: list[Any] = []
-        sub_idx_cache: dict[tuple[int, torch.device], torch.Tensor] = {}
+        sub_idx_cache: dict[tuple[int, torch.device], tuple[torch.Tensor, torch.Tensor | None]] = {}
 
         def _record_group(
             binding: _TargetBinding,
@@ -282,6 +283,7 @@ class H3AttnVidIsoCollector:
             is_implicit: bool,
             x: torch.Tensor,
             y: torch.Tensor,
+            valid_mask: torch.Tensor | None = None,
         ) -> None:
             key = (role, token_group, binding.block_index, binding.kind)
             if key in self._captured_roles:
@@ -294,24 +296,53 @@ class H3AttnVidIsoCollector:
                 if last_seq_len is not None and int(last_seq_len) != seq_len:
                     return
             cache_key = (id(raw_idx), x.device)
-            sub_idx = sub_idx_cache.get(cache_key)
-            if sub_idx is None:
+            cached_sub = sub_idx_cache.get(cache_key)
+            if cached_sub is None:
                 idx = raw_idx.reshape(-1)
                 if idx.device != x.device or idx.dtype != torch.long:
                     idx = idx.to(device=x.device, dtype=torch.long)
-                sub_idx = _subsample_indices(idx, self.config.max_tokens)
-                sub_idx_cache[cache_key] = sub_idx
+                n = int(idx.numel())
+                if self.config.max_tokens <= 0 or n <= self.config.max_tokens:
+                    sub_pos = None
+                    sub_idx = idx
+                else:
+                    sub_pos = torch.linspace(0, n - 1, steps=self.config.max_tokens, device=idx.device).round().long()
+                    sub_idx = idx.index_select(0, sub_pos)
+                sub_idx_cache[cache_key] = (sub_idx, sub_pos)
+            else:
+                sub_idx, sub_pos = cached_sub
             h_tok = x.index_select(1, sub_idx).detach().clone()
             y_tok = y.index_select(1, sub_idx).float()
+            mask_f: torch.Tensor | None = None
+            if valid_mask is not None:
+                m = valid_mask.to(device=x.device, dtype=torch.bool)
+                if sub_pos is not None:
+                    m = m.index_select(-1, sub_pos)
+                if m.ndim == 1:
+                    m = m[None, :].expand(x.shape[0], -1)
+                h_tok = h_tok.masked_fill(~m.unsqueeze(-1), 0)
+                mask_f = m.to(dtype=torch.float32).unsqueeze(-1)
             if binding.kind == "qkv":
                 yq, yk, yv = y_tok.chunk(3, dim=-1)
-                energies = (
-                    yq.square().mean().clamp_min(self._eps),
-                    yk.square().mean().clamp_min(self._eps),
-                    yv.square().mean().clamp_min(self._eps),
-                )
+                if mask_f is not None:
+                    denom = mask_f.sum().clamp_min(1.0) * yq.shape[-1]
+                    energies = (
+                        (yq.square() * mask_f).sum().div(denom).clamp_min(self._eps),
+                        (yk.square() * mask_f).sum().div(denom).clamp_min(self._eps),
+                        (yv.square() * mask_f).sum().div(denom).clamp_min(self._eps),
+                    )
+                else:
+                    energies = (
+                        yq.square().mean().clamp_min(self._eps),
+                        yk.square().mean().clamp_min(self._eps),
+                        yv.square().mean().clamp_min(self._eps),
+                    )
             else:
-                energies = (y_tok.square().mean().clamp_min(self._eps),)
+                if mask_f is not None:
+                    denom = mask_f.sum().clamp_min(1.0) * y_tok.shape[-1]
+                    energies = ((y_tok.square() * mask_f).sum().div(denom).clamp_min(self._eps),)
+                else:
+                    energies = (y_tok.square().mean().clamp_min(self._eps),)
             self._captured_roles.add(key)
             self._captured.append(
                 _CapturedActivation(
@@ -320,6 +351,7 @@ class H3AttnVidIsoCollector:
                     token_group=token_group,
                     h_tok=h_tok,
                     energies=energies,
+                    token_mask=mask_f,
                 )
             )
 
@@ -336,7 +368,17 @@ class H3AttnVidIsoCollector:
                     _record_group(binding, "video", raw_vid, explicit_vid is None, x, y)
                     if capture_empty_text and binding.kind == "qkv":
                         raw_txt = explicit_txt if explicit_txt is not None else getattr(transformer, "_last_text_indices", None)
-                        _record_group(binding, "empty_text", raw_txt, explicit_txt is None, x, y)
+                        valid_txt_mask: torch.Tensor | None = None
+                        if explicit_txt is None and raw_txt is not None:
+                            txt_pad = getattr(transformer, "_last_text_is_padding", None)
+                            if (
+                                isinstance(txt_pad, torch.Tensor)
+                                and txt_pad.ndim in (1, 2)
+                                and txt_pad.shape[-1] == raw_txt.numel()
+                                and (txt_pad.ndim == 1 or txt_pad.shape[0] == x.shape[0])
+                            ):
+                                valid_txt_mask = ~txt_pad
+                        _record_group(binding, "empty_text", raw_txt, explicit_txt is None, x, y, valid_mask=valid_txt_mask)
 
             return _hook
 
@@ -379,9 +421,16 @@ class H3AttnVidIsoCollector:
                     e0 = rec.energies[0].to(device=delta.device, dtype=torch.float32)
                     e1 = rec.energies[1].to(device=delta.device, dtype=torch.float32)
                     e2 = rec.energies[2].to(device=delta.device, dtype=torch.float32)
-                    rq = dq.square().mean() / e0
-                    rk = dk.square().mean() / e1
-                    rv = dv.square().mean() / e2
+                    if rec.token_mask is not None:
+                        mask_f = rec.token_mask.to(device=delta.device, dtype=torch.float32)
+                        denom = mask_f.sum().clamp_min(1.0) * dq.shape[-1]
+                        rq = (dq.square() * mask_f).sum().div(denom) / e0
+                        rk = (dk.square() * mask_f).sum().div(denom) / e1
+                        rv = (dv.square() * mask_f).sum().div(denom) / e2
+                    else:
+                        rq = dq.square().mean() / e0
+                        rk = dk.square().mean() / e1
+                        rv = dv.square().mean() / e2
                     empty_text_ratios.append((rq + rk + rv) / 3.0)
                 continue
 

@@ -209,13 +209,17 @@ def test_empty_conditioning_preserves_the_prompt_row_count():
     empty_hidden = result[f"varlen_{H3_EMPTY_TEXT_HIDDEN_KEY}_bfloat16"]
     empty_tags = result[f"varlen_{H3_EMPTY_TEXT_TOKEN_TAGS_KEY}_int64"]
     assert empty_hidden.shape == hidden.shape
-    assert torch.equal(empty_tags, result[f"varlen_{H3_TEXT_TOKEN_TAGS_KEY}_int64"])
-    # Instruction rows carry the filler token, not the caption. Presentations are
-    # batched into one padded forward: row order follows enqueue order.
+    # Single active PAD token + masked zero-padded tail (tag == -1) so the
+    # media rotary clock stays identical without duplicating rank-1 PAD rows.
+    assert empty_tags.tolist() == [1, -1, -1]
+    torch.testing.assert_close(empty_hidden[1:], torch.zeros_like(empty_hidden[1:]))
+    # Presentations are batched into one padded forward (sorted by length):
+    # null has 1 live PAD token, positive has 3 caption tokens.
     batched_ids = model.calls[0][0]
-    positive_ids, null_ids = batched_ids[0:1], batched_ids[1:2]
+    null_ids, positive_ids = batched_ids[0:1], batched_ids[1:2]
     assert not torch.equal(positive_ids, null_ids)
-    assert torch.equal(null_ids, torch.full((1, 3), _Tokenizer.pad_token_id, dtype=torch.long))
+    assert int(null_ids[0, 0].item()) == _Tokenizer.pad_token_id
+    assert null_ids[0, 1:].tolist() == [0, 0]
 
 
 def test_caption_token_cap_is_opt_in_and_preserves_structural_vision_rows():
@@ -241,17 +245,23 @@ def test_null_conditioning_keeps_the_vision_prefix_intact():
 
     hidden = result[f"varlen_{H3_TEXT_HIDDEN_KEY}_bfloat16"]
     empty_hidden = result[f"varlen_{H3_EMPTY_TEXT_HIDDEN_KEY}_bfloat16"]
+    tags = result[f"varlen_{H3_TEXT_TOKEN_TAGS_KEY}_int64"]
+    empty_tags = result[f"varlen_{H3_EMPTY_TEXT_TOKEN_TAGS_KEY}_int64"]
     assert empty_hidden.shape == hidden.shape
-    # The trailing two instruction rows became filler; everything before them,
-    # including both vision blocks, is byte-identical to the positive branch.
-    # Batched forward: row 0 is the prompted presentation, row 1 the null twin.
+    # Visual-conditioned tasks drop the trailing instruction rows from Qwen
+    # completely and pad the tail with zeroed tag=-1 rows; the vision prefix
+    # stays byte-identical to the positive branch.
     prefix = hidden.shape[0] - 2
     batched_ids, batched_types = model.calls[0]
-    positive_ids, null_ids = batched_ids[0:1], batched_ids[1:2]
-    positive_types, null_types = batched_types[0:1], batched_types[1:2]
-    assert torch.equal(null_ids[0, prefix:], torch.full((2,), _Tokenizer.pad_token_id, dtype=torch.long))
+    # Sorted by token length: row 0 is the shorter visual-only null twin, row 1 is prompted.
+    null_ids, positive_ids = batched_ids[0:1], batched_ids[1:2]
+    null_types, positive_types = batched_types[0:1], batched_types[1:2]
     assert torch.equal(null_ids[0, :prefix], positive_ids[0, :prefix])
-    assert torch.equal(null_types, positive_types)
+    assert null_ids[0, prefix:].tolist() == [0, 0]
+    assert torch.equal(null_types[0, :prefix], positive_types[0, :prefix])
+    assert torch.equal(empty_tags[:prefix], tags[:prefix])
+    assert empty_tags[prefix:].tolist() == [-1, -1]
+    torch.testing.assert_close(empty_hidden[prefix:], torch.zeros_like(empty_hidden[prefix:]))
 
 
 def test_fl2va_conditioning_includes_first_last_vision_rows():
@@ -622,8 +632,8 @@ def test_qwen_control_dropout_caches_the_control_free_twin(monkeypatch):
     dropped_tags = cached[f"varlen_{qwen_control_dropout_key(H3_TEXT_TOKEN_TAGS_KEY)}_int64"]
     assert dropped_tags.tolist() == [1, 1]
     assert cached[f"varlen_{qwen_control_dropout_key(H3_TEXT_HIDDEN_KEY)}_bfloat16"].shape == (2, 5120)
-    # The empty branch gets a twin too, so a dropped step stays consistent across branches.
-    assert cached[f"varlen_{qwen_control_dropout_key(H3_EMPTY_TEXT_TOKEN_TAGS_KEY)}_int64"].tolist() == [1, 1]
+    # The empty branch gets a twin too: 1 live PAD token + masked tail row.
+    assert cached[f"varlen_{qwen_control_dropout_key(H3_EMPTY_TEXT_TOKEN_TAGS_KEY)}_int64"].tolist() == [1, -1]
     assert int(cached[H3_QWEN_CONTROL_VISUALS_KEY]) == 1
 
 

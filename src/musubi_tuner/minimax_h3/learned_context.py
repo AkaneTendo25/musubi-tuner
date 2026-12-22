@@ -92,8 +92,9 @@ def compose_learned_context(
         raise ValueError("H3 text token tags must contain one row per hidden state")
     context = learned_context.to(device=text_hidden.device, dtype=text_hidden.dtype)
     tags = torch.ones(context.shape[0], device=text_token_tags.device, dtype=text_token_tags.dtype)
-    # Replace captions while retaining the reference's encoded video/audio rows.
-    keep = text_token_tags != 1
+    # Replace captions (and any masked null-tail padding rows) while retaining
+    # the reference's encoded video/audio rows.
+    keep = (text_token_tags != 1) & (text_token_tags >= 0)
     return (
         torch.cat((context, text_hidden[keep.to(device=text_hidden.device)]), dim=0),
         torch.cat((tags, text_token_tags[keep]), dim=0),
