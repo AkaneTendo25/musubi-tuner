@@ -560,6 +560,8 @@ def cfg_consistency_loss(
     *,
     video_scales: tuple[float, ...],
     audio_scales: tuple[float, ...],
+    normalize: str = "inv_s",
+    empty_fm_weight: float = 0.0,
     video_mask: torch.Tensor | None = None,
     audio_mask: torch.Tensor | None = None,
     video_sample_weight: torch.Tensor | None = None,
@@ -569,33 +571,51 @@ def cfg_consistency_loss(
     video_weight: float = 1.0,
     audio_weight: float = 1.0,
 ):
-    """Reverse-distillation CFG-consistency loss normalized by 1/s(sigma).
+    """Reverse-distillation CFG-consistency / Inverted-CFG FM loss.
 
-    Minimizes ||(A(empty) + s(sigma) * (A(prompt) - A(empty)) - g_base(prompt)) / s(sigma)||^2
-    so the zero-loss manifold matches A(empty) + s(sigma) * (A(prompt) - A(empty)) == g_base(prompt)
-    while keeping the gradient scale wrt A(prompt) at 1x across all sigma bins.
+    With ``normalize="inv_s"`` (default), minimizes
+    ``||(A(empty) + s(sigma) * (A(prompt) - A(empty)) - target) / s(sigma)||^2``
+    keeping the gradient scale wrt ``A(prompt)`` at 1x across all sigma bins.
+    With ``normalize="none"``, minimizes
+    ``||A(empty) + s(sigma) * (A(prompt) - A(empty)) - target||^2``.
+    When ``empty_fm_weight > 0``, adds ``empty_fm_weight * ||(A(empty) - target) / denom||^2``
+    using the same normalization ``denom`` (``s(sigma)`` or ``1``) on the already-computed
+    ``adapted_empty`` branch.
     """
+    if normalize not in ("inv_s", "none"):
+        raise ValueError(f"Unsupported cfg_consistency normalize mode: {normalize!r}")
+    if not math.isfinite(empty_fm_weight) or empty_fm_weight < 0.0:
+        raise ValueError(f"empty_fm_weight must be finite and non-negative, got {empty_fm_weight!r}")
 
     def combine(
         prompt_val: torch.Tensor | None,
         empty_val: torch.Tensor | None,
         base_val: torch.Tensor | None,
         scales: tuple[float, ...],
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         if prompt_val is None or empty_val is None or base_val is None:
-            return None, None
+            return None, None, None, None
         s = _eval_cfg_consistency_scale(base_sigma, scales, prompt_val)
-        inv_s = 1.0 / s
-        # (u + s * (c - u)) / s == c + ((1 - s) / s) * u; target == g_base / s
-        pred = prompt_val.float() + (inv_s - 1.0) * empty_val.float()
-        target = base_val.detach().float() * inv_s
-        return pred, target
+        prompt_f = prompt_val.float()
+        empty_f = empty_val.float()
+        target_f = base_val.detach().float()
+        if normalize == "inv_s":
+            inv_s = 1.0 / s
+            # (u + s * (c - u)) / s == c + ((1 - s) / s) * u; target == target_f / s
+            pred = prompt_f + (inv_s - 1.0) * empty_f
+            target = target_f * inv_s
+            empty_pred = empty_f * inv_s if empty_fm_weight > 0.0 else None
+            empty_target = target if empty_fm_weight > 0.0 else None
+        else:
+            pred = prompt_f + (s - 1.0) * (prompt_f - empty_f)
+            target = target_f
+            empty_pred = empty_f if empty_fm_weight > 0.0 else None
+            empty_target = target_f if empty_fm_weight > 0.0 else None
+        return pred, target, empty_pred, empty_target
 
-    pred_v, tgt_v = combine(adapted_prompt.video, adapted_empty.video, base_prompt.video, video_scales)
-    pred_a, tgt_a = combine(adapted_prompt.audio, adapted_empty.audio, base_prompt.audio, audio_scales)
-    return joint_prediction_loss(
-        H3ModelPrediction(video=pred_v, audio=pred_a),
-        H3ModelPrediction(video=tgt_v, audio=tgt_a),
+    pred_v, tgt_v, empty_v, empty_tgt_v = combine(adapted_prompt.video, adapted_empty.video, base_prompt.video, video_scales)
+    pred_a, tgt_a, empty_a, empty_tgt_a = combine(adapted_prompt.audio, adapted_empty.audio, base_prompt.audio, audio_scales)
+    loss_kwargs = dict(
         video_mask=video_mask,
         audio_mask=audio_mask,
         video_sample_weight=video_sample_weight,
@@ -605,6 +625,34 @@ def cfg_consistency_loss(
         video_weight=video_weight,
         audio_weight=audio_weight,
     )
+    cfg_res = joint_prediction_loss(
+        H3ModelPrediction(video=pred_v, audio=pred_a),
+        H3ModelPrediction(video=tgt_v, audio=tgt_a),
+        **loss_kwargs,
+    )
+    if empty_fm_weight > 0.0:
+        empty_res = joint_prediction_loss(
+            H3ModelPrediction(video=empty_v, audio=empty_a),
+            H3ModelPrediction(video=empty_tgt_v, audio=empty_tgt_a),
+            **loss_kwargs,
+        )
+        w = float(empty_fm_weight)
+        return type(cfg_res)(
+            loss=cfg_res.loss + w * empty_res.loss,
+            video_loss=(
+                cfg_res.video_loss + w * empty_res.video_loss
+                if cfg_res.video_loss is not None and empty_res.video_loss is not None
+                else cfg_res.video_loss
+            ),
+            audio_loss=(
+                cfg_res.audio_loss + w * empty_res.audio_loss
+                if cfg_res.audio_loss is not None and empty_res.audio_loss is not None
+                else cfg_res.audio_loss
+            ),
+            video_elements=cfg_res.video_elements,
+            audio_elements=cfg_res.audio_elements,
+        )
+    return cfg_res
 
 
 def _parse_h3_sparse_teacher_budgets(spec: str) -> tuple[int, ...]:
@@ -5522,6 +5570,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         cfg_weight = float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)
         cfg_fm_weight = float(getattr(args, "h3_cfg_consistency_fm_weight", 1.0))
         cfg_prob = float(getattr(args, "h3_cfg_consistency_probability", 1.0))
+        cfg_target = str(getattr(args, "h3_cfg_consistency_target", "base_prompt") or "base_prompt")
+        cfg_normalize = str(getattr(args, "h3_cfg_consistency_normalize", "inv_s") or "inv_s")
+        cfg_empty_fm_weight = float(getattr(args, "h3_cfg_consistency_empty_fm_weight", 0.0) or 0.0)
         refiner_lr_scale = float(getattr(args, "h3_token_refiner_lr_scale", 1.0))
         lora_lr_multipliers = str(getattr(args, "h3_lora_lr_multipliers", "") or "").strip()
         if not math.isfinite(cfg_weight) or cfg_weight < 0:
@@ -5530,6 +5581,19 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError("--h3_cfg_consistency_fm_weight must be finite and non-negative")
         if not math.isfinite(cfg_prob) or not (0.0 < cfg_prob <= 1.0):
             raise ValueError("--h3_cfg_consistency_probability must lie in (0, 1]")
+        if cfg_target not in ("base_prompt", "velocity"):
+            raise ValueError("--h3_cfg_consistency_target must be 'base_prompt' or 'velocity'")
+        if cfg_normalize not in ("inv_s", "none"):
+            raise ValueError("--h3_cfg_consistency_normalize must be 'inv_s' or 'none'")
+        if not math.isfinite(cfg_empty_fm_weight) or cfg_empty_fm_weight < 0.0:
+            raise ValueError("--h3_cfg_consistency_empty_fm_weight must be finite and non-negative")
+        if cfg_empty_fm_weight > 0.0:
+            if cfg_weight <= 0.0:
+                raise ValueError("--h3_cfg_consistency_empty_fm_weight requires --h3_cfg_consistency_weight > 0")
+            if cfg_target != "velocity":
+                raise ValueError("--h3_cfg_consistency_empty_fm_weight requires --h3_cfg_consistency_target velocity")
+            if bool(getattr(args, "h3_cfg_consistency_detach_empty", False)):
+                raise ValueError("--h3_cfg_consistency_empty_fm_weight cannot be combined with --h3_cfg_consistency_detach_empty")
         if not math.isfinite(refiner_lr_scale) or refiner_lr_scale <= 0.0:
             raise ValueError("--h3_token_refiner_lr_scale must be finite and > 0")
         if lora_lr_multipliers:
@@ -5549,7 +5613,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 raise ValueError(
                     "--h3_cfg_consistency_weight requires a trainable adapter network and does not support full fine-tuning"
                 )
-            if getattr(args, "base_weights", None) and not getattr(args, "h3_base_weights_runtime_attach", False):
+            if (
+                cfg_target == "base_prompt"
+                and getattr(args, "base_weights", None)
+                and not getattr(args, "h3_base_weights_runtime_attach", False)
+            ):
                 raise ValueError(
                     "--h3_cfg_consistency_weight needs the unmodified checkpoint for its frozen prompt target, "
                     "but --base_weights is merged and cannot be disabled; use --h3_base_weights_runtime_attach or "
@@ -11135,6 +11203,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         field_base_prompt = field_base_empty = field_adapted_empty = None
         cfg_consistency_weight = float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0)
         cfg_consistency_prob = float(getattr(args, "h3_cfg_consistency_probability", 1.0))
+        cfg_consistency_target = str(getattr(args, "h3_cfg_consistency_target", "base_prompt") or "base_prompt")
+        cfg_consistency_normalize = str(getattr(args, "h3_cfg_consistency_normalize", "inv_s") or "inv_s")
+        cfg_consistency_empty_fm_weight = float(getattr(args, "h3_cfg_consistency_empty_fm_weight", 0.0) or 0.0)
         if self._cfg_consistency_seed is None:
             self._cfg_consistency_seed = getattr(args, "seed", None)
         cfg_set_enabled = None
@@ -11142,7 +11213,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             missing = [key for key in (H3_EMPTY_TEXT_HIDDEN_KEY, H3_EMPTY_TEXT_TOKEN_TAGS_KEY) if key not in batch]
             if missing:
                 raise KeyError("--h3_cfg_consistency_weight requires --cache_guidance_empty; missing " + ", ".join(missing))
-            cfg_set_enabled = self._runtime_network_toggle(accelerator, network, "--h3_cfg_consistency_weight")
+            if cfg_consistency_target == "base_prompt":
+                cfg_set_enabled = self._runtime_network_toggle(accelerator, network, "--h3_cfg_consistency_weight")
             # Draw on every rank before gating on local caption-dropout conditioning so DDP never deadlocks.
             cfg_consistency_drawn = (
                 bool(cfg_consistency_active_override)
@@ -11391,6 +11463,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         share_fields = (
             field_preservation_active
             and cfg_consistency_active
+            and cfg_consistency_target == "base_prompt"
             and self._overlay_network is None
             and not self._runtime_base_networks
             and not self._step_qwen_control_dropout
@@ -11543,7 +11616,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         finally:
                             toggle(True)
 
-            if cfg_consistency_active and not share_fields:
+            if cfg_consistency_active and cfg_consistency_target == "velocity":
+                cfg_base_prompt = H3ModelPrediction(video=inputs.video_target, audio=inputs.audio_target)
+            elif cfg_consistency_active and not share_fields:
                 cfg_fork_devices = [accelerator.device] if accelerator.device.type == "cuda" else []
                 cfg_int8_context = getattr(transformer, "int8_attention_context", None)
                 with (
@@ -11964,6 +12039,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         base_sigma,
                         video_scales=self._cfg_consistency_video_scales,
                         audio_scales=self._cfg_consistency_audio_scales,
+                        normalize=cfg_consistency_normalize,
+                        empty_fm_weight=cfg_consistency_empty_fm_weight,
                         **options,
                     )
                     partial = partial + (cfg_consistency_weight / cfg_consistency_prob) * consistency.loss
@@ -12346,6 +12423,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 base_sigma,
                 video_scales=self._cfg_consistency_video_scales,
                 audio_scales=self._cfg_consistency_audio_scales,
+                normalize=cfg_consistency_normalize,
+                empty_fm_weight=cfg_consistency_empty_fm_weight,
                 video_mask=effective_video_mask,
                 audio_mask=effective_audio_mask,
                 video_sample_weight=video_sample_weight,
@@ -13418,6 +13497,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                         )
                     ),
                     "ss_h3_cfg_consistency_detach_empty": str(bool(getattr(args, "h3_cfg_consistency_detach_empty", False))),
+                    "ss_h3_cfg_consistency_target": str(getattr(args, "h3_cfg_consistency_target", "base_prompt") or "base_prompt"),
+                    "ss_h3_cfg_consistency_normalize": str(getattr(args, "h3_cfg_consistency_normalize", "inv_s") or "inv_s"),
+                    "ss_h3_cfg_consistency_empty_fm_weight": str(
+                        float(getattr(args, "h3_cfg_consistency_empty_fm_weight", 0.0) or 0.0)
+                    ),
                 }
                 if float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0) > 0
                 else {}
@@ -14764,6 +14848,36 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help=(
             "stop gradients through the adapted empty branch in CFG-consistency so only the prompted branch "
             "receives CFG-consistency gradients (runs empty under torch.no_grad and skips staged empty backward)"
+        ),
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_target",
+        type=str,
+        choices=["base_prompt", "velocity"],
+        default="base_prompt",
+        help=(
+            "target for CFG-consistency: 'base_prompt' (default) matches frozen base g_base(prompt); "
+            "'velocity' runs Inverted-CFG flow matching against ground-truth velocity v_gt with no frozen teacher forward"
+        ),
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_normalize",
+        type=str,
+        choices=["inv_s", "none"],
+        default="inv_s",
+        help=(
+            "scaling applied to the CFG-consistency residual: 'inv_s' (default) divides by s(sigma); "
+            "'none' uses the unnormalized residual (1-s)*A(empty) + s*A(prompt) - target"
+        ),
+    )
+    parser.add_argument(
+        "--h3_cfg_consistency_empty_fm_weight",
+        type=float,
+        default=0.0,
+        help=(
+            "opt-in same-step empty-branch velocity FM weight added on top of Inverted-CFG FM "
+            "using the already-computed adapted empty prediction: w_u * ||(A(empty) - v_gt) / denom||^2 "
+            "(requires --h3_cfg_consistency_target velocity and non-detached empty; 0 disables)"
         ),
     )
     parser.add_argument(

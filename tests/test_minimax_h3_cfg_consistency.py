@@ -935,3 +935,210 @@ def test_cfg_detach_empty_with_shared_field_preservation_matches_separate(mode):
     loss_sep, grads_sep = run(separate=True)
     torch.testing.assert_close(loss_shared, loss_sep, rtol=0, atol=0)
     torch.testing.assert_close(grads_shared, grads_sep, atol=1e-5, rtol=1e-4)
+
+
+def test_cfg_consistency_loss_velocity_normalize_and_empty_fm_math():
+    torch.manual_seed(31)
+    pv = torch.randn(2, 4, 2, 4, 4, requires_grad=True)
+    ev = torch.randn(2, 4, 2, 4, 4, requires_grad=True)
+    tv = torch.randn(2, 4, 2, 4, 4)
+    pa = torch.randn(2, 6, 5, requires_grad=True)
+    ea = torch.randn(2, 6, 5, requires_grad=True)
+    ta = torch.randn(2, 6, 5)
+    sigma = torch.tensor([0.2, 0.8])
+    v_scales = (4.0, 6.0)
+    a_scales = (2.0, 3.0)
+    sv = torch.tensor([4.0, 6.0]).view(2, 1, 1, 1, 1)
+    sa = torch.tensor([2.0, 3.0]).view(2, 1, 1)
+
+    for normalize in ("inv_s", "none"):
+        for empty_fm_weight in (0.0, 0.5):
+            res = cfg_consistency_loss(
+                H3ModelPrediction(video=pv, audio=pa),
+                H3ModelPrediction(video=ev, audio=ea),
+                H3ModelPrediction(video=tv, audio=ta),
+                sigma,
+                video_scales=v_scales,
+                audio_scales=a_scales,
+                normalize=normalize,
+                empty_fm_weight=empty_fm_weight,
+                balance="modality",
+                video_weight=1.0,
+                audio_weight=0.65,
+            )
+            denom_v = sv if normalize == "inv_s" else 1.0
+            denom_a = sa if normalize == "inv_s" else 1.0
+            cfg_v = (((1.0 - sv) * ev + sv * pv - tv) / denom_v).pow(2).mean()
+            cfg_a = (((1.0 - sa) * ea + sa * pa - ta) / denom_a).pow(2).mean()
+            efm_v = ((ev - tv) / denom_v).pow(2).mean()
+            efm_a = ((ea - ta) / denom_a).pow(2).mean()
+            exp_v = cfg_v + empty_fm_weight * efm_v
+            exp_a = cfg_a + empty_fm_weight * efm_a
+            torch.testing.assert_close(res.video_loss, exp_v, atol=1e-6, rtol=1e-5)
+            torch.testing.assert_close(res.audio_loss, exp_a, atol=1e-6, rtol=1e-5)
+            torch.testing.assert_close(res.loss, (1.0 * exp_v + 0.65 * exp_a) / 1.65, atol=1e-6, rtol=1e-5)
+
+    # Image-only (audio=None) must also work cleanly with empty_fm_weight > 0.
+    res_img = cfg_consistency_loss(
+        H3ModelPrediction(video=pv, audio=None),
+        H3ModelPrediction(video=ev, audio=None),
+        H3ModelPrediction(video=tv, audio=None),
+        sigma,
+        video_scales=v_scales,
+        audio_scales=a_scales,
+        normalize="inv_s",
+        empty_fm_weight=0.5,
+    )
+    exp_img = (((1.0 - sv) * ev + sv * pv - tv) / sv).pow(2).mean() + 0.5 * ((ev - tv) / sv).pow(2).mean()
+    torch.testing.assert_close(res_img.loss, exp_img, atol=1e-6, rtol=1e-5)
+    assert res_img.audio_elements == 0
+
+    # Unit CFG scale (s=1.0) with normalize="none" must stay exact even for large empty magnitude.
+    res_unit = cfg_consistency_loss(
+        H3ModelPrediction(video=torch.ones(1, 2, 1, 2, 2), audio=None),
+        H3ModelPrediction(video=torch.full((1, 2, 1, 2, 2), 33554432.0), audio=None),
+        H3ModelPrediction(video=torch.ones(1, 2, 1, 2, 2), audio=None),
+        torch.tensor([0.5]),
+        video_scales=(1.0,),
+        audio_scales=(1.0,),
+        normalize="none",
+        empty_fm_weight=0.0,
+    )
+    assert res_unit.loss.item() == 0.0
+
+
+def test_cfg_consistency_velocity_validation_and_metadata():
+    trainer = MiniMaxH3NetworkTrainer()
+
+    # Empty FM weight requires active velocity target and non-detached empty.
+    for bad_cli in (
+        ["--sdpa", "--h3_cfg_consistency_empty_fm_weight", "-0.1"],
+        ["--sdpa", "--h3_cfg_consistency_empty_fm_weight", "0.5"],
+        ["--sdpa", "--h3_cfg_consistency_weight", "1.0", "--h3_cfg_consistency_empty_fm_weight", "0.5"],
+        [
+            "--sdpa",
+            "--h3_cfg_consistency_weight",
+            "1.0",
+            "--h3_cfg_consistency_target",
+            "velocity",
+            "--h3_cfg_consistency_detach_empty",
+            "--h3_cfg_consistency_empty_fm_weight",
+            "0.5",
+        ],
+    ):
+        bad_args = create_parser().parse_args(bad_cli)
+        with pytest.raises(ValueError):
+            trainer.handle_model_specific_args(bad_args)
+
+    # target=velocity skips frozen base_prompt, so merged --base_weights is permitted.
+    ok_args = create_parser().parse_args(
+        [
+            "--sdpa",
+            "--base_weights",
+            "dummy.safetensors",
+            "--h3_cfg_consistency_weight",
+            "1.0",
+            "--h3_cfg_consistency_fm_weight",
+            "0.0",
+            "--h3_cfg_consistency_target",
+            "velocity",
+            "--h3_cfg_consistency_normalize",
+            "inv_s",
+            "--h3_cfg_consistency_empty_fm_weight",
+            "0.5",
+        ]
+    )
+    trainer.handle_model_specific_args(ok_args)
+    meta = trainer.extra_metadata(ok_args)
+    assert meta["ss_h3_cfg_consistency_target"] == "velocity"
+    assert meta["ss_h3_cfg_consistency_normalize"] == "inv_s"
+    assert meta["ss_h3_cfg_consistency_empty_fm_weight"] == "0.5"
+
+
+@pytest.mark.parametrize("normalize", ["inv_s", "none"])
+@pytest.mark.parametrize("empty_fm_weight", [0.0, 0.5])
+def test_inverted_cfg_fm_staged_matches_joint_and_skips_frozen_teacher(normalize, empty_fm_weight):
+    """Inverted-CFG FM (target=velocity) skips frozen teacher and matches joint==staged==swap grads."""
+
+    def run_mode(extra_cli: list[str], *, classic_swap: bool = False, efm: float = empty_fm_weight):
+        transformer, network = _build_tiny_model(seed=41)
+        args = create_parser().parse_args(
+            [
+                "--sdpa",
+                "--seed",
+                "42",
+                "--h3_cfg_consistency_weight",
+                "1.0",
+                "--h3_cfg_consistency_fm_weight",
+                "0.0",
+                "--h3_cfg_consistency_target",
+                "velocity",
+                "--h3_cfg_consistency_normalize",
+                normalize,
+                "--h3_cfg_consistency_empty_fm_weight",
+                str(efm),
+                "--h3_cfg_consistency_video_scale",
+                "4.0,6.0",
+                "--h3_cfg_consistency_audio_scale",
+                "2.0,3.0",
+                *extra_cli,
+            ]
+        )
+        trainer = _make_trainer(args, transformer)
+        swap_events: list[str] = []
+        if classic_swap:
+            trainer.blocks_to_swap = 1
+            trainer._block_swap_h2d_only = False
+            transformer.switch_block_swap_for_inference = lambda: swap_events.append("inference")
+            transformer.switch_block_swap_for_training = lambda: swap_events.append("training")
+
+        calls: list[tuple[str, bool]] = []
+        orig_predict = trainer._predict
+
+        def tracked_predict(accelerator, tf, b, inp, *, conditioning="prompt", **kwargs):
+            calls.append((conditioning, torch.is_grad_enabled()))
+            return orig_predict(accelerator, tf, b, inp, conditioning=conditioning, **kwargs)
+
+        trainer._predict = tracked_predict
+        batch, video, noise = _av_packed_batch(batch_size=1)
+        torch.manual_seed(99)
+        loss, metrics = trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=0,
+        )
+        loss.backward()
+        grads = {name: p.grad.detach().clone() for name, p in network.named_parameters() if p.grad is not None}
+        return loss.detach(), metrics, grads, calls, swap_events
+
+    loss_joint, metrics_joint, grads_joint, calls_joint, _ = run_mode([])
+    loss_staged, _, grads_staged, calls_staged, _ = run_mode(["--h3_cfg_consistency_staged"])
+    loss_swap, _, grads_swap, calls_swap, swap_events = run_mode(["--blocks_to_swap", "1"], classic_swap=True)
+
+    assert metrics_joint["h3/cfg_consistency_active"] == 1.0
+    # Joint runs ONLY 2 forwards (empty live + prompt live) — ZERO frozen teacher forward!
+    assert calls_joint == [("empty", True), ("prompt", True)]
+    # Staged runs probe(no_grad) + empty(live) + prompt(live) — ZERO frozen teacher forward!
+    assert calls_staged == [("prompt", False), ("empty", True), ("prompt", True)]
+    assert calls_swap == calls_staged
+    assert swap_events.count("inference") == swap_events.count("training")
+
+    torch.testing.assert_close(loss_staged, loss_joint, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(loss_swap, loss_joint, atol=1e-6, rtol=1e-5)
+    for name in grads_joint:
+        torch.testing.assert_close(grads_staged[name], grads_joint[name], atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(grads_swap[name], grads_joint[name], atol=1e-5, rtol=1e-4)
+
+    if empty_fm_weight > 0.0:
+        _, _, grads_no_efm, _, _ = run_mode(["--h3_cfg_consistency_staged"], efm=0.0)
+        max_diff = max((grads_staged[k] - grads_no_efm[k]).abs().max().item() for k in grads_staged)
+        assert max_diff > 1e-5
