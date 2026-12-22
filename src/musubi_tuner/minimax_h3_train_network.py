@@ -285,7 +285,7 @@ def _eval_cfg_consistency_scale(
         pos = (sigma * float(n_bins) - 0.5).clamp(0.0, float(n_bins - 1))
         lo = pos.floor().long().clamp(0, n_bins - 2)
         frac = (pos - lo.to(torch.float32)).clamp(0.0, 1.0)
-        scale = vals[lo] + frac * (vals[lo + 1] - vals[lo])
+        scale = ((1.0 - frac) * vals[lo] + frac * vals[lo + 1]).clamp_min(1.0)
     return scale.reshape(-1, *([1] * (target.ndim - 1)))
 
 
@@ -8490,6 +8490,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             incompatible.append("teacher matching")
         if bool(getattr(args, "h3_rollout_supervision", False)):
             incompatible.append("rollout supervision")
+        if float(getattr(args, "h3_cfg_consistency_weight", 0.0) or 0.0) > 0:
+            incompatible.append("CFG consistency")
         if float(getattr(args, "h3_base_preservation_loss_weight", 0.0) or 0.0) > 0:
             incompatible.append("base preservation")
         if float(getattr(args, "h3_dop_loss_weight", 0.0) or 0.0) > 0:
@@ -11438,7 +11440,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             or two_teacher_active
             or sparse_teacher_weight > 0
             or field_preservation_active
-            or cfg_consistency_active
+            or (cfg_consistency_active and cfg_consistency_target == "base_prompt")
             or projection_active
             or getattr(args, "h3_teacher_matching", False)
         )
@@ -11977,7 +11979,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             base_empty = None
             empty = None
             empty_no_grad = (not field) and cfg and cfg_consistency_detach_empty
-            if auxiliary_block_swap:
+            aux_fields_swap = classic_swap and (field or empty_no_grad or staged)
+            if aux_fields_swap:
                 transformer.switch_block_swap_for_inference()
             try:
                 if field:
@@ -12000,7 +12003,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     with torch.random.fork_rng(devices=devices), torch.no_grad():
                         probe = self._predict(accelerator, transformer, batch, inputs, conditioning="prompt")
             finally:
-                if auxiliary_block_swap:
+                if aux_fields_swap:
                     transformer.switch_block_swap_for_training()
             if empty is None:
                 empty_iso_ctx = (
@@ -12633,6 +12636,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if extension_configured:
                 metrics["h3/recipe_extension_active"] = float(self._step_recipe == "extension")
         loss = result.loss / soar_normalizer if soar_weight > 0 else result.loss
+        cfg_fm_weight = float(getattr(args, "h3_cfg_consistency_fm_weight", 1.0)) if cfg_consistency_term is not None else 1.0
+        if cfg_fm_weight != 1.0:
+            loss = loss * cfg_fm_weight
         # Dense-equivalent objective, free of inverse-probability scaling and of
         # auxiliary terms. Reported as the averaged loss whenever the optimized
         # loss differs from it.
@@ -12874,6 +12880,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             # single trainable forward; no extra transformer pass is involved.
             plain_result = _velocity_loss(raw_prediction, inputs)
             loss = plain_result.loss + (result.loss - plain_result.loss) / args.h3_guidance_distillation_probability
+            if cfg_fm_weight != 1.0:
+                loss = loss * cfg_fm_weight
             rescaled_velocity_loss = loss
             guidance_rescaled = True
         if args.h3_guidance_distillation_probability < 1.0:
@@ -12971,9 +12979,6 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if float(getattr(args, "h3_field_preservation_weight", 0.0) or 0.0) > 0:
             metrics.setdefault("loss/field_preservation", 0.0)
         if cfg_consistency_term is not None:
-            cfg_fm_weight = float(getattr(args, "h3_cfg_consistency_fm_weight", 1.0))
-            if cfg_fm_weight != 1.0:
-                loss = loss * cfg_fm_weight
             loss = loss + cfg_consistency_term
             metrics["loss/cfg_consistency"] = cfg_consistency_res.loss.detach()
             metrics["loss/cfg_consistency_weighted"] = cfg_consistency_term.detach()

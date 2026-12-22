@@ -375,6 +375,54 @@ def test_h3_adapter_controls_round_trip(tmp_path: Path) -> None:
         assert not any("cfg_consistency" in key or "pin_pool" in key for key in validate_training_config(restored)["field_errors"])
 
 
+def test_h3_velocity_and_attention_controls_round_trip(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    values = {
+        "h3_cfg_consistency_weight": 0.3,
+        "h3_cfg_consistency_target": "velocity",
+        "h3_cfg_consistency_normalize": "none",
+        "h3_cfg_consistency_fm_weight": 0.0,
+        "h3_cfg_consistency_detach_empty": True,
+        "h3_attn_vid_iso_weight": 0.2,
+        "h3_attn_vid_iso_qkv_out_weights": "1,2,3,4",
+        "h3_attn_vid_iso_blocks": "1:3",
+        "h3_attn_vid_iso_max_tokens": 128,
+        "h3_attn_vid_iso_out_mode": "all",
+        "h3_attn_vid_iso_loss_mode": "rms",
+        "h3_attn_vid_iso_empty_text_weight": 0.5,
+    }
+    for field, value in values.items():
+        setattr(config.training, field, value)
+    cmd = build_training_cmd(ProjectConfig.model_validate_json(config.model_dump_json()))
+    index = next(i for i, value in enumerate(cmd) if value.endswith("minimax_h3_train_network.py"))
+    args = create_parser().parse_args(cmd[index + 1 :])
+    assert {field: getattr(args, field) for field in values} == values
+
+
+def test_h3_cfg_merged_weights_and_empty_fm_requirements(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.caching.h3_cache_guidance_empty = True
+    t = config.training
+    t.base_weights = "base.safetensors"
+    t.h3_cfg_consistency_weight = 0.3
+    t.h3_cfg_consistency_empty_fm_weight = 0.2
+    empty = "training.h3_cfg_consistency_empty_fm_weight"
+    errors = validate_training_config(config)["field_errors"]
+    assert "training.h3_cfg_consistency_weight" in errors and empty in errors
+    t.h3_cfg_consistency_target = "velocity"
+    errors = validate_training_config(config)["field_errors"]
+    assert "training.h3_cfg_consistency_weight" not in errors and empty not in errors
+    t.h3_cfg_consistency_detach_empty = True
+    assert empty in validate_training_config(config)["field_errors"]
+    t.h3_cfg_consistency_detach_empty = False
+    t.h3_cfg_consistency_weight = 0.0
+    assert empty in validate_training_config(config)["field_errors"]
+    for invalid in (-0.1, float("inf"), float("nan")):
+        t.h3_cfg_consistency_fm_weight = t.h3_cfg_consistency_empty_fm_weight = invalid
+        errors = validate_training_config(config)["field_errors"]
+        assert "training.h3_cfg_consistency_fm_weight" in errors and empty in errors
+
+
 def test_h3_consistency_and_pool_requirements(tmp_path: Path) -> None:
     config = _config(tmp_path)
     config.training.block_swap_pin_pool_blocks = 2

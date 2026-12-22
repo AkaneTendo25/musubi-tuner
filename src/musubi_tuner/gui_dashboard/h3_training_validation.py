@@ -60,6 +60,20 @@ def validate_h3_training_options(
         error("h3_cfg_consistency_weight", "CFG consistency weight must be finite and non-negative.")
     if not 0 < args.h3_cfg_consistency_probability <= 1:
         error("h3_cfg_consistency_probability", "CFG consistency probability must be in (0, 1].")
+    cfg_target = getattr(args, "h3_cfg_consistency_target", "base_prompt")
+    fm_weight = getattr(args, "h3_cfg_consistency_fm_weight", 1.0)
+    if not math.isfinite(fm_weight) or fm_weight < 0:
+        error("h3_cfg_consistency_fm_weight", "Primary FM weight must be finite and non-negative.")
+    empty_fm_weight = getattr(args, "h3_cfg_consistency_empty_fm_weight", 0.0)
+    if not math.isfinite(empty_fm_weight) or empty_fm_weight < 0:
+        error("h3_cfg_consistency_empty_fm_weight", "Empty FM weight must be finite and non-negative.")
+    elif empty_fm_weight > 0:
+        if args.h3_cfg_consistency_weight <= 0:
+            error("h3_cfg_consistency_empty_fm_weight", "Empty FM requires a positive CFG consistency weight.")
+        if cfg_target != "velocity":
+            error("h3_cfg_consistency_empty_fm_weight", "Empty FM requires the velocity target.")
+        if getattr(args, "h3_cfg_consistency_detach_empty", False):
+            error("h3_cfg_consistency_empty_fm_weight", "Empty FM requires gradients on the empty branch.")
     if args.h3_cfg_consistency_weight > 0:
         from musubi_tuner.gui_dashboard.h3_fft_advanced import effective_h3_text_cache
         from musubi_tuner.minimax_h3_train_network import _parse_cfg_consistency_scales
@@ -78,7 +92,7 @@ def validate_h3_training_options(
             error(
                 "h3_cfg_consistency_weight", "CFG consistency conflicts with prompt-only adapters and reusable activation offload."
             )
-        if args.base_weights and not args.h3_base_weights_runtime_attach:
+        if cfg_target == "base_prompt" and args.base_weights and not args.h3_base_weights_runtime_attach:
             error("h3_cfg_consistency_weight", "CFG consistency requires runtime attachment of base weights.")
     if method in {"learned_context", "slider"} and args.h3_batched_microbatch:
         error("h3_batched_microbatch", "Batched microbatch is not used by learned-context or slider training.")

@@ -313,6 +313,9 @@ def test_eval_cfg_consistency_scale_piecewise_linear_and_clamp():
     expected = torch.tensor([1.07, 1.07, 1.58, 2.09, 3.31, 3.59, 3.59])
     assert torch.allclose(out, expected, atol=1e-6)
 
+    endpoints = _eval_cfg_consistency_scale(torch.tensor([0.0, 1.0]), (2.0**26, 1.0), dummy[:2])
+    assert endpoints.flatten().tolist() == [2.0**26, 1.0]
+
 
 def test_cfg_consistency_zero_manifold_video_and_audio():
     torch.manual_seed(0)
@@ -501,7 +504,7 @@ def test_cfg_consistency_trainer_joint_vs_staged_and_classic_swap_packed():
 
     # Classic block swap must always pair inference/training switches and restore training mode.
     assert swap_mode == "training"
-    assert swap_events.count("inference") == swap_events.count("training") >= 2
+    assert swap_events == ["inference", "training"] * 4  # Teacher and staged probe for each packed sample.
 
 
 def test_cfg_consistency_ddp_draw_runs_even_when_caption_dropped():
@@ -780,6 +783,46 @@ def test_cfg_field_shared_forwards_match_separate_gradients(mode):
         assert separate.count(("prompt", True, False, True)) == {"joint": 0, "staged": 1, "swap": 2}[mode]
         torch.testing.assert_close(loss, reference, rtol=0, atol=0)
         torch.testing.assert_close(grads, expected)
+
+
+def test_zero_primary_fm_preserves_field_loss_and_gradients():
+    def run(mode):
+        transformer, network = _build_tiny_model(seed=23)
+        args = create_parser().parse_args(["--sdpa", "--seed", "42"])
+        args.h3_cfg_consistency_weight = 0.35
+        args.h3_cfg_consistency_target = "velocity"
+        args.h3_cfg_consistency_fm_weight = 0.0
+        args.h3_field_preservation_weight = 0.6
+        args.h3_cfg_consistency_staged = mode == "staged"
+        trainer = _make_trainer(args, transformer)
+        if mode == "swap":
+            trainer.blocks_to_swap = 1
+            transformer.switch_block_swap_for_inference = lambda: None
+            transformer.switch_block_swap_for_training = lambda: None
+        batch, video, noise = _av_packed_batch(batch_size=1)
+        loss, metrics = trainer.process_batch(
+            args,
+            _FakeAccelerator(),
+            transformer,
+            network,
+            batch,
+            video,
+            noise,
+            None,
+            torch.float32,
+            torch.float32,
+            None,
+            global_step=0,
+        )
+        field = metrics["loss/field_preservation"]
+        assert field > 0
+        torch.testing.assert_close(loss, field + metrics["loss/cfg_consistency_weighted"])
+        loss.backward()
+        return loss.detach(), {name: p.grad.clone() for name, p in network.named_parameters() if p.grad is not None}
+
+    joint = run("joint")
+    for mode in ("staged", "swap"):
+        torch.testing.assert_close(run(mode), joint, atol=1e-5, rtol=1e-4)
 
 
 def test_cfg_consistency_detach_empty_stop_grad_and_no_probe():
@@ -1130,7 +1173,7 @@ def test_inverted_cfg_fm_staged_matches_joint_and_skips_frozen_teacher(normalize
     # Staged runs probe(no_grad) + empty(live) + prompt(live) — ZERO frozen teacher forward!
     assert calls_staged == [("prompt", False), ("empty", True), ("prompt", True)]
     assert calls_swap == calls_staged
-    assert swap_events.count("inference") == swap_events.count("training")
+    assert swap_events == ["inference", "training"]
 
     torch.testing.assert_close(loss_staged, loss_joint, atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(loss_swap, loss_joint, atol=1e-6, rtol=1e-5)

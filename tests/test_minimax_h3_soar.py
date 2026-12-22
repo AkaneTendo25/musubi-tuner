@@ -152,6 +152,12 @@ def test_h3_soar_validation_is_inert_at_zero_and_rejects_guidance_distillation_w
         trainer._validate_soar_args(ranged)
 
 
+def test_soar_rejects_cfg_consistency():
+    args = create_parser().parse_args(["--h3_soar_weight", "0.5", "--h3_cfg_consistency_weight", "1"])
+    with pytest.raises(ValueError, match="CFG consistency"):
+        MiniMaxH3NetworkTrainer()._validate_soar_args(args)
+
+
 def test_soar_rejects_zero_auxiliary_sigma():
     video, audio, video_noise, audio_noise, inputs, rollout = _joint_example()
     with pytest.raises(ValueError, match="positive"):
