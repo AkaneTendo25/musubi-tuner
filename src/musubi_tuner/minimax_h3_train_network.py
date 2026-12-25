@@ -6342,7 +6342,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         nan_guard_enabled = cls._resolve_h3_nan_guard_enabled(args)
         raw_optimizer._h3_nonfinite_grad_guard = nan_guard_enabled
         raw_optimizer._h3_nonfinite_grad_skips = 0
+        raw_optimizer._h3_step_loss_finite = None
         accelerator._h3_final_backward = True
+        accelerator._h3_fused_optimizer = raw_optimizer
         # diagnose_gradients.py replaces this proxy after hook installation.
         optimizer.step_param = raw_optimizer.step_param
 
@@ -6352,7 +6354,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     return
                 grad = parameter.grad
                 if nan_guard_enabled and grad is not None and not grad.is_cuda:
-                    if not bool(torch.isfinite(grad).all().item()):
+                    loss_finite = getattr(raw_optimizer, "_h3_step_loss_finite", None)
+                    loss_ok = True if not isinstance(loss_finite, torch.Tensor) else bool(loss_finite.all().item())
+                    if not loss_ok or not bool(torch.isfinite(grad).all().item()):
                         raw_optimizer._h3_nonfinite_grad_skips = int(getattr(raw_optimizer, "_h3_nonfinite_grad_skips", 0)) + 1
                         parameter.grad = None
                         return
@@ -6369,22 +6373,88 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 if parameter.requires_grad:
                     parameter.register_post_accumulate_grad_hook(make_hook(parameter, group_index))
 
+    def _can_defer_nan_guard(self, accelerator, loss: torch.Tensor):
+        fused_opt = getattr(accelerator, "_h3_fused_optimizer", None)
+        if fused_opt is None or not bool(getattr(fused_opt, "_h3_nonfinite_grad_guard", False)):
+            return False, None
+        if isinstance(loss, torch.Tensor) and (loss.is_cuda or bool(getattr(self, "_h3_force_deferred_nan_guard", False))):
+            return True, fused_opt
+        return False, None
+
+    def _clear_deferred_loss_guard(self) -> None:
+        fused_opt = getattr(self, "_h3_deferred_loss_optimizer", None)
+        if fused_opt is not None and hasattr(fused_opt, "_h3_step_loss_finite"):
+            fused_opt._h3_step_loss_finite = None
+        self._h3_deferred_loss_finite = None
+        self._h3_deferred_loss_optimizer = None
+        self._h3_deferred_loss_sample = None
+        self._h3_deferred_loss_context = None
+
+    def _guard_loss_before_backward(self, accelerator, scaled_loss: torch.Tensor, *, context: str) -> None:
+        if not getattr(self, "_h3_nan_guard_enabled", False):
+            return
+        can_defer, fused_opt = self._can_defer_nan_guard(accelerator, scaled_loss)
+        if can_defer:
+            loss_finite = torch.isfinite(scaled_loss.detach()).all()
+            prev = getattr(fused_opt, "_h3_step_loss_finite", None)
+            combined = (
+                loss_finite
+                if not isinstance(prev, torch.Tensor)
+                else (prev.to(device=loss_finite.device, dtype=torch.bool) & loss_finite)
+            )
+            fused_opt._h3_step_loss_finite = combined
+            self._h3_deferred_loss_finite = combined
+            self._h3_deferred_loss_optimizer = fused_opt
+            sample = scaled_loss.detach().float().reshape(-1)[0] if scaled_loss.numel() else None
+            prev_sample = getattr(self, "_h3_deferred_loss_sample", None)
+            if isinstance(prev_sample, torch.Tensor) and isinstance(sample, torch.Tensor):
+                self._h3_deferred_loss_sample = torch.where(
+                    torch.isfinite(prev_sample),
+                    sample.to(device=prev_sample.device, dtype=torch.float32),
+                    prev_sample,
+                )
+            elif sample is not None:
+                self._h3_deferred_loss_sample = sample
+            self._h3_deferred_loss_context = context
+            return
+        if not bool(torch.isfinite(scaled_loss).all().item()):
+            sample_val = scaled_loss.detach().float().reshape(-1)[0].item() if scaled_loss.numel() else float("nan")
+            raise FloatingPointError(f"Non-finite H3 training loss detected {context}: {sample_val!r}")
+
+    def _flush_deferred_step_guards(self) -> None:
+        deferred = getattr(self, "_h3_deferred_loss_finite", None)
+        if deferred is None:
+            return
+        sample = getattr(self, "_h3_deferred_loss_sample", None)
+        context = getattr(self, "_h3_deferred_loss_context", None) or "in backward_loss"
+        try:
+            if not bool(deferred.all().item()):
+                sample_val = float(sample.item()) if isinstance(sample, torch.Tensor) else float("nan")
+                raise FloatingPointError(f"Non-finite H3 training loss detected {context}: {sample_val!r}")
+        finally:
+            self._clear_deferred_loss_guard()
+
     def _internal_backward(self, accelerator, loss, *, final=False) -> None:
         if getattr(self, "_batch_read_only", False):
             return
         # Apply the same correction after auxiliary, item or group weighting.
         loss = self._scale_backward_loss(loss)
-        if getattr(self, "_h3_nan_guard_enabled", False) and not bool(torch.isfinite(loss).all().item()):
-            sample_val = loss.detach().float().reshape(-1)[0].item() if loss.numel() else float("nan")
-            raise FloatingPointError(f"Non-finite H3 training loss detected before backward: {sample_val!r}")
+        self._guard_loss_before_backward(accelerator, loss, context="before backward")
         # The hook and trainer share this accelerator, including on autograd
         # worker threads. A live loss returned to backward_loss is always final.
         if final or not getattr(accelerator, "_h3_final_backward", False):
-            accelerator.backward(loss)
+            try:
+                accelerator.backward(loss)
+            except BaseException:
+                self._clear_deferred_loss_guard()
+                raise
             return
         accelerator._h3_final_backward = False
         try:
             accelerator.backward(loss)
+        except BaseException:
+            self._clear_deferred_loss_guard()
+            raise
         finally:
             accelerator._h3_final_backward = True
 
@@ -6396,6 +6466,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         super().on_post_optimizer_step(args, accelerator, network, transformer, sync_gradients, global_step)
         successful = sync_gradients and not bool(getattr(accelerator, "optimizer_step_was_skipped", False))
         if successful:
+            has_ema = (
+                float(getattr(args, "h3_teacher_ema_decay", 0.0) or 0.0) != 0.0
+                or float(getattr(args, "h3_adapter_ema_decay", 0.0) or 0.0) > 0.0
+            )
+            if has_ema:
+                self._flush_deferred_step_guards()
             self._update_privileged_teacher_ema(args, accelerator, network, global_step)
             self._update_adapter_ema(args, accelerator, network, global_step)
             self.snapshot_teacher(args, accelerator, network, transformer, global_step)
@@ -10868,27 +10944,58 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._batch_backward_performed = not self._batch_read_only
         return torch.stack(losses).mean(), averaged_metrics
 
-    def _step_telemetry_metrics(self, batch: dict, inputs, *, conditioning: str = "prompt") -> dict[str, float]:
-        """Lightweight per-step observability for --h3_log_step_telemetry."""
-        out: dict[str, float] = {}
+    def _step_telemetry_metrics(self, batch: dict, inputs, *, conditioning: str = "prompt") -> dict[str, float | torch.Tensor]:
+        """Lightweight per-step observability for --h3_log_step_telemetry.
+
+        CUDA tensors stay deferred as 0-D device scalars so they are resolved
+        alongside loss in ``_materialize_metrics`` without adding a pre-backward
+        host sync; CPU inputs resolve immediately to Python floats.
+        """
+        out: dict[str, float | torch.Tensor] = {}
+        force_defer = bool(getattr(self, "_h3_force_deferred_telemetry", False))
         if getattr(inputs, "video_sigma", None) is not None:
-            out["h3/video_sigma_effective"] = float(_step_video_sigma(inputs))
+            sigma = inputs.video_frame_sigma if getattr(inputs, "video_frame_sigma", None) is not None else inputs.video_sigma
+            mean_sigma = sigma.detach().float().reshape(-1).mean()
+            out["h3/video_sigma_effective"] = mean_sigma if (mean_sigma.is_cuda or force_defer) else float(mean_sigma.item())
         task_raw = batch.get(H3_CONDITIONING_TASK_KEY)
-        task_ids: list[int] = []
-        if isinstance(task_raw, torch.Tensor):
-            if task_raw.numel() > 0:
-                task_ids = [int(v) for v in task_raw.detach().reshape(-1).tolist()]
+        defer_device = None
+        if isinstance(task_raw, torch.Tensor) and task_raw.numel() > 0 and (task_raw.is_cuda or force_defer):
+            defer_device = task_raw.device
         elif isinstance(task_raw, (list, tuple)):
             for elem in task_raw:
-                if isinstance(elem, torch.Tensor) and elem.numel() > 0:
-                    task_ids.extend(int(v) for v in elem.detach().reshape(-1).tolist())
-                elif isinstance(elem, (int, float)):
-                    task_ids.append(int(elem))
-        elif isinstance(task_raw, (int, float)):
-            task_ids = [int(task_raw)]
-        if task_ids:
-            out["h3/mode_t2va"] = sum(1.0 for t in task_ids if t == H3_CONDITIONING_TASK_IDS["t2va"]) / len(task_ids)
-            out["h3/mode_i2va"] = sum(1.0 for t in task_ids if t == H3_CONDITIONING_TASK_IDS["i2va"]) / len(task_ids)
+                if isinstance(elem, torch.Tensor) and elem.numel() > 0 and (elem.is_cuda or force_defer):
+                    defer_device = elem.device
+                    break
+        if defer_device is not None:
+            parts: list[torch.Tensor] = []
+            if isinstance(task_raw, torch.Tensor):
+                parts.append(task_raw.detach().reshape(-1).to(device=defer_device, dtype=torch.long))
+            else:
+                for elem in task_raw:
+                    if isinstance(elem, torch.Tensor) and elem.numel() > 0:
+                        parts.append(elem.detach().reshape(-1).to(device=defer_device, dtype=torch.long))
+                    elif isinstance(elem, (int, float)):
+                        parts.append(torch.tensor([int(elem)], device=defer_device, dtype=torch.long))
+            if parts:
+                flat_tasks = parts[0] if len(parts) == 1 else torch.cat(parts)
+                out["h3/mode_t2va"] = (flat_tasks == H3_CONDITIONING_TASK_IDS["t2va"]).float().mean()
+                out["h3/mode_i2va"] = (flat_tasks == H3_CONDITIONING_TASK_IDS["i2va"]).float().mean()
+        else:
+            task_ids: list[int] = []
+            if isinstance(task_raw, torch.Tensor):
+                if task_raw.numel() > 0:
+                    task_ids = [int(v) for v in task_raw.detach().reshape(-1).tolist()]
+            elif isinstance(task_raw, (list, tuple)):
+                for elem in task_raw:
+                    if isinstance(elem, torch.Tensor) and elem.numel() > 0:
+                        task_ids.extend(int(v) for v in elem.detach().reshape(-1).tolist())
+                    elif isinstance(elem, (int, float)):
+                        task_ids.append(int(elem))
+            elif isinstance(task_raw, (int, float)):
+                task_ids = [int(task_raw)]
+            if task_ids:
+                out["h3/mode_t2va"] = sum(1.0 for t in task_ids if t == H3_CONDITIONING_TASK_IDS["t2va"]) / len(task_ids)
+                out["h3/mode_i2va"] = sum(1.0 for t in task_ids if t == H3_CONDITIONING_TASK_IDS["i2va"]) / len(task_ids)
         out["h3/caption_dropped"] = float(conditioning == "empty")
         return out
 
@@ -10897,10 +11004,13 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if getattr(self, "_batch_backward_performed", False):
                 self._batch_backward_performed = False
                 return
-            if getattr(self, "_h3_nan_guard_enabled", False) and not bool(torch.isfinite(loss).all().item()):
-                sample_val = loss.detach().float().reshape(-1)[0].item() if loss.numel() else float("nan")
-                raise FloatingPointError(f"Non-finite H3 training loss detected in backward_loss: {sample_val!r}")
-            super().backward_loss(accelerator, loss)
+            scaled_loss = self._scale_backward_loss(loss)
+            self._guard_loss_before_backward(accelerator, scaled_loss, context="in backward_loss")
+            try:
+                accelerator.backward(scaled_loss)
+            except BaseException:
+                self._clear_deferred_loss_guard()
+                raise
         finally:
             # Checkpoint recomputation needs the hook capture through backward,
             # but keeping it until the next step wastes the exact headroom used
@@ -10908,20 +11018,62 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             if self._crepa is not None:
                 self._crepa.clear_step()
 
+    def _resolve_step_metrics(self, loss: torch.Tensor, metrics: dict) -> tuple[float, dict]:
+        deferred = getattr(self, "_h3_deferred_loss_finite", None)
+        if deferred is None:
+            return super()._resolve_step_metrics(loss, metrics)
+        sample = getattr(self, "_h3_deferred_loss_sample", None)
+        context = getattr(self, "_h3_deferred_loss_context", None) or "in backward_loss"
+        guard_key = "__h3_deferred_loss_finite__"
+        sample_key = "__h3_deferred_loss_sample__"
+        if isinstance(metrics, _H3StepMetrics):
+            metrics_with_guard: dict = _H3StepMetrics(metrics)
+            metrics_with_guard.element_counts = list(metrics.element_counts)
+        else:
+            metrics_with_guard = dict(metrics)
+        if metrics_with_guard.get(LOSS_FOR_AVERAGE_KEY) is None:
+            metrics_with_guard[LOSS_FOR_AVERAGE_KEY] = loss.detach()
+        metrics_with_guard[guard_key] = deferred.detach().to(dtype=torch.float32).reshape(())
+        if isinstance(sample, torch.Tensor):
+            metrics_with_guard[sample_key] = sample.detach().to(dtype=torch.float32).reshape(())
+        try:
+            resolved = self._materialize_metrics(metrics_with_guard)
+        finally:
+            self._clear_deferred_loss_guard()
+        loss_ok = resolved.pop(guard_key)
+        sample_val = resolved.pop(sample_key, float("nan"))
+        if not bool(loss_ok):
+            raise FloatingPointError(f"Non-finite H3 training loss detected {context}: {sample_val!r}")
+        value = resolved.pop(LOSS_FOR_AVERAGE_KEY)
+        return float(value.item() if hasattr(value, "item") else value), resolved
+
     def skip_optimizer_step(self, args, accelerator, network, transformer, global_step: int) -> bool:
         del accelerator, network, transformer, global_step
         return _H3Objective.from_args(args).eval_only
 
     @staticmethod
     def _materialize_metrics(metrics: dict) -> dict[str, float]:
-        """Resolve every deferred tensor metric to a host float in one sync."""
+        """Resolve every deferred tensor metric to a host float in one sync per device."""
         counts = metrics.element_counts if isinstance(metrics, _H3StepMetrics) else ()
         tensor_keys = [key for key, value in metrics.items() if torch.is_tensor(value)]
         tensors = [metrics[key].detach().reshape(()) for key in tensor_keys]
         tensors.extend(count for pair in counts for count in pair if torch.is_tensor(count))
         if not tensors and not counts:
             return metrics
-        resolved = iter(torch.stack(tensors).tolist() if tensors else ())
+        if not tensors:
+            resolved_values: list[float] = []
+        elif len({t.device for t in tensors}) == 1:
+            resolved_values = torch.stack(tensors).tolist()
+        else:
+            resolved_values = [0.0] * len(tensors)
+            by_device: dict[torch.device, list[tuple[int, torch.Tensor]]] = {}
+            for idx, tensor in enumerate(tensors):
+                by_device.setdefault(tensor.device, []).append((idx, tensor))
+            for items in by_device.values():
+                vals = torch.stack([t for _, t in items]).tolist()
+                for (idx, _), val in zip(items, vals):
+                    resolved_values[idx] = val
+        resolved = iter(resolved_values)
         materialized = dict(metrics)
         for key in tensor_keys:
             materialized[key] = float(next(resolved))

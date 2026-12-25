@@ -99,3 +99,214 @@ def test_step_telemetry_cli_and_gui_builder(tmp_path: Path) -> None:
     config.training.h3_log_step_telemetry = True
     argv = build_training_cmd(config)
     assert "--h3_log_step_telemetry" in argv
+
+
+def test_step_telemetry_metrics_deferred_mode_returns_device_scalars_and_materializes() -> None:
+    trainer = _bare_trainer()
+    trainer._h3_force_deferred_telemetry = True
+
+    inputs1 = SimpleNamespace(video_sigma=torch.tensor([0.75]), video_frame_sigma=None)
+    batch1 = {H3_CONDITIONING_TASK_KEY: [torch.tensor(H3_CONDITIONING_TASK_IDS["i2va"], dtype=torch.long)]}
+    m1 = trainer._step_telemetry_metrics(batch1, inputs1, conditioning="empty")
+    assert isinstance(m1["h3/video_sigma_effective"], torch.Tensor)
+    assert isinstance(m1["h3/mode_t2va"], torch.Tensor)
+    assert isinstance(m1["h3/mode_i2va"], torch.Tensor)
+    assert m1["h3/video_sigma_effective"].ndim == 0
+
+    inputs2 = SimpleNamespace(video_sigma=torch.tensor([0.5, 0.9]), video_frame_sigma=None)
+    batch2 = {
+        H3_CONDITIONING_TASK_KEY: torch.tensor([H3_CONDITIONING_TASK_IDS["t2va"], H3_CONDITIONING_TASK_IDS["i2va"]]),
+    }
+    m2 = trainer._step_telemetry_metrics(batch2, inputs2, conditioning="prompt")
+    assert isinstance(m2["h3/video_sigma_effective"], torch.Tensor)
+    assert isinstance(m2["h3/mode_t2va"], torch.Tensor)
+    assert isinstance(m2["h3/mode_i2va"], torch.Tensor)
+
+    averaged = trainer._average_batch_metrics([m1, m2])
+    resolved = trainer._materialize_metrics(averaged)
+    assert resolved["h3/video_sigma_effective"] == pytest.approx(0.725)
+    assert resolved["h3/mode_t2va"] == pytest.approx(0.25)
+    assert resolved["h3/mode_i2va"] == pytest.approx(0.75)
+    assert resolved["h3/caption_dropped"] == pytest.approx(0.5)
+
+
+def test_deferred_nan_guard_protects_fp32_and_bf16_params_and_raises_in_resolve() -> None:
+    from transformers import Adafactor
+
+    from musubi_tuner.modules.adafactor_fused import nonfinite_grad_skip_count, patch_adafactor_fused
+
+    torch.manual_seed(11)
+    w_bf16 = torch.nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16))
+    w_fp32 = torch.nn.Parameter(torch.randn(4, 4, dtype=torch.float32))
+    optimizer = Adafactor([w_bf16, w_fp32], lr=0.05, relative_step=False, scale_parameter=False, warmup_init=False)
+    patch_adafactor_fused(optimizer)
+    optimizer._h3_nonfinite_grad_guard = True
+    optimizer._h3_force_branchless_guard = True
+
+    class _FusedAcc(_DummyAccelerator):
+        def __init__(self, opt) -> None:
+            super().__init__()
+            self._h3_fused_optimizer = opt
+
+        def backward(self, loss: torch.Tensor) -> None:
+            super().backward(loss)
+            # Simulate fused post_accumulate_grad_hook with finite grads on both branches
+            # even when another loss branch produced NaN.
+            w_bf16.grad = torch.ones_like(w_bf16) * 0.25
+            w_fp32.grad = torch.ones_like(w_fp32) * 0.25
+            optimizer.step_param(w_bf16, optimizer.param_groups[0])
+            optimizer.step_param(w_fp32, optimizer.param_groups[0])
+            w_bf16.grad = None
+            w_fp32.grad = None
+
+    trainer = _bare_trainer(nan_guard=True)
+    trainer._h3_force_deferred_nan_guard = True
+    acc = _FusedAcc(optimizer)
+
+    # 1. Valid step succeeds and updates both parameters.
+    good_loss = torch.tensor(0.5)
+    trainer.backward_loss(acc, good_loss)
+    assert acc.called == 1
+    assert isinstance(optimizer._h3_step_loss_finite, torch.Tensor)
+    val, resolved = trainer._resolve_step_metrics(good_loss, {"h3/custom": torch.tensor(2.0)})
+    assert val == pytest.approx(0.5)
+    assert resolved["h3/custom"] == pytest.approx(2.0)
+    assert optimizer._h3_step_loss_finite is None
+    assert nonfinite_grad_skip_count(optimizer) == 0
+
+    bf16_before = w_bf16.detach().clone()
+    fp32_before = w_fp32.detach().clone()
+    row_fp32_before = optimizer.state[w_fp32]["exp_avg_sq_row"].clone()
+    step_fp32_before = optimizer.state[w_fp32]["_h3_step_device"].clone()
+
+    # 2. Non-finite loss defers host check, masks ALL param updates (including finite-grad FP32),
+    #    and raises FloatingPointError during _resolve_step_metrics while clearing guard state.
+    bad_loss = torch.tensor(float("nan"))
+    trainer.backward_loss(acc, bad_loss)
+    assert acc.called == 2
+    assert torch.equal(w_bf16, bf16_before)
+    assert torch.equal(w_fp32, fp32_before)
+    assert torch.equal(optimizer.state[w_fp32]["exp_avg_sq_row"], row_fp32_before)
+    assert torch.equal(optimizer.state[w_fp32]["_h3_step_device"], step_fp32_before)
+    assert nonfinite_grad_skip_count(optimizer) == 2
+
+    with pytest.raises(FloatingPointError, match="Non-finite H3 training loss detected in backward_loss"):
+        trainer._resolve_step_metrics(bad_loss, {})
+    assert optimizer._h3_step_loss_finite is None
+
+
+def test_deferred_nan_guard_accumulates_across_internal_backwards_and_flushes() -> None:
+    optimizer = SimpleNamespace(_h3_nonfinite_grad_guard=True, _h3_step_loss_finite=None)
+    acc = _DummyAccelerator()
+    acc._h3_fused_optimizer = optimizer
+    acc._h3_final_backward = True
+
+    trainer = _bare_trainer(nan_guard=True)
+    trainer._h3_force_deferred_nan_guard = True
+
+    # First item is NaN, second item is finite -> combined flag must remain False.
+    trainer._internal_backward(acc, torch.tensor(float("nan")), final=False)
+    trainer._internal_backward(acc, torch.tensor(0.25), final=True)
+    assert acc.called == 2
+    assert isinstance(optimizer._h3_step_loss_finite, torch.Tensor)
+    assert bool(optimizer._h3_step_loss_finite.item()) is False
+
+    # Pre-save / pre-EMA flush must raise and clear stale state.
+    with pytest.raises(FloatingPointError, match="Non-finite H3 training loss detected before backward: nan"):
+        trainer._flush_deferred_step_guards()
+    assert optimizer._h3_step_loss_finite is None
+    # Second flush is a no-op.
+    trainer._flush_deferred_step_guards()
+
+
+def test_adafactor_triton_forwards_step_loss_finite(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+    import sys
+    import types
+
+    from transformers import Adafactor
+
+    module_path = Path(__file__).resolve().parents[1] / "src" / "musubi_tuner" / "modules" / "adafactor_triton.py"
+    source = module_path.read_text(encoding="utf-8")
+    assert "if tl.load(nonfinite_ptr) != 0:" in source
+
+    if "triton" not in sys.modules:
+        try:
+            import triton  # noqa: F401
+        except ImportError:
+            fake_triton = types.ModuleType("triton")
+            fake_triton.jit = lambda fn: fn
+            fake_triton.cdiv = lambda a, b: (a + b - 1) // b
+            fake_tl = types.ModuleType("triton.language")
+            fake_tl.constexpr = object
+            fake_triton.language = fake_tl
+            monkeypatch.setitem(sys.modules, "triton", fake_triton)
+            monkeypatch.setitem(sys.modules, "triton.language", fake_tl)
+
+    spec = importlib.util.spec_from_file_location("_test_adafactor_triton_isolated", module_path)
+    assert spec is not None and spec.loader is not None
+    adafactor_triton = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adafactor_triton)
+
+    # 1. Verify _triton_matrix_step seeds nonfinite_flag=1 from loss_finite=False and freezes state.
+    seen_flags: list[int] = []
+
+    class _FakeKernel:
+        def __getitem__(self, _grid):
+            def _launch(*args, **kwargs):
+                del kwargs
+                # nonfinite_ptr is arg 3 in _row_col_sum_sq, arg 4 in _update_sum_sq, arg 5 in _apply_update
+                for arg in args:
+                    if isinstance(arg, torch.Tensor) and arg.dtype == torch.int32 and arg.ndim == 0:
+                        seen_flags.append(int(arg.item()))
+
+            return _launch
+
+    monkeypatch.setattr(adafactor_triton, "_row_col_sum_sq", _FakeKernel())
+    monkeypatch.setattr(adafactor_triton, "_update_sum_sq", _FakeKernel())
+    monkeypatch.setattr(adafactor_triton, "_apply_update", _FakeKernel())
+
+    param = torch.nn.Parameter(torch.randn(4, 4, dtype=torch.bfloat16))
+    param.grad = torch.ones_like(param)
+    row_state = torch.full((4,), 0.25, dtype=torch.float32)
+    col_state = torch.full((4,), 0.5, dtype=torch.float32)
+    step_dev = torch.tensor(3, dtype=torch.int64)
+    flag = adafactor_triton._triton_matrix_step(
+        param,
+        param.grad,
+        row_state,
+        col_state,
+        eps=1e-30,
+        clip_threshold=1.0,
+        learning_rate=1e-3,
+        weight_decay=0.0,
+        seed=1,
+        check_finite=True,
+        step_device=step_dev,
+        loss_finite=torch.tensor(False),
+    )
+    assert int(flag.item()) == 1
+    assert seen_flags == [1, 1, 1]
+    assert int(step_dev.item()) == 3
+    assert torch.equal(row_state, torch.full((4,), 0.25, dtype=torch.float32))
+    assert torch.equal(col_state, torch.full((4,), 0.5, dtype=torch.float32))
+
+    # 2. Verify adafactor_step_param_triton forwards optimizer._h3_step_loss_finite and increments skips.
+    captured: dict = {}
+
+    def _fake_matrix_step(*args, **kwargs):
+        captured["loss_finite"] = kwargs.get("loss_finite")
+        loss_finite = kwargs.get("loss_finite")
+        return (~loss_finite).to(torch.int32) if isinstance(loss_finite, torch.Tensor) else torch.zeros((), dtype=torch.int32)
+
+    opt = Adafactor([param], lr=1e-3, relative_step=False, scale_parameter=False, warmup_init=False)
+    adafactor_triton.patch_adafactor_triton(opt)
+    opt._h3_nonfinite_grad_guard = True
+    opt._h3_step_loss_finite = torch.tensor(False)
+
+    monkeypatch.setattr(adafactor_triton, "_supports_triton_step", lambda p, g: True)
+    monkeypatch.setattr(adafactor_triton, "_triton_matrix_step", _fake_matrix_step)
+
+    opt.step_param(param, opt.param_groups[0])
+    assert captured["loss_finite"] is opt._h3_step_loss_finite
+    assert int(opt._h3_nonfinite_grad_skips_device.item()) == 1

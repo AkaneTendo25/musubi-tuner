@@ -25,6 +25,9 @@ def _row_col_sum_sq(
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
 ):
+    if CHECK_FINITE:
+        if tl.load(nonfinite_ptr) != 0:
+            return
     pid_row = tl.program_id(0)
     pid_col = tl.program_id(1)
     row_offsets = pid_row * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
@@ -138,6 +141,7 @@ def _triton_matrix_step(
     check_finite: bool = True,
     step_device: Tensor | None = None,
     decay_rate: float = -0.8,
+    loss_finite: Tensor | None = None,
 ) -> Tensor:
     rows, cols = param.shape
     stride_row, stride_col = param.stride()
@@ -145,7 +149,10 @@ def _triton_matrix_step(
     grid = (triton.cdiv(rows, block_rows), triton.cdiv(cols, block_cols))
     row_sum = torch.zeros_like(row_state)
     col_sum = torch.zeros_like(col_state)
-    nonfinite_flag = torch.zeros((), device=param.device, dtype=torch.int32)
+    if check_finite and loss_finite is not None:
+        nonfinite_flag = (~loss_finite.to(device=param.device, dtype=torch.bool).reshape(())).to(torch.int32)
+    else:
+        nonfinite_flag = torch.zeros((), device=param.device, dtype=torch.int32)
     _row_col_sum_sq[grid](
         grad,
         row_sum,
@@ -265,6 +272,7 @@ def adafactor_step_param_triton(self: Adafactor, param: Tensor, group: dict) -> 
             state["step"] = int(state.pop("_h3_step_device").item())
         state["step"] += 1
         beta2 = 1.0 - state["step"] ** group["decay_rate"]
+    loss_finite = getattr(self, "_h3_step_loss_finite", None)
     nonfinite_flag = _triton_matrix_step(
         param,
         param.grad,
@@ -279,6 +287,7 @@ def adafactor_step_param_triton(self: Adafactor, param: Tensor, group: dict) -> 
         check_finite=guard_enabled,
         step_device=step_device,
         decay_rate=float(group["decay_rate"]),
+        loss_finite=loss_finite if isinstance(loss_finite, torch.Tensor) else None,
     )
     if guard_enabled:
         counter = getattr(self, "_h3_nonfinite_grad_skips_device", None)

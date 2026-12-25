@@ -56,15 +56,19 @@ def adafactor_step_param(self, p, group):
         raise RuntimeError("Adafactor does not support sparse gradients.")
 
     guard_enabled = bool(getattr(self, "_h3_nonfinite_grad_guard", True))
+    loss_finite = getattr(self, "_h3_step_loss_finite", None)
     use_branchless = guard_enabled and (grad.is_cuda or bool(getattr(self, "_h3_force_branchless_guard", False)))
     is_finite: torch.Tensor | None = None
     if guard_enabled:
         if not use_branchless:
-            if not bool(torch.isfinite(grad).all().item()):
+            loss_ok = True if not isinstance(loss_finite, torch.Tensor) else bool(loss_finite.all().item())
+            if not loss_ok or not bool(torch.isfinite(grad).all().item()):
                 self._h3_nonfinite_grad_skips = int(getattr(self, "_h3_nonfinite_grad_skips", 0)) + 1
                 return
         else:
             is_finite = torch.isfinite(grad).all()
+            if isinstance(loss_finite, torch.Tensor):
+                is_finite = is_finite & loss_finite.to(device=grad.device, dtype=torch.bool).reshape(())
             counter = getattr(self, "_h3_nonfinite_grad_skips_device", None)
             if not isinstance(counter, torch.Tensor) or counter.device != grad.device:
                 counter = torch.zeros((), device=grad.device, dtype=torch.int64)

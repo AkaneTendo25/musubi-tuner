@@ -1318,6 +1318,9 @@ class NetworkTrainer:
         """Trainers with deferred scalar metrics can batch their host transfer here."""
         return metrics
 
+    def _flush_deferred_step_guards(self) -> None:
+        """Resolve any deferred device-side step guards before side effects (EMA/save/eval)."""
+
     def _resolve_step_metrics(self, loss: torch.Tensor, metrics: dict) -> tuple[float, dict]:
         if metrics.get(LOSS_FOR_AVERAGE_KEY) is None:
             metrics[LOSS_FOR_AVERAGE_KEY] = loss.detach()
@@ -2674,6 +2677,7 @@ class NetworkTrainer:
                         should_validating = False
 
                     if should_validating or should_sampling or should_saving:
+                        self._flush_deferred_step_guards()
                         optimizer_eval_fn()
                         if should_validating:
                             _do_validation(None, global_step)
