@@ -3147,15 +3147,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
         ``--h3_rollout_stop_shifted`` draws that uniform on the *shifted* video
         coordinate instead and inverts the shift to get the base stop. The base
-        grid is the wrong coordinate to be uniform on when the shift is 12: it maps
-        almost the whole unit interval into shifted sigmas above 0.9, so a uniform
-        base draw supervises only the noisiest band and never visits the mid band
-        at all. Round 1 measured both halves of that -- the field was preserved
-        where the rollout supervised and eroded at shifted sigma .6 -- while the
-        D-OPSD preflight measured the teacher to be *strongest* exactly there
-        (-50% relative velocity error at .6, -44% at .8). Audio is untouched: it
-        keeps riding its own shift off whatever base value comes out, so the joint
-        rollout stays synchronized.
+        grid is heavily skewed when the shift is 12: it maps almost the whole unit
+        interval into shifted sigmas above 0.9, so a uniform base draw supervises
+        only the noisiest band and leaves the mid-sigma band (around 0.6-0.8,
+        where the teacher guidance signal is strongest) largely uncovered. Audio
+        is untouched: it keeps riding its own shift off whatever base value comes
+        out, so the joint rollout stays synchronized.
 
         Its own dedicated stream, for the same reason as the decision above, and
         *not* broadcast: like the per-item data timestep, each rank supervises its
@@ -8770,14 +8767,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 "--h3_block_sparse_kv_fraction or --h3_block_sparse_threshold above 0 every arm would attend under "
                 "the plan of the arm prepared last. Drop the fusion or the block-sparse attention"
             )
-        # The guidance pair is allowed. Round 1 measured why: the rollout preserved
-        # the null field exactly where it supervised -- the high shifted sigmas its
-        # stop draw reaches -- and eroded the mid band (gap ratio 0.14 at sigma .6)
-        # because an inactive step ran plain flow matching and nothing held the
-        # field there. The hybrid gives those steps the guidance objective back.
-        # The two never claim one slot: on an ACTIVE step the video target is the
-        # teacher's and the guidance correction applies to audio only, which is the
-        # half the rollout leaves on its data loss anyway.
+        # Combining rollout supervision with guidance distillation is allowed so
+        # inactive rollout steps can still constrain the mid-sigma band where
+        # high-sigma rollout stops do not reach. The two never claim one slot: on
+        # an ACTIVE step the video target is the teacher's and the guidance
+        # correction applies to audio only, which is the half the rollout leaves
+        # on its data loss anyway.
         if args.h3_observed_modality is not None:
             raise ValueError(
                 "--h3_rollout_supervision generates both modalities from noise, so it has no observed side; "

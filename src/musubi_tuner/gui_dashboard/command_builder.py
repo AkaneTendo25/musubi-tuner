@@ -1333,6 +1333,8 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
     ):
         if getattr(t, name):
             cmd.append(f"--{name}")
+    if t.h3_nan_guard is False:
+        cmd.append("--no_h3_nan_guard")
     cmd += extra_args
     return cmd
 

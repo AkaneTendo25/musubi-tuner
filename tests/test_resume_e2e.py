@@ -1,6 +1,6 @@
 """Opt-in real Accelerate save/load parity tests.
 
-Run on a GPU workbox with MUSUBI_RUN_RESUME_E2E=1. The subprocesses isolate
+Run on a GPU host with MUSUBI_RUN_RESUME_E2E=1. The subprocesses isolate
 Accelerate's singleton state and reproduce Musubi's zero-worker epoch shuffle.
 """
 
@@ -150,7 +150,7 @@ def _equal(left, right):
     return left == right
 
 
-@pytest.mark.skipif(os.environ.get("MUSUBI_RUN_RESUME_E2E") != "1", reason="set MUSUBI_RUN_RESUME_E2E=1 on a workbox")
+@pytest.mark.skipif(os.environ.get("MUSUBI_RUN_RESUME_E2E") != "1", reason="set MUSUBI_RUN_RESUME_E2E=1 on a GPU host")
 @pytest.mark.parametrize("workers", [0, 2])
 def test_interrupted_resume_is_bit_exact(tmp_path, workers):
     for mode in ("baseline", "part", "resume"):

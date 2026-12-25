@@ -22,7 +22,7 @@ from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
 
 
 def _peak_rss_gib() -> float:
-    # Linux reports KiB; macOS reports bytes. Workbox validation uses Linux.
+    # Linux reports KiB; macOS reports bytes.
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
 
 

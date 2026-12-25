@@ -2174,6 +2174,14 @@ The default weight is `0` (off). The term is excluded from `loss/average`.
   Only prompted items contribute. Selected losses are weighted by `W / P`.
 - `--h3_cfg_consistency_fm_weight W` (default `1`) multiplies the primary flow-matching loss on steps where
   CFG-consistency is active (`0` runs pure CFG-consistency without flow-matching loss).
+- `--h3_cfg_consistency_target` selects the target: `base_prompt` (default) matches the frozen base model's
+  prompted prediction, while `velocity` runs Inverted-CFG flow matching against the ground-truth velocity
+  without a frozen teacher forward pass.
+- `--h3_cfg_consistency_normalize` selects residual scaling: `inv_s` (default) divides the guided residual by
+  the guidance scale `s(sigma)`, while `none` leaves `(1 - s) * A(empty) + s * A(prompt) - target` unscaled.
+- `--h3_cfg_consistency_empty_fm_weight W` (default `0`, off) adds a same-step empty-branch velocity
+  flow-matching term using the adapted empty prediction (`requires --h3_cfg_consistency_weight > 0`,
+  `--h3_cfg_consistency_target velocity`, and cannot combine with `--h3_cfg_consistency_detach_empty`).
 - `--h3_cfg_consistency_video_scale` (default `1.07,2.09,3.31,3.59`) and `--h3_cfg_consistency_audio_scale`
   (default `1.16,1.69,2.04,2.07`) set guidance scales of at least 1. Values interpolate linearly between
   evenly spaced `base_sigma` bin centers.

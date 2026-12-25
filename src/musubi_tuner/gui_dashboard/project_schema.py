@@ -441,6 +441,7 @@ class TrainingConfig(BaseModel):
     h3_token_refiner_lr_scale: float = 1.0
     h3_lora_lr_multipliers: str = ""
     h3_log_step_telemetry: bool = False
+    h3_nan_guard: Optional[bool] = None
     block_swap_pin_pool_blocks: int = 1
     h3_validation_field_probe: bool = False
     h3_validation_rollout_probe: int = 0

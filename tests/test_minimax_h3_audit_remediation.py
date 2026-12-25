@@ -1,4 +1,4 @@
-"""CPU falsification unit tests for H3 audit remediation (P0-A, P0-C, P1-C, P1-D, P2-A/B)."""
+"""Unit tests for H3 Adafactor finite guards, conditioning parity, cache validation, and modality loss."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from musubi_tuner.modules.adafactor_fused import (
 from musubi_tuner.utils.train_utils import LossRecorder
 
 
-# ------------------------------------------------------------------ P0-A: NaN/Inf guard
+# ------------------------------------------------------------------ Non-finite loss and Adafactor guard
 
 
 def test_nan_guard_defaults_on_for_fused_backward_and_supports_opt_out() -> None:
@@ -186,7 +186,7 @@ def test_fused_backward_hook_skips_nonfinite_grad_and_clears_grad() -> None:
     assert nonfinite_grad_skip_count(raw) == 1
 
 
-# ------------------------------------------------------------------ P0-C: encode_null_conditioning resize parity
+# ------------------------------------------------------------------ Null conditioning resize parity
 
 
 class _FakeTokenizer:
@@ -278,7 +278,7 @@ def test_encode_null_conditioning_matches_encode_prompt_with_text_visual_max_pix
     assert null[H3_TEXT_TOKEN_TAGS_KEY][prefix_len:].tolist() == [-1] * len(prompt.split())
 
 
-# ------------------------------------------------------------------ P1-D: LossRecorder resume
+# ------------------------------------------------------------------ LossRecorder resume window
 
 
 def test_loss_recorder_resume_in_later_epoch_does_not_pad_zeros() -> None:
@@ -309,7 +309,7 @@ def test_loss_recorder_standard_multi_epoch_sliding_window() -> None:
     assert recorder.moving_average == pytest.approx(3.0)
 
 
-# ------------------------------------------------------------------ P1-C: cache_io fail-closed on NaN/Inf
+# ------------------------------------------------------------------ Cache I/O non-finite validation
 
 
 def test_cache_io_raises_value_error_on_nan_and_inf(tmp_path: Path) -> None:
@@ -334,7 +334,7 @@ def test_cache_io_raises_value_error_on_nan_and_inf(tmp_path: Path) -> None:
     assert not te_path.exists()
 
 
-# ------------------------------------------------------------------ P2-A/B: FP32 flow mix, 0.999 guide, _modality_loss, EXIF
+# ------------------------------------------------------------------ FP32 flow mix, guide noise, modality loss, EXIF
 
 
 def test_prepare_joint_noisy_inputs_uses_fp32_before_bf16_cast() -> None:

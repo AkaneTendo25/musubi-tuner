@@ -69,7 +69,7 @@ def _run_worker(root):
 
 @pytest.mark.skipif(
     os.environ.get("MUSUBI_RUN_RESUME_DDP_E2E") != "1" or torch.cuda.device_count() < 2,
-    reason="set MUSUBI_RUN_RESUME_DDP_E2E=1 with two visible workbox GPUs",
+    reason="set MUSUBI_RUN_RESUME_DDP_E2E=1 with two visible GPUs",
 )
 def test_two_rank_rng_state_is_bit_exact(tmp_path):
     subprocess.run(

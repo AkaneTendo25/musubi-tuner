@@ -39,7 +39,7 @@ def _config(**training_overrides):
     }
 
 
-def test_h3_reference_step_estimate_matches_synchronized_workbox_range():
+def test_h3_reference_step_estimate_matches_synchronized_gpu_range():
     seconds = _estimate_training_step_time_sec(_config())
     assert 25.0 <= seconds <= 31.0
 
