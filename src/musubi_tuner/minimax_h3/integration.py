@@ -18,7 +18,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageOps
 from safetensors import safe_open
 
 from musubi_tuner.minimax_h3.architecture import (
@@ -155,6 +155,11 @@ logger = logging.getLogger(__name__)
 # written to the latent cache: the reference is the current clean target crop.
 H3_TEACHER_REFERENCE_VIDEO_KEY = "mmh3_teacher_reference_video"
 H3_TEACHER_REFERENCE_AUDIO_KEY = "mmh3_teacher_reference_audio"
+
+
+def _add_condition_video_noise(rows: torch.Tensor) -> torch.Tensor:
+    noise = torch.randn(rows.shape, device=rows.device, dtype=torch.float32)
+    return (0.999 * rows.float() + 0.001 * noise).to(dtype=rows.dtype)
 
 
 def _round_to(value: float, multiple: int) -> int:
@@ -723,26 +728,26 @@ class _NativeGenerator:
         if request.one_frame_placed:
             for path in request.condition_images:
                 with Image.open(path) as image:
-                    images.append(prepare_keyframe_image(image, height, width, stretch=True))
+                    images.append(prepare_keyframe_image(ImageOps.exif_transpose(image), height, width, stretch=True))
             for reference in request.references:
                 if reference.role in (ReferenceRole.FIRST_FRAME, ReferenceRole.LAST_FRAME, ReferenceRole.KEYFRAME):
                     with Image.open(reference.path) as image:
-                        images.append(prepare_keyframe_image(image, height, width, stretch=True))
+                        images.append(prepare_keyframe_image(ImageOps.exif_transpose(image), height, width, stretch=True))
             return images, ()
         for reference in request.references:
             if reference.role is ReferenceRole.FIRST_FRAME:
                 with Image.open(reference.path) as image:
-                    images.append(prepare_keyframe_image(image, height, width, stretch=True))
+                    images.append(prepare_keyframe_image(ImageOps.exif_transpose(image), height, width, stretch=True))
                 anchors.append("first")
             elif reference.role is ReferenceRole.LAST_FRAME:
                 with Image.open(reference.path) as image:
-                    images.append(prepare_keyframe_image(image, height, width, stretch=False))
+                    images.append(prepare_keyframe_image(ImageOps.exif_transpose(image), height, width, stretch=False))
                 anchors.append("last")
             elif reference.role is ReferenceRole.KEYFRAME:
                 # An anchor is a clean row carrying a temporal position, and the
                 # packing treats an interior index exactly as it treats the ends.
                 with Image.open(reference.path) as image:
-                    images.append(prepare_keyframe_image(image, height, width, stretch=False))
+                    images.append(prepare_keyframe_image(ImageOps.exif_transpose(image), height, width, stretch=False))
                 anchors.append(request.resolve_keyframe_index(reference.latent_index))
         return images, tuple(anchors)
 
@@ -786,7 +791,7 @@ class _NativeGenerator:
             audio_guide = None
             if guide.image is not None:
                 with Image.open(guide.image) as image:
-                    image = prepare_keyframe_image(image, height, width, stretch=False)
+                    image = prepare_keyframe_image(ImageOps.exif_transpose(image), height, width, stretch=False)
                     video_guide = H3PreparedReference(H3ReferenceKind.IMAGE, image=image.copy())
             elif guide.video is not None:
                 values = prepare_references(
@@ -2376,7 +2381,7 @@ class _NativeTrainingBackend:
                 torch.tensor([0.999], device=model_device),
             )
             if reference_video.numel():
-                reference_video = 0.999 * reference_video + 0.001 * torch.randn_like(reference_video)
+                reference_video = _add_condition_video_noise(reference_video)
                 video_rows = torch.cat((reference_video[None], video_rows), dim=1)
             if condition_video_anchors:
                 if extension_video_context is None:
@@ -2387,7 +2392,7 @@ class _NativeTrainingBackend:
                     raise ValueError(
                         f"H3 keyframe conditioning produced {guide_video.shape[1]} rows, expected {expected_guide_rows}"
                     )
-                guide_video = 0.999 * guide_video + 0.001 * torch.randn_like(guide_video)
+                guide_video = _add_condition_video_noise(guide_video)
                 reference_rows = int(reference_video.shape[0])
                 video_rows = torch.cat((video_rows[:, :reference_rows], guide_video, video_rows[:, reference_rows:]), dim=1)
             explicit_video = [patchify_video_latents(value, patch_size) for value in guide_video_latents]
@@ -2402,7 +2407,7 @@ class _NativeTrainingBackend:
                 expected_rows = sum(geometry.num_video_rows(rows_per_frame) for geometry in guide_geometries)
                 if guide_video.shape[1] != expected_rows:
                     raise ValueError(f"H3 guide video produced {guide_video.shape[1]} rows, expected {expected_rows}")
-                guide_video = 0.999 * guide_video + 0.001 * torch.randn_like(guide_video)
+                guide_video = _add_condition_video_noise(guide_video)
                 reference_rows = int(reference_video.shape[0])
                 legacy_rows = layout.num_condition_video_rows - reference_rows - expected_rows
                 insert_at = reference_rows + legacy_rows
@@ -2441,7 +2446,7 @@ class _NativeTrainingBackend:
                 if extension_video_context is None:
                     raise ValueError("H3 conditioning anchors require the clean context latents")
                 context_video_rows = patchify_video_latents(extension_video_context, patch_size)
-                context_video_rows = 0.999 * context_video_rows + 0.001 * torch.randn_like(context_video_rows)
+                context_video_rows = _add_condition_video_noise(context_video_rows)
                 video_rows, row_video_timestep = _observe_leading_video_rows(
                     video_rows,
                     context_video_rows,
@@ -2482,7 +2487,7 @@ class _NativeTrainingBackend:
                 if clean_video_latents is None:
                     raise ValueError("H3 masked conditioning requires the clean video latents")
                 clean_rows = patchify_video_latents(clean_video_latents, patch_size)
-                clean_rows = 0.999 * clean_rows + 0.001 * torch.randn_like(clean_rows)
+                clean_rows = _add_condition_video_noise(clean_rows)
                 video_rows, row_video_timestep = _pin_observed_rows(
                     video_rows,
                     clean_rows,
@@ -2597,7 +2602,7 @@ class _NativeTrainingBackend:
             # A route without DiT rows leaves a one-frame FL2VA sequence with no
             # condition rows at all; every other case prepends them as released.
             if keyframe_rows is not None:
-                keyframe_rows = 0.999 * keyframe_rows + 0.001 * torch.randn_like(keyframe_rows)
+                keyframe_rows = _add_condition_video_noise(keyframe_rows)
                 video_rows = torch.cat((keyframe_rows[None], video_rows), dim=1)
             condition_video_timestep = torch.maximum(
                 video_timestep.reshape(1).to(model_device, torch.float32),
@@ -2658,7 +2663,7 @@ class _NativeTrainingBackend:
             context_audio_rows = None
             if anchors:
                 context_video_rows = patchify_video_latents(extension_video_context, patch_size)
-                context_video_rows = 0.999 * context_video_rows + 0.001 * torch.randn_like(context_video_rows)
+                context_video_rows = _add_condition_video_noise(context_video_rows)
             if extension_audio_latents:
                 context_audio_rows = pack_audio_latents(extension_audio_context)
 
@@ -2736,7 +2741,7 @@ class _NativeTrainingBackend:
                 if clean_video_latents is None:
                     raise ValueError("H3 masked conditioning requires the clean video latents")
                 clean_rows = patchify_video_latents(clean_video_latents, patch_size)
-                clean_rows = 0.999 * clean_rows + 0.001 * torch.randn_like(clean_rows)
+                clean_rows = _add_condition_video_noise(clean_rows)
                 video_rows, row_video_timestep = _pin_observed_rows(
                     video_rows,
                     clean_rows,
@@ -3557,7 +3562,9 @@ class _NativeLatentEncoder:
                 width, height = item.bucket_size
                 for cindex, path in enumerate(item.h3_condition_paths):
                     with Image.open(path) as image:
-                        content = np.asarray(image.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)).copy()
+                        content = np.asarray(
+                            ImageOps.exif_transpose(image).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+                        ).copy()
                     ref_pending.setdefault((True, tuple(content.shape)), []).append(((index, "ctrl", cindex), content))
             if not is_image and not one_frame:
                 if conditioned_image:
@@ -3644,7 +3651,9 @@ class _NativeLatentEncoder:
                     control = ref_pool.get((index, "ctrl", cindex))
                     if control is None:
                         with Image.open(path) as image:
-                            content = np.asarray(image.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)).copy()
+                            content = np.asarray(
+                                ImageOps.exif_transpose(image).convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+                            ).copy()
                         control = self._encode_reference_video(content, image=True)
                     if control.shape != video[:, :1].shape:
                         raise ValueError("H3 one-frame control VAE output must match the target canvas")

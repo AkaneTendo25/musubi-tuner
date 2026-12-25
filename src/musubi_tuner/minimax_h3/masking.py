@@ -112,10 +112,10 @@ def load_conditioning_mask(path: str | Path) -> torch.Tensor:
     thresholded, so a white region is context the model is given and a black one
     is the region it must generate.
     """
-    from PIL import Image  # imported lazily so the samplers stay dependency-free
+    from PIL import Image, ImageOps  # imported lazily so the samplers stay dependency-free
 
     with Image.open(str(path)) as image:
-        luma = image.convert("L")
+        luma = ImageOps.exif_transpose(image).convert("L")
         values = torch.frombuffer(bytearray(luma.tobytes()), dtype=torch.uint8)
         return (values.reshape(luma.size[1], luma.size[0]) > CONDITIONING_MASK_THRESHOLD).clone()
 

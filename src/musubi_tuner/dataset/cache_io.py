@@ -314,10 +314,11 @@ def save_latent_cache_common(item_info: ItemInfo, sd: dict[str, torch.Tensor], a
     metadata.update(getattr(item_info, "h3_cache_metadata", {}))
 
     for key, value in sd.items():
-        # NaN check and show warning, replace NaN with 0
-        if torch.isnan(value).any():
-            logger.warning(f"{key} tensor has NaN: {item_info.item_key}, replace NaN with 0")
-            value[torch.isnan(value)] = 0
+        if torch.is_floating_point(value) or torch.is_complex(value):
+            if torch.isnan(value).any():
+                raise ValueError(f"{key} tensor has NaN: {item_info.item_key} ({item_info.latent_cache_path})")
+            if not torch.isfinite(value).all():
+                raise ValueError(f"{key} tensor has non-finite values: {item_info.item_key} ({item_info.latent_cache_path})")
 
     latent_dir = os.path.dirname(item_info.latent_cache_path)
     os.makedirs(latent_dir, exist_ok=True)
@@ -495,10 +496,12 @@ def save_text_encoder_output_cache_common(
     # Single-pass architectures that write their full key set at once should pass merge_existing=False so the
     # cache is overwritten fresh, dropping any stale keys (e.g. optionals/dtypes) left from an earlier run.
     for key, value in sd.items():
-        # NaN check and show warning, replace NaN with 0
-        if torch.isnan(value).any():
-            logger.warning(f"{key} tensor has NaN: {item_info.item_key}, replace NaN with 0")
-            value[torch.isnan(value)] = 0
+        if torch.is_floating_point(value) or torch.is_complex(value):
+            cache_path = getattr(item_info, "text_encoder_output_cache_path", None)
+            if torch.isnan(value).any():
+                raise ValueError(f"{key} tensor has NaN: {item_info.item_key} ({cache_path})")
+            if not torch.isfinite(value).all():
+                raise ValueError(f"{key} tensor has non-finite values: {item_info.item_key} ({cache_path})")
 
     metadata = {
         "architecture": arch_fullname,

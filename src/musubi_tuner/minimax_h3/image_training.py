@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from safetensors import safe_open
 
 from musubi_tuner.minimax_h3.architecture import is_valid_frame_count
@@ -77,7 +77,7 @@ def condition_images(mode: str, paths: Sequence[Path]) -> tuple[Image.Image, ...
     images = []
     for path in controls:
         with Image.open(path) as image:
-            images.append(image.convert("RGB").copy())
+            images.append(ImageOps.exif_transpose(image).convert("RGB").copy())
     images = tuple(images)
     return (images[0], images[0]) if mode == "first" else images
 
@@ -96,7 +96,7 @@ def resample_image_targets(content: np.ndarray | list[np.ndarray], frame_count: 
 
 def read_text_visual(path: Path, max_pixels: int = H3_TEXT_VISUAL_MAX_PIXELS) -> Image.Image:
     with Image.open(path) as source:
-        image = source.convert("RGB").copy()
+        image = ImageOps.exif_transpose(source).convert("RGB").copy()
     if max_pixels > 0 and image.width * image.height > max_pixels:
         scale = (max_pixels / (image.width * image.height)) ** 0.5
         width = max(32, int(image.width * scale) // 32 * 32)

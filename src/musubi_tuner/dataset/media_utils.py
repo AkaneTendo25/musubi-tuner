@@ -6,7 +6,7 @@ import os
 from typing import Optional, Union, TYPE_CHECKING
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 import cv2
 import av
 
@@ -182,7 +182,8 @@ def load_video(
                     break
 
                 image_file = image_files[i]
-                image = Image.open(image_file).convert("RGB")
+                with Image.open(image_file) as raw_image:
+                    image = ImageOps.exif_transpose(raw_image).convert("RGB")
 
                 if bucket_selector is not None and bucket_reso is None:
                     bucket_reso = bucket_selector.get_bucket_resolution(image.size)  # calc resolution from first frame
@@ -248,7 +249,8 @@ def load_video(
                     break
 
                 image_file = image_files[i]
-                image = Image.open(image_file).convert("RGB")
+                with Image.open(image_file) as raw_image:
+                    image = ImageOps.exif_transpose(raw_image).convert("RGB")
 
                 if bucket_selector is not None and bucket_reso is None:
                     bucket_reso = bucket_selector.get_bucket_resolution(image.size)  # calc resolution from first frame

@@ -16,10 +16,12 @@ def _row_col_sum_sq(
     grad_ptr,
     row_ptr,
     col_ptr,
+    nonfinite_ptr,
     rows,
     cols,
     stride_row,
     stride_col,
+    CHECK_FINITE: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
 ):
@@ -32,6 +34,11 @@ def _row_col_sum_sq(
     mask = row_mask[:, None] & col_mask[None, :]
     offsets = row_offsets[:, None] * stride_row + col_offsets[None, :] * stride_col
     grad = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    if CHECK_FINITE:
+        # (grad - grad) != 0.0 is True iff grad is NaN or +/-Inf; zero extra global reads.
+        nonfinite = mask & ((grad - grad) != 0.0)
+        if tl.sum(nonfinite.to(tl.int32)) > 0:
+            tl.atomic_xchg(nonfinite_ptr, 1)
     grad_sq = grad * grad
     tl.atomic_add(row_ptr + row_offsets, tl.sum(grad_sq, axis=1), mask=row_mask)
     tl.atomic_add(col_ptr + col_offsets, tl.sum(grad_sq, axis=0), mask=col_mask)
@@ -43,13 +50,18 @@ def _update_sum_sq(
     row_factor_ptr,
     col_factor_ptr,
     update_sq_ptr,
+    nonfinite_ptr,
     rows,
     cols,
     stride_row,
     stride_col,
+    CHECK_FINITE: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
 ):
+    if CHECK_FINITE:
+        if tl.load(nonfinite_ptr) != 0:
+            return
     pid_row = tl.program_id(0)
     pid_col = tl.program_id(1)
     row_offsets = pid_row * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
@@ -72,6 +84,7 @@ def _apply_update(
     row_factor_ptr,
     col_factor_ptr,
     clip_ptr,
+    nonfinite_ptr,
     learning_rate,
     weight_decay_scale,
     seed,
@@ -79,10 +92,14 @@ def _apply_update(
     cols,
     stride_row,
     stride_col,
+    CHECK_FINITE: tl.constexpr,
     STOCHASTIC: tl.constexpr,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
 ):
+    if CHECK_FINITE:
+        if tl.load(nonfinite_ptr) != 0:
+            return
     pid_row = tl.program_id(0)
     pid_col = tl.program_id(1)
     row_offsets = pid_row * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
@@ -118,26 +135,37 @@ def _triton_matrix_step(
     learning_rate: float,
     weight_decay: float,
     seed: int,
-) -> None:
+    check_finite: bool = True,
+) -> Tensor:
     rows, cols = param.shape
     stride_row, stride_col = param.stride()
     block_rows, block_cols = 32, 128
     grid = (triton.cdiv(rows, block_rows), triton.cdiv(cols, block_cols))
     row_sum = torch.zeros_like(row_state)
     col_sum = torch.zeros_like(col_state)
+    nonfinite_flag = torch.zeros((), device=param.device, dtype=torch.int32)
     _row_col_sum_sq[grid](
         grad,
         row_sum,
         col_sum,
+        nonfinite_flag,
         rows,
         cols,
         stride_row,
         stride_col,
+        CHECK_FINITE=check_finite,
         BLOCK_ROWS=block_rows,
         BLOCK_COLS=block_cols,
     )
-    row_state.mul_(beta2).add_(row_sum / cols + eps, alpha=1.0 - beta2)
-    col_state.mul_(beta2).add_(col_sum / rows + eps, alpha=1.0 - beta2)
+    if check_finite:
+        is_finite = nonfinite_flag == 0
+        next_row = row_state * beta2 + (row_sum / cols + eps) * (1.0 - beta2)
+        next_col = col_state * beta2 + (col_sum / rows + eps) * (1.0 - beta2)
+        row_state.copy_(torch.where(is_finite, next_row, row_state))
+        col_state.copy_(torch.where(is_finite, next_col, col_state))
+    else:
+        row_state.mul_(beta2).add_(row_sum / cols + eps, alpha=1.0 - beta2)
+        col_state.mul_(beta2).add_(col_sum / rows + eps, alpha=1.0 - beta2)
     row_factor = (row_state / row_state.mean()).rsqrt()
     col_factor = col_state.rsqrt()
     update_sq = torch.zeros((), device=param.device, dtype=torch.float32)
@@ -146,10 +174,12 @@ def _triton_matrix_step(
         row_factor,
         col_factor,
         update_sq,
+        nonfinite_flag,
         rows,
         cols,
         stride_row,
         stride_col,
+        CHECK_FINITE=check_finite,
         BLOCK_ROWS=block_rows,
         BLOCK_COLS=block_cols,
     )
@@ -160,6 +190,7 @@ def _triton_matrix_step(
         row_factor,
         col_factor,
         clip,
+        nonfinite_flag,
         learning_rate,
         learning_rate * weight_decay,
         seed,
@@ -167,10 +198,12 @@ def _triton_matrix_step(
         cols,
         stride_row,
         stride_col,
+        CHECK_FINITE=check_finite,
         STOCHASTIC=param.dtype == torch.bfloat16,
         BLOCK_ROWS=block_rows,
         BLOCK_COLS=block_cols,
     )
+    return nonfinite_flag
 
 
 def _supports_triton_step(param: Tensor, group: dict) -> bool:
@@ -211,7 +244,8 @@ def adafactor_step_param_triton(self: Adafactor, param: Tensor, group: dict) -> 
     state["step"] += 1
     state["RMS"] = 0
     state["triton_sr_seed"] = (int(state["triton_sr_seed"]) + 1) & 0x7FFFFFFF
-    _triton_matrix_step(
+    guard_enabled = bool(getattr(self, "_h3_nonfinite_grad_guard", True))
+    nonfinite_flag = _triton_matrix_step(
         param,
         param.grad,
         state["exp_avg_sq_row"],
@@ -222,7 +256,14 @@ def adafactor_step_param_triton(self: Adafactor, param: Tensor, group: dict) -> 
         learning_rate=float(group["lr"]),
         weight_decay=float(group.get("weight_decay") or 0.0),
         seed=state["triton_sr_seed"],
+        check_finite=guard_enabled,
     )
+    if guard_enabled:
+        counter = getattr(self, "_h3_nonfinite_grad_skips_device", None)
+        if not isinstance(counter, torch.Tensor) or counter.device != param.device:
+            counter = torch.zeros((), device=param.device, dtype=torch.int64)
+            self._h3_nonfinite_grad_skips_device = counter
+        counter.add_(nonfinite_flag.to(torch.int64))
 
 
 @torch.no_grad()

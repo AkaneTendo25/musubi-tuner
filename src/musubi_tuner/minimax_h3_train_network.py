@@ -5164,8 +5164,15 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if callable(getattr(self, "_validate_full_finetune_args", None)):
             raise ValueError("--h3_reamplify_scale is supported only for stock LoRA training")
 
+    @staticmethod
+    def _resolve_h3_nan_guard_enabled(args: argparse.Namespace) -> bool:
+        explicit = getattr(args, "h3_nan_guard", None)
+        if explicit is not None:
+            return bool(explicit)
+        return bool(getattr(args, "fused_backward_pass", False) or getattr(args, "h3_log_step_telemetry", False))
+
     def handle_model_specific_args(self, args: argparse.Namespace):
-        self._h3_nan_guard_enabled = bool(getattr(args, "h3_log_step_telemetry", False))
+        self._h3_nan_guard_enabled = self._resolve_h3_nan_guard_enabled(args)
         self._validate_fused_precision(args)
         if getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4":
             raise ValueError("--h3_quartet2_backward supports nvfp4 only")
@@ -6335,6 +6342,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # zero_grad gates intact, including for gradients left by earlier backwards.
         raw_optimizer = getattr(optimizer, "optimizer", optimizer)
         cls._patch_fused_optimizer(args, raw_optimizer)
+        nan_guard_enabled = cls._resolve_h3_nan_guard_enabled(args)
+        raw_optimizer._h3_nonfinite_grad_guard = nan_guard_enabled
+        raw_optimizer._h3_nonfinite_grad_skips = 0
         accelerator._h3_final_backward = True
         # diagnose_gradients.py replaces this proxy after hook installation.
         optimizer.step_param = raw_optimizer.step_param
@@ -6343,6 +6353,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             def grad_hook(_tensor: torch.Tensor) -> None:
                 if not accelerator.sync_gradients or not accelerator._h3_final_backward:
                     return
+                grad = parameter.grad
+                if nan_guard_enabled and grad is not None and not grad.is_cuda:
+                    if not bool(torch.isfinite(grad).all().item()):
+                        raw_optimizer._h3_nonfinite_grad_skips = int(getattr(raw_optimizer, "_h3_nonfinite_grad_skips", 0)) + 1
+                        parameter.grad = None
+                        return
                 # Resume replaces group dictionaries. Resolve the live LR here.
                 optimizer.step_param(parameter, raw_optimizer.param_groups[group_index])
                 # The raw step skips cleared grads and picks up parameters that
@@ -14576,6 +14592,16 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help=(
             "report effective video sigma, conditioning mode fractions (t2va/i2va), and caption_dropped per step, "
             "and fail fast on non-finite training loss before backward"
+        ),
+    )
+    parser.add_argument(
+        "--no_h3_nan_guard",
+        dest="h3_nan_guard",
+        action="store_false",
+        default=None,
+        help=(
+            "disable the non-finite loss and fused-gradient guard (enabled by default whenever "
+            "--fused_backward_pass or --h3_log_step_telemetry is active)"
         ),
     )
     parser.add_argument(

@@ -116,6 +116,11 @@ def map_sigma_between_shifts(sigma: torch.Tensor, *, source_shift: float, target
     return shift_sigma(unshift_sigma(sigma, source_shift), target_shift)
 
 
+def _mix_flow_fp32(latents: torch.Tensor, noise: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
+    sigma_fp32 = sigma.to(device=latents.device, dtype=torch.float32).view(latents.shape[0], *([1] * (latents.ndim - 1)))
+    return ((1.0 - sigma_fp32) * latents.float() + sigma_fp32 * noise.float()).to(dtype=latents.dtype)
+
+
 def _expand_batch_values(values: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     if values.shape != (target.shape[0],):
         raise ValueError(f"expected one value per batch item, got {tuple(values.shape)} for batch {target.shape[0]}")
@@ -191,16 +196,9 @@ def prepare_joint_noisy_inputs(
         video_sigma = torch.full_like(base_sigma, OBSERVED_VIDEO_SIGMA)
     elif observed == "audio":
         audio_sigma = torch.full_like(base_sigma, OBSERVED_AUDIO_SIGMA)
-    video_sigma_expanded = _expand_batch_values(video_sigma, video_latents) if video_latents is not None else None
-    audio_sigma_expanded = _expand_batch_values(audio_sigma, audio_latents) if audio_latents is not None else None
-
     return H3JointNoisyInputs(
-        video=(1.0 - video_sigma_expanded) * video_latents + video_sigma_expanded * video_noise
-        if video_latents is not None
-        else None,
-        audio=(1.0 - audio_sigma_expanded) * audio_latents + audio_sigma_expanded * audio_noise
-        if audio_latents is not None
-        else None,
+        video=_mix_flow_fp32(video_latents, video_noise, video_sigma) if video_latents is not None else None,
+        audio=_mix_flow_fp32(audio_latents, audio_noise, audio_sigma) if audio_latents is not None else None,
         video_target=video_latents.float() - video_noise.float() if video_latents is not None else None,
         audio_target=audio_latents.float() - audio_noise.float() if audio_latents is not None else None,
         video_sigma=video_sigma,
@@ -606,7 +604,12 @@ def _modality_loss(
             raise ValueError("H3 sample weighting must contain one value per batch item")
         totals = totals * sample_weight.to(device=squared.device, dtype=torch.float32)
     total = totals.sum()
-    mean = _safe_divide(totals, item_denominators).mean() if item_denominators is not None else _safe_divide(total, denominator)
+    if item_denominators is not None:
+        item_means = _safe_divide(totals, item_denominators)
+        active_items = (item_denominators > 0).to(dtype=item_means.dtype)
+        mean = _safe_divide((item_means * active_items).sum(), active_items.sum())
+    else:
+        mean = _safe_divide(total, denominator)
     return mean, total, elements, denominator
 
 

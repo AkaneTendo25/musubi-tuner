@@ -2454,8 +2454,8 @@ def test_timestep_weight_keeps_fully_masked_item_gradient_zero():
         balance="modality",
     )
     result.loss.backward()
-    torch.testing.assert_close(result.loss, torch.tensor(4.5))
-    torch.testing.assert_close(prediction.grad, torch.tensor([[0.0, 0.0], [3.0, 0.0]]))
+    torch.testing.assert_close(result.loss, torch.tensor(9.0))
+    torch.testing.assert_close(prediction.grad, torch.tensor([[0.0, 0.0], [6.0, 0.0]]))
 
 
 def test_joint_loss_applies_modality_specific_sample_weights():

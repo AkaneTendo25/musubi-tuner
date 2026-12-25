@@ -271,15 +271,19 @@ class LossRecorder:
     def __init__(self):
         self.loss_list: list[float] = []
         self.loss_total: float = 0.0
+        self._step_to_index: dict[int, int] = {}
 
     def add(self, *, epoch: int, step: int, loss: float) -> None:
-        if epoch == 0:
+        if epoch == 0 and step not in self._step_to_index:
+            self._step_to_index[step] = len(self.loss_list)
             self.loss_list.append(loss)
+        elif step in self._step_to_index:
+            index = self._step_to_index[step]
+            self.loss_total -= self.loss_list[index]
+            self.loss_list[index] = loss
         else:
-            while len(self.loss_list) <= step:
-                self.loss_list.append(0.0)
-            self.loss_total -= self.loss_list[step]
-            self.loss_list[step] = loss
+            self._step_to_index[step] = len(self.loss_list)
+            self.loss_list.append(loss)
         self.loss_total += loss
 
     @property

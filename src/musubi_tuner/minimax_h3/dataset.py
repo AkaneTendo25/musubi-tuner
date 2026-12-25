@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from musubi_tuner.dataset import config_utils
 from musubi_tuner.dataset.architectures import ARCHITECTURE_MINIMAX_H3
@@ -97,7 +97,7 @@ def _validate_target_slot_images(target: str, paths: Sequence[Path], slot_count:
     sizes = []
     for path in paths:
         with Image.open(path) as image:
-            sizes.append(image.size)
+            sizes.append(ImageOps.exif_transpose(image).size)
     if len(set(sizes)) != 1:
         raise ValueError(
             f"MiniMax H3 one-frame target slots of {target!r} must share one resolution, got {[list(size) for size in sizes]}"
@@ -1674,7 +1674,11 @@ class H3DatasetAdapter:
                     bucket_width, bucket_height = (int(item.bucket_size[0]), int(item.bucket_size[1]))
                     for path in controls:
                         with Image.open(path) as source:
-                            resized_controls.append(resize_image_to_bucket(source.convert("RGB"), (bucket_width, bucket_height)))
+                            resized_controls.append(
+                                resize_image_to_bucket(
+                                    ImageOps.exif_transpose(source).convert("RGB"), (bucket_width, bucket_height)
+                                )
+                            )
                     item.control_content = resized_controls
             content_fingerprint = one_frame_content_fingerprint(
                 targets=item.h3_target_paths,

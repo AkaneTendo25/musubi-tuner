@@ -819,7 +819,7 @@ class MiniMaxH3ConditioningEncoder:
             images = []
             for path in item.h3_condition_paths:
                 with Image.open(path) as image:
-                    images.append(image.convert("RGB").resize((width, height), Image.Resampling.LANCZOS))
+                    images.append(ImageOps.exif_transpose(image).convert("RGB").resize((width, height), Image.Resampling.LANCZOS))
             return images
         if self.task == "t2va":
             return self._keyframe_visual_images(item) if self.keyframe_visuals else None
@@ -878,18 +878,24 @@ class MiniMaxH3ConditioningEncoder:
             return images, references
         return None, (() if references is not None else None)
 
+    def _resize_text_visual_images(
+        self, images: list[Image.Image] | tuple[Image.Image, ...] | None
+    ) -> list[Image.Image] | tuple[Image.Image, ...] | None:
+        if not images or self.text_visual_max_pixels <= 0:
+            return images
+        resized = []
+        for image in images:
+            if image.width * image.height <= self.text_visual_max_pixels:
+                resized.append(image)
+                continue
+            scale = (self.text_visual_max_pixels / (image.width * image.height)) ** 0.5
+            size = (max(32, int(image.width * scale) // 32 * 32), max(32, int(image.height * scale) // 32 * 32))
+            resized.append(image.resize(size, Image.Resampling.LANCZOS))
+        return resized
+
     def encode_prompt(self, prompt: str, images: list[Image.Image] | None = None) -> dict[str, torch.Tensor]:
         """Encode one FL2VA-family prompt with optional prepared endpoint keyframes."""
-        if images and self.text_visual_max_pixels > 0:
-            resized = []
-            for image in images:
-                if image.width * image.height <= self.text_visual_max_pixels:
-                    resized.append(image)
-                    continue
-                scale = (self.text_visual_max_pixels / (image.width * image.height)) ** 0.5
-                size = (max(32, int(image.width * scale) // 32 * 32), max(32, int(image.height * scale) // 32 * 32))
-                resized.append(image.resize(size, Image.Resampling.LANCZOS))
-            images = resized
+        images = self._resize_text_visual_images(images)
         hidden, tags = self._encode_prompt(prompt, images)
         return {H3_TEXT_HIDDEN_KEY: hidden, H3_TEXT_TOKEN_TAGS_KEY: tags}
 
@@ -904,6 +910,7 @@ class MiniMaxH3ConditioningEncoder:
         Same token layout as the prompted presentation, so the two can be
         combined row by row at sampling time (inference null guidance).
         """
+        images = self._resize_text_visual_images(images)
         hidden, tags = self._encode_prompt(prompt, images, references, null_instruction=True)
         return {H3_TEXT_HIDDEN_KEY: hidden, H3_TEXT_TOKEN_TAGS_KEY: tags}
 
