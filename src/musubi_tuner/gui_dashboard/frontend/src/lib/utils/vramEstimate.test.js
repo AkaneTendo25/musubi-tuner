@@ -192,7 +192,7 @@ test('H3 fixed and ordered reference roles preserve multiplicity and tolerate in
 	assert.equal(partValue(incomplete, 'Activ.'), partValue(video, 'Activ.'));
 });
 
-test('H3 long-sequence estimate stays near the measured 73.2 GiB workbox baseline', () => {
+test('H3 long-sequence estimate stays near the measured 73.2 GiB GPU baseline', () => {
 	const estimate = estimateTraining(config());
 
 	// The production 100k-token BF16 checkpointed run peaked at 73.157 GiB.

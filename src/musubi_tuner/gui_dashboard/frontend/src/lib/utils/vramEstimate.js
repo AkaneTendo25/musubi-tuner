@@ -304,7 +304,7 @@ export function estimateTraining(cfg) {
 	const gradAccum = Math.max(Number(t.gradient_accumulation_steps || 1), 1);
 	const gradAccumOverhead = gradAccum > 1 ? loraGrads * 0.4 : 0;
 
-	// The frozen-base pass is sequential/no-grad. Paired workbox measurements
+	// The frozen-base pass is sequential/no-grad. Paired GPU measurements
 	// showed the same 14.45 GiB allocated peak with preservation on and off.
 	const preservationOverhead = 0;
 	// The empty-prompt teacher is also sequential/no-grad and reuses the same
