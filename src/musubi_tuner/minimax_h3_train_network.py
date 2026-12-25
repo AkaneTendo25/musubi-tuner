@@ -11027,7 +11027,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         guard_key = "__h3_deferred_loss_finite__"
         sample_key = "__h3_deferred_loss_sample__"
         if isinstance(metrics, _H3StepMetrics):
-            metrics_with_guard: dict = _H3StepMetrics(metrics)
+            metrics_with_guard: dict = _H3StepMetrics()
+            metrics_with_guard.update(metrics)
             metrics_with_guard.element_counts = list(metrics.element_counts)
         else:
             metrics_with_guard = dict(metrics)

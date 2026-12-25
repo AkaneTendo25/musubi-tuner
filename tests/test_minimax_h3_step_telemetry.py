@@ -310,3 +310,37 @@ def test_adafactor_triton_forwards_step_loss_finite(monkeypatch: pytest.MonkeyPa
     opt.step_param(param, opt.param_groups[0])
     assert captured["loss_finite"] is opt._h3_step_loss_finite
     assert int(opt._h3_nonfinite_grad_skips_device.item()) == 1
+
+
+def test_resolve_step_metrics_preserves_h3_step_metrics_and_element_counts() -> None:
+    from musubi_tuner.minimax_h3_train_network import _H3StepMetrics
+
+    optimizer = SimpleNamespace(_h3_nonfinite_grad_guard=True, _h3_step_loss_finite=None)
+    acc = _DummyAccelerator()
+    acc._h3_fused_optimizer = optimizer
+    trainer = _bare_trainer(nan_guard=True)
+    trainer._h3_force_deferred_nan_guard = True
+
+    # 1. Finite loss with _H3StepMetrics containing deferred tensors + element_counts
+    metrics = _H3StepMetrics()
+    metrics["h3/video_sigma_effective"] = torch.tensor(0.5)
+    metrics.element_counts.append((torch.tensor(0), torch.tensor(0)))
+
+    good_loss = torch.tensor(0.75)
+    trainer.backward_loss(acc, good_loss)
+    val, resolved = trainer._resolve_step_metrics(good_loss, metrics)
+    assert val == pytest.approx(0.75)
+    assert resolved["h3/video_sigma_effective"] == pytest.approx(0.5)
+    assert resolved["h3/no_active_target"] == pytest.approx(1.0)
+    assert optimizer._h3_step_loss_finite is None
+
+    # 2. Non-finite loss with _H3StepMetrics raises FloatingPointError and clears guard
+    metrics_bad = _H3StepMetrics()
+    metrics_bad["h3/video_sigma_effective"] = torch.tensor(0.5)
+    metrics_bad.element_counts.append((torch.tensor(10), torch.tensor(0)))
+
+    bad_loss = torch.tensor(float("nan"))
+    trainer.backward_loss(acc, bad_loss)
+    with pytest.raises(FloatingPointError, match="Non-finite H3 training loss detected in backward_loss"):
+        trainer._resolve_step_metrics(bad_loss, metrics_bad)
+    assert optimizer._h3_step_loss_finite is None
