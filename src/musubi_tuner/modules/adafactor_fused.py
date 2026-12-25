@@ -56,9 +56,10 @@ def adafactor_step_param(self, p, group):
         raise RuntimeError("Adafactor does not support sparse gradients.")
 
     guard_enabled = bool(getattr(self, "_h3_nonfinite_grad_guard", True))
+    use_branchless = guard_enabled and (grad.is_cuda or bool(getattr(self, "_h3_force_branchless_guard", False)))
     is_finite: torch.Tensor | None = None
     if guard_enabled:
-        if not grad.is_cuda:
+        if not use_branchless:
             if not bool(torch.isfinite(grad).all().item()):
                 self._h3_nonfinite_grad_skips = int(getattr(self, "_h3_nonfinite_grad_skips", 0)) + 1
                 return
@@ -102,11 +103,28 @@ def adafactor_step_param(self, p, group):
     if p.dtype in {torch.float16, torch.bfloat16}:
         p_data_fp32 = p_data_fp32.float()
 
-    state["step"] += 1
     state["RMS"] = Adafactor._rms(p_data_fp32)
-    lr = Adafactor._get_lr(group, state)
-
-    beta2t = 1.0 - math.pow(state["step"], group["decay_rate"])
+    if is_finite is not None:
+        step_device = state.get("_h3_step_device")
+        if not isinstance(step_device, torch.Tensor) or step_device.device != grad.device:
+            step_device = torch.tensor(int(state["step"]), device=grad.device, dtype=torch.int64)
+            state["_h3_step_device"] = step_device
+        step_device.add_(is_finite.to(torch.int64))
+        step_f = step_device.clamp_min(1).to(torch.float32)
+        beta2t = 1.0 - step_f.pow(group["decay_rate"])
+        if group["relative_step"]:
+            min_step = 1e-6 * step_f if group["warmup_init"] else torch.tensor(1e-2, device=grad.device, dtype=torch.float32)
+            rel_step_sz = torch.minimum(min_step, step_f.rsqrt())
+            param_scale = max(group["eps"][1], state["RMS"]) if group["scale_parameter"] else 1.0
+            lr = param_scale * rel_step_sz
+        else:
+            lr = Adafactor._get_lr(group, state)
+    else:
+        if "_h3_step_device" in state:
+            state["step"] = int(state.pop("_h3_step_device").item())
+        state["step"] += 1
+        lr = Adafactor._get_lr(group, state)
+        beta2t = 1.0 - math.pow(state["step"], group["decay_rate"])
     update = (grad**2) + group["eps"][0]
     if factored:
         exp_avg_sq_row = state["exp_avg_sq_row"]
@@ -147,14 +165,17 @@ def adafactor_step_param(self, p, group):
         update = exp_avg
 
     if is_finite is not None:
-        gate = is_finite.to(dtype=torch.float32)
+        # Compute candidate out-of-place and commit via torch.where so IEEE-754 `NaN * 0.0`
+        # never overwrites live float32 parameters on a step-1 non-finite gradient.
+        next_p_fp32 = p_data_fp32 - update
         if group["weight_decay"] != 0:
-            p_data_fp32.addcmul_(p_data_fp32, gate, value=(-group["weight_decay"] * lr))
-        p_data_fp32.addcmul_(update, gate, value=-1.0)
+            next_p_fp32 = next_p_fp32 - p_data_fp32 * (group["weight_decay"] * lr)
         if p.dtype == torch.bfloat16:
-            copy_stochastic_(p, p_data_fp32, mask=is_finite)
+            copy_stochastic_(p, next_p_fp32, mask=is_finite)
         elif p.dtype == torch.float16:
-            p.copy_(torch.where(is_finite, p_data_fp32.to(torch.float16), p))
+            p.copy_(torch.where(is_finite, next_p_fp32.to(torch.float16), p))
+        else:
+            p.copy_(torch.where(is_finite, next_p_fp32.to(dtype=p.dtype), p))
     else:
         if group["weight_decay"] != 0:
             p_data_fp32.add_(p_data_fp32, alpha=(-group["weight_decay"] * lr))

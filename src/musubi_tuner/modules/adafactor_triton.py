@@ -129,13 +129,15 @@ def _triton_matrix_step(
     row_state: Tensor,
     col_state: Tensor,
     *,
-    beta2: float,
+    beta2: float | Tensor | None = None,
     eps: float,
     clip_threshold: float,
     learning_rate: float,
     weight_decay: float,
     seed: int,
     check_finite: bool = True,
+    step_device: Tensor | None = None,
+    decay_rate: float = -0.8,
 ) -> Tensor:
     rows, cols = param.shape
     stride_row, stride_col = param.stride()
@@ -159,11 +161,18 @@ def _triton_matrix_step(
     )
     if check_finite:
         is_finite = nonfinite_flag == 0
-        next_row = row_state * beta2 + (row_sum / cols + eps) * (1.0 - beta2)
-        next_col = col_state * beta2 + (col_sum / rows + eps) * (1.0 - beta2)
+        if step_device is not None:
+            step_device.add_(is_finite.to(torch.int64))
+            beta2_val: float | Tensor = 1.0 - step_device.clamp_min(1).to(torch.float32).pow(decay_rate)
+        else:
+            assert beta2 is not None
+            beta2_val = beta2
+        next_row = row_state * beta2_val + (row_sum / cols + eps) * (1.0 - beta2_val)
+        next_col = col_state * beta2_val + (col_sum / rows + eps) * (1.0 - beta2_val)
         row_state.copy_(torch.where(is_finite, next_row, row_state))
         col_state.copy_(torch.where(is_finite, next_col, col_state))
     else:
+        assert beta2 is not None
         row_state.mul_(beta2).add_(row_sum / cols + eps, alpha=1.0 - beta2)
         col_state.mul_(beta2).add_(col_sum / rows + eps, alpha=1.0 - beta2)
     row_factor = (row_state / row_state.mean()).rsqrt()
@@ -241,22 +250,35 @@ def adafactor_step_param_triton(self: Adafactor, param: Tensor, group: dict) -> 
         state["triton_sr_seed"] = ((parameter_index + 1) * 2654435761) & 0x7FFFFFFF
     state["exp_avg_sq_row"] = state["exp_avg_sq_row"].to(device=param.device, dtype=torch.float32)
     state["exp_avg_sq_col"] = state["exp_avg_sq_col"].to(device=param.device, dtype=torch.float32)
-    state["step"] += 1
     state["RMS"] = 0
     state["triton_sr_seed"] = (int(state["triton_sr_seed"]) + 1) & 0x7FFFFFFF
     guard_enabled = bool(getattr(self, "_h3_nonfinite_grad_guard", True))
+    step_device: Tensor | None = None
+    beta2: float | None = None
+    if guard_enabled:
+        step_device = state.get("_h3_step_device")
+        if not isinstance(step_device, torch.Tensor) or step_device.device != param.device:
+            step_device = torch.tensor(int(state["step"]), device=param.device, dtype=torch.int64)
+            state["_h3_step_device"] = step_device
+    else:
+        if "_h3_step_device" in state:
+            state["step"] = int(state.pop("_h3_step_device").item())
+        state["step"] += 1
+        beta2 = 1.0 - state["step"] ** group["decay_rate"]
     nonfinite_flag = _triton_matrix_step(
         param,
         param.grad,
         state["exp_avg_sq_row"],
         state["exp_avg_sq_col"],
-        beta2=1.0 - state["step"] ** group["decay_rate"],
+        beta2=beta2,
         eps=float(group["eps"][0]),
         clip_threshold=float(group["clip_threshold"]),
         learning_rate=float(group["lr"]),
         weight_decay=float(group.get("weight_decay") or 0.0),
         seed=state["triton_sr_seed"],
         check_finite=guard_enabled,
+        step_device=step_device,
+        decay_rate=float(group["decay_rate"]),
     )
     if guard_enabled:
         counter = getattr(self, "_h3_nonfinite_grad_skips_device", None)

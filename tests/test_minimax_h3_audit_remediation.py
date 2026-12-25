@@ -97,6 +97,61 @@ def test_fused_backward_nonfinite_grad_skips_update_without_corrupting_weights_o
     assert optimizer.state[weight]["step"] == step_before
 
 
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("shape", [(4, 4), (6,)])
+def test_branchless_cuda_guard_step1_nonfinite_preserves_weights_and_beta2_init(
+    bad_value: float, dtype: torch.dtype, shape: tuple[int, ...]
+) -> None:
+    """Exercise the branchless CUDA guard path on uninitialized (step-1) state:
+    1) float32/bf16/fp16 params must not be corrupted by `NaN * 0.0` in step 1;
+    2) skipped step 1 must not advance effective step count so step 2 still uses beta2t=0.0."""
+    torch.manual_seed(19)
+    init_weight = torch.randn(shape, dtype=dtype)
+    w_guarded = torch.nn.Parameter(init_weight.clone())
+    w_clean = torch.nn.Parameter(init_weight.clone())
+
+    opt_guarded = Adafactor([w_guarded], lr=0.05, weight_decay=0.01, relative_step=False, scale_parameter=False, warmup_init=False)
+    opt_clean = Adafactor([w_clean], lr=0.05, weight_decay=0.01, relative_step=False, scale_parameter=False, warmup_init=False)
+    patch_adafactor_fused(opt_guarded)
+    patch_adafactor_fused(opt_clean)
+    opt_guarded._h3_force_branchless_guard = True
+    opt_clean._h3_force_branchless_guard = True
+
+    # Step 1: non-finite gradient on uninitialized state (len(state) == 0).
+    bad_grad = torch.ones_like(w_guarded) * 0.25
+    bad_grad.reshape(-1)[0] = bad_value
+    w_guarded.grad = bad_grad
+    adafactor_step_param(opt_guarded, w_guarded, opt_guarded.param_groups[0])
+
+    assert nonfinite_grad_skip_count(opt_guarded) == 1
+    assert torch.isfinite(w_guarded).all()
+    assert torch.equal(w_guarded, init_weight)
+    assert int(opt_guarded.state[w_guarded]["_h3_step_device"].item()) == 0
+    if len(shape) == 2:
+        assert torch.count_nonzero(opt_guarded.state[w_guarded]["exp_avg_sq_row"]) == 0
+        assert torch.count_nonzero(opt_guarded.state[w_guarded]["exp_avg_sq_col"]) == 0
+    else:
+        assert torch.count_nonzero(opt_guarded.state[w_guarded]["exp_avg_sq"]) == 0
+
+    # Step 2 (first real finite step): must match a clean step-1 optimizer (beta2t == 0.0, no 1.32x bias).
+    good_grad = torch.linspace(0.1, 0.5, w_guarded.numel(), dtype=dtype).reshape(shape)
+    w_guarded.grad = good_grad.clone()
+    w_clean.grad = good_grad.clone()
+    torch.manual_seed(123)
+    adafactor_step_param(opt_guarded, w_guarded, opt_guarded.param_groups[0])
+    torch.manual_seed(123)
+    adafactor_step_param(opt_clean, w_clean, opt_clean.param_groups[0])
+
+    assert int(opt_guarded.state[w_guarded]["_h3_step_device"].item()) == 1
+    assert torch.equal(w_guarded, w_clean)
+    if len(shape) == 2:
+        assert torch.equal(opt_guarded.state[w_guarded]["exp_avg_sq_row"], opt_clean.state[w_clean]["exp_avg_sq_row"])
+        assert torch.equal(opt_guarded.state[w_guarded]["exp_avg_sq_col"], opt_clean.state[w_clean]["exp_avg_sq_col"])
+    else:
+        assert torch.equal(opt_guarded.state[w_guarded]["exp_avg_sq"], opt_clean.state[w_clean]["exp_avg_sq"])
+
+
 def test_fused_backward_hook_skips_nonfinite_grad_and_clears_grad() -> None:
     accelerator = Accelerator(cpu=True)
     param_ok = torch.nn.Parameter(torch.tensor([1.0, 2.0], dtype=torch.float32))

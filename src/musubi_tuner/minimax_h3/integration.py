@@ -1227,7 +1227,7 @@ class _NativeGenerator:
             base_kwargs["null_guidance"] = H3NullGuidance(
                 scale=self.null_guidance_scale,
                 null_text_hidden=self._null_conditioning[H3_TEXT_HIDDEN_KEY],
-                null_token_tags=self._null_conditioning[H3_TEXT_TOKEN_TAGS_KEY],
+                null_token_tags=self._null_conditioning.get(H3_TEXT_TOKEN_TAGS_KEY),
                 # The adapters are runtime LoRA modules: multiplier 0 is the
                 # frozen checkpoint, None restores the configured multipliers.
                 set_adapter=lambda on, nets=networks: self._set_lora_multiplier(nets, None if on else 0.0),
