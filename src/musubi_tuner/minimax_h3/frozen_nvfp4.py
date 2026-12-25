@@ -42,7 +42,7 @@ def _decode_weight_reference(payload, rows, width, dtype):
     if not payload.is_contiguous():
         payload = payload.contiguous()
     header = payload[:4]
-    if header.storage_offset() % 4:
+    if torch.compiler.is_compiling() or header.storage_offset() % 4:
         header = header.clone()
     global_scale = header.view(torch.float32).reshape(())
     packed = payload[4 : 4 + packed_bytes].view(rows, width // 2)

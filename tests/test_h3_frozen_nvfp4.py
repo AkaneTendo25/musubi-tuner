@@ -250,3 +250,109 @@ def test_frozen_nvfp4_decoder_handles_offset_and_strided_payload():
     for view in (offset, strided):
         view.copy_(payload)
         assert torch.equal(decode_weight(view, 7, 32, torch.bfloat16), expected)
+
+
+def test_frozen_linear_fullgraph_compile_fwd_and_bwd():
+    torch.manual_seed(17)
+    ref_linear = nn.Linear(32, 8, bias=True, dtype=torch.bfloat16)
+    compiled_linear = nn.Linear(32, 8, bias=True, dtype=torch.bfloat16)
+    compiled_linear.load_state_dict(ref_linear.state_dict())
+
+    payload = pack_weight(ref_linear.weight.detach())
+    prepare_linear(ref_linear, payload.clone())
+    prepare_linear(compiled_linear, payload.clone())
+
+    x_ref = torch.randn(2, 32, dtype=torch.bfloat16, requires_grad=True)
+    x_cmp = x_ref.detach().clone().requires_grad_(True)
+
+    y_ref = ref_linear(x_ref)
+    y_ref.sum().backward()
+
+    compiled = torch.compile(compiled_linear, fullgraph=True, backend="aot_eager")
+    y_cmp = compiled(x_cmp)
+    y_cmp.sum().backward()
+
+    assert torch.equal(y_cmp, y_ref)
+    assert torch.equal(x_cmp.grad, x_ref.grad)
+    assert torch.equal(compiled_linear.bias.grad, ref_linear.bias.grad)
+
+
+def test_frozen_nvfp4_compile_routes_to_custom_op_not_python_reference(monkeypatch):
+    from musubi_tuner.minimax_h3 import frozen_nvfp4_triton, perf_telemetry
+
+    weight = torch.randn(4, 32, dtype=torch.bfloat16)
+    payload = pack_weight(weight)
+    expected = decode_weight(payload, 4, 32, torch.bfloat16)
+
+    # Simulate a trace-eligible CUDA payload so Dynamo routes through custom_op
+    # instead of silently falling back to the Python reference decoder.
+    monkeypatch.setattr(frozen_nvfp4_triton, "_can_decode_static", lambda p, r, w, d: True)
+    seen_graph_ops: list[str] = []
+
+    def _capture_backend(gm, example_inputs):
+        seen_graph_ops.extend(str(node.target) for node in gm.graph.nodes if node.op == "call_function")
+        return gm.forward
+
+    def _forbid_reference(*_args):
+        raise AssertionError("compiled path must route to h3_frozen_nvfp4::decode custom_op, not reference")
+
+    def _fn(p):
+        assert frozen_nvfp4_triton.can_decode(p, 4, 32, torch.bfloat16) is False
+        return frozen_nvfp4_triton.decode_or_reference(p, 4, 32, torch.bfloat16, _forbid_reference)
+
+    # At runtime on CPU (inside custom_op), _can_decode_static is restored/False for real
+    # launch or falls back cleanly via _decode_weight_reference; test both the graph route
+    # and the custom_op fallback safety by mocking _launch_decode_triton for the aligned path.
+    launched = {"count": 0}
+
+    def _fake_launch(p, r, w, d):
+        launched["count"] += 1
+        return expected
+
+    monkeypatch.setattr(frozen_nvfp4_triton, "_launch_decode_triton", _fake_launch)
+    perf_telemetry.reset_fallback_counts()
+
+    compiled = torch.compile(_fn, fullgraph=True, backend=_capture_backend)
+    out = compiled(payload)
+    assert torch.equal(out, expected)
+    assert any("h3_frozen_nvfp4.decode" in op for op in seen_graph_ops), seen_graph_ops
+    assert launched["count"] == (1 if payload.data_ptr() % 16 == 0 else 0)
+
+    # Unaligned runtime view inside custom_op must safely fall back to reference + record telemetry.
+    offset = torch.empty(payload.numel() + 1, dtype=torch.uint8)[1:]
+    offset.copy_(payload)
+    if offset.data_ptr() % 16 != 0:
+        perf_telemetry.reset_fallback_counts()
+        out_unaligned = compiled(offset)
+        assert torch.equal(out_unaligned, expected)
+        counts = perf_telemetry.get_fallback_counts()
+        assert any(op == "frozen_nvfp4_decode" for op, _reason in counts)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_frozen_linear_cuda_fullgraph_compile_uses_triton():
+    pytest.importorskip("triton")
+    from musubi_tuner.minimax_h3 import perf_telemetry
+
+    torch.manual_seed(19)
+    lin = nn.Linear(32, 8, bias=True, device="cuda", dtype=torch.bfloat16)
+    ref = nn.Linear(32, 8, bias=True, device="cuda", dtype=torch.bfloat16)
+    ref.load_state_dict(lin.state_dict())
+    payload = pack_weight(lin.weight.detach())
+    prepare_linear(lin, payload.clone())
+    prepare_linear(ref, payload.clone())
+
+    x_ref = torch.randn(2, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x_cmp = x_ref.detach().clone().requires_grad_(True)
+
+    y_ref = ref(x_ref)
+    y_ref.sum().backward()
+
+    perf_telemetry.reset_fallback_counts()
+    compiled = torch.compile(lin, fullgraph=True, backend="aot_eager")
+    y_cmp = compiled(x_cmp)
+    y_cmp.sum().backward()
+
+    assert torch.equal(y_cmp, y_ref)
+    assert torch.equal(x_cmp.grad, x_ref.grad)
+    assert perf_telemetry.get_fallback_counts() == {}

@@ -49,11 +49,11 @@ if triton is not None:
         tl.store(output + index, value, mask=mask)
 
 
-def can_decode(payload, rows, width, dtype):
-    """Guard the supported aligned CUDA layout; unsupported cases use reference."""
+def _can_decode_static(payload, rows, width, dtype) -> bool:
+    """Trace-safe layout/device/shape checks (excludes runtime data_ptr alignment)."""
     if triton is None or not isinstance(payload, torch.Tensor):
         return False
-    if (
+    return not (
         payload.device.type != "cuda"
         or payload.dtype != torch.uint8
         or payload.ndim != 1
@@ -67,31 +67,67 @@ def can_decode(payload, rows, width, dtype):
         or rows * width > (1 << 31) - 1024
         or dtype not in (torch.float32, torch.float16, torch.bfloat16)
         or payload.numel() != 4 + rows * width // 2 + rows * width // 16
-    ):
+    )
+
+
+def _launch_decode_triton(payload: torch.Tensor, rows: int, width: int, dtype: torch.dtype) -> torch.Tensor:
+    result = torch.empty((rows, width), device=payload.device, dtype=dtype)
+    n = rows * width
+    with torch.cuda.device(payload.device):
+        _decode_kernel[(triton.cdiv(n, 1024),)](payload, result, n, n // 2, 1024, num_warps=4, enable_fp_fusion=False)
+    return result
+
+
+@torch.library.custom_op("h3_frozen_nvfp4::decode", mutates_args=())
+def _decode_custom_op(payload: torch.Tensor, rows: int, width: int, dtype: torch.dtype) -> torch.Tensor:
+    if _can_decode_static(payload, rows, width, dtype) and payload.data_ptr() % 16 == 0:
+        return _launch_decode_triton(payload, rows, width, dtype)
+    if triton is None:
+        reason = "no_triton"
+        unexpected = payload.device.type == "cuda"
+    elif payload.device.type != "cuda":
+        reason = "non_cuda"
+        unexpected = False
+    else:
+        reason = "layout_or_alignment"
+        unexpected = True
+    record_fallback("frozen_nvfp4_decode", reason, unexpected=unexpected)
+    from musubi_tuner.minimax_h3.frozen_nvfp4 import _decode_weight_reference
+
+    return _decode_weight_reference(payload, rows, width, dtype)
+
+
+@_decode_custom_op.register_fake
+def _decode_custom_op_fake(payload: torch.Tensor, rows: int, width: int, dtype: torch.dtype) -> torch.Tensor:
+    return payload.new_empty((rows, width), dtype=dtype)
+
+
+def can_decode(payload, rows, width, dtype):
+    """Guard the supported aligned CUDA layout; unsupported cases use reference."""
+    if not _can_decode_static(payload, rows, width, dtype):
         return False
-    # data_ptr() is intentionally outside a Dynamo trace.  Until a trace-safe
-    # integration is reviewed, keep compiled calls on the original decoder.
+    # Runtime alignment (data_ptr % 16) cannot be proven during Dynamo tracing;
+    # decode_or_reference dispatches via _decode_custom_op to check it eagerly.
     if torch.compiler.is_compiling():
         return False
     return payload.data_ptr() % 16 == 0
 
 
 def decode_or_reference(payload, rows, width, dtype, reference):
-    if not can_decode(payload, rows, width, dtype):
-        if not torch.compiler.is_compiling():
-            if triton is None:
-                reason = "no_triton"
-                unexpected = isinstance(payload, torch.Tensor) and payload.device.type == "cuda"
-            elif not isinstance(payload, torch.Tensor) or payload.device.type != "cuda":
-                reason = "non_cuda"
-                unexpected = False
-            else:
-                reason = "layout_or_alignment"
-                unexpected = True
-            record_fallback("frozen_nvfp4_decode", reason, unexpected=unexpected)
+    if torch.compiler.is_compiling():
+        if _can_decode_static(payload, rows, width, dtype):
+            return _decode_custom_op(payload, rows, width, dtype)
         return reference(payload, rows, width, dtype)
-    result = torch.empty((rows, width), device=payload.device, dtype=dtype)
-    n = rows * width
-    with torch.cuda.device(payload.device):
-        _decode_kernel[(triton.cdiv(n, 1024),)](payload, result, n, n // 2, 1024, num_warps=4, enable_fp_fusion=False)
-    return result
+    if not can_decode(payload, rows, width, dtype):
+        if triton is None:
+            reason = "no_triton"
+            unexpected = isinstance(payload, torch.Tensor) and payload.device.type == "cuda"
+        elif not isinstance(payload, torch.Tensor) or payload.device.type != "cuda":
+            reason = "non_cuda"
+            unexpected = False
+        else:
+            reason = "layout_or_alignment"
+            unexpected = True
+        record_fallback("frozen_nvfp4_decode", reason, unexpected=unexpected)
+        return reference(payload, rows, width, dtype)
+    return _launch_decode_triton(payload, rows, width, dtype)
