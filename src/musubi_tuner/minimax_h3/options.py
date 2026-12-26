@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import struct
 from collections.abc import Sequence
 
 from musubi_tuner.minimax_h3.architecture import CANVAS_MULTIPLE
@@ -80,7 +81,10 @@ def parse_reamplify_schedule(value: str | None) -> tuple[float, ...] | str | Non
         schedule = tuple(float(item.strip()) for item in str(value).split(","))
     except ValueError as error:
         raise ValueError("--h3_reamplify_scale requires comma-separated finite factors greater than 1") from error
-    if not schedule or any(not math.isfinite(item) or item <= 1.0 or item > _FLOAT32_MAX for item in schedule):
+    if not schedule or any(
+        not math.isfinite(item) or item <= 1.0 or item > _FLOAT32_MAX or struct.unpack("<f", struct.pack("<f", item))[0] <= 1.0
+        for item in schedule
+    ):
         raise ValueError("--h3_reamplify_scale factors must be finite in FP32 and greater than 1")
     return schedule
 

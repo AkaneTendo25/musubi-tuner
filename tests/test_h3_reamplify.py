@@ -148,8 +148,11 @@ def test_schedule_and_fp32_binned_target():
         resolve_reamplify_schedule({0: 1e-320}, 1)
     with pytest.raises(ValueError, match="greater than 1"):
         parse_reamplify_schedule("1,2")
+    with pytest.raises(ValueError, match="greater than 1"):
+        parse_reamplify_schedule("1.00000001")
     with pytest.raises(ValueError, match="finite in FP32"):
         parse_reamplify_schedule("1e100")
+    assert parse_reamplify_schedule("1.0000001") == (1.0000001,)
 
     # BF16 rounds 257 to 256. Subtracting before widening would erase the field.
     stock = torch.tensor([[[[0.0]]], [[[0.0]]]], dtype=torch.bfloat16)
