@@ -1283,7 +1283,7 @@
 							<FormToggle fieldPath="training.reset_optimizer_params" checked={t.reset_optimizer_params ?? false} onchange={(e) => update('reset_optimizer_params', e.target.checked)} tooltip="Reset lr/weight_decay to CLI values on resume" />
 						</div>
 						<FormField fieldPath="training.wandb_run_name" value={t.wandb_run_name || ''} oninput={(e) => update('wandb_run_name', e.target.value)} disabled={t.log_with !== 'wandb'} placeholder="Auto" tooltip="Weights & Biases run name" />
-						<FormField fieldPath="training.wandb_api_key" value={t.wandb_api_key || ''} oninput={(e) => update('wandb_api_key', e.target.value)} disabled={t.log_with !== 'wandb'} placeholder="Optional" tooltip="W&B API key (or set WANDB_API_KEY env)" />
+						<p class="text-xs" style="color: var(--text-muted);">To authenticate with W&amp;B, set <code>WANDB_API_KEY</code> or run <code>wandb login</code>.</p>
 						<div class="grid grid-cols-2 gap-2">
 							<FormField fieldPath="training.log_prefix" value={t.log_prefix || ''} oninput={(e) => update('log_prefix', e.target.value)} placeholder="None" tooltip="Prefix for log metrics" />
 							<FormField fieldPath="training.log_tracker_name" value={t.log_tracker_name || ''} oninput={(e) => update('log_tracker_name', e.target.value)} placeholder="Auto" tooltip="Custom tracker/project name" />
@@ -1516,7 +1516,7 @@
 							<FormField fieldPath="training.huggingface_repo_visibility" value={t.huggingface_repo_visibility || ''} oninput={(e) => update('huggingface_repo_visibility', e.target.value)} placeholder="private" tooltip="Repo visibility (public/private)" />
 						</div>
 						<FormField fieldPath="training.huggingface_path_in_repo" value={t.huggingface_path_in_repo || ''} oninput={(e) => update('huggingface_path_in_repo', e.target.value)} placeholder="/" tooltip="Upload path within repo" />
-						<FormField fieldPath="training.huggingface_token" value={t.huggingface_token || ''} oninput={(e) => update('huggingface_token', e.target.value)} placeholder="hf_..." tooltip="HuggingFace API token (or set HF_TOKEN env)" />
+						<p class="text-xs" style="color: var(--text-muted);">To authenticate with Hugging Face, set <code>HF_TOKEN</code> or run <code>hf auth login</code>.</p>
 						<div class="grid grid-cols-3 gap-x-4 gap-y-1">
 							<FormToggle fieldPath="training.save_state_to_huggingface" checked={t.save_state_to_huggingface ?? false} onchange={(e) => update('save_state_to_huggingface', e.target.checked)} tooltip="Also upload saved training state" />
 							<FormToggle fieldPath="training.resume_from_huggingface" checked={t.resume_from_huggingface ?? false} onchange={(e) => update('resume_from_huggingface', e.target.checked)} tooltip="Resume training from HuggingFace" />

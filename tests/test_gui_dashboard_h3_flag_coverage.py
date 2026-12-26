@@ -19,6 +19,7 @@ from musubi_tuner.gui_dashboard.project_schema import ProjectConfig
 from musubi_tuner.gui_dashboard.validation import (
     validate_cache_latents_config,
     validate_cache_text_config,
+    validate_full_finetune_config,
     validate_training_config,
 )
 from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer, create_parser
@@ -526,6 +527,12 @@ def _assert_route(route, fields, section, flags=()):
     assert (fields - controls) | (set(flags) - switches) == set()
 
 
+def test_training_external_auth_instructions():
+    page = (Path(__file__).parents[1] / "src/musubi_tuner/gui_dashboard/frontend/src/routes" / TRAIN).read_text(encoding="utf8")
+    assert "wandb_api_key" not in page and "huggingface_token" not in page
+    assert all(text in page for text in ("WANDB_API_KEY", "wandb login", "HF_TOKEN", "hf auth login"))
+
+
 def test_training_routes():
     config = ProjectConfig()
     adapter = {a.dest for a in create_parser()._actions if a.help != argparse.SUPPRESS and a.dest.startswith("h3_")}
@@ -625,6 +632,49 @@ def test_inference_overrides(tmp_path, pixels, expected, mult, values):
     args = _parsed(config, build_inference_cmd, inference_parser)
     assert args.h3_text_visual_max_pixels == expected
     assert args.lora_weight == [Path("one adapter"), Path("two")] and args.lora_multiplier == values
+
+
+@pytest.mark.parametrize(("multiplier", "expected"), [([0.8, 0.5], "0.8"), ([0.0], "0.0"), ([], "1.0"), (0.25, "0.25")])
+def test_ltx2_multiplier_after_h3_switch(tmp_path, monkeypatch, multiplier, expected):
+    monkeypatch.setattr("musubi_tuner.gui_dashboard.command_builder._find_script", lambda name: name)
+    config = _config(tmp_path)
+    config.inference.lora_weight = "one.pt two.pt"
+    config.inference.lora_multiplier = multiplier
+    config.inference.model_type = "ltx2"
+    cmd = build_inference_cmd(config)
+    assert cmd[cmd.index("--lora_multiplier") + 1] == expected
+    assert config.inference.lora_multiplier == multiplier
+
+
+@pytest.mark.parametrize(
+    ("field", "validate", "extra"),
+    [
+        ("caching.cache_latents_extra_args", validate_cache_latents_config, "--huggingface_t=test-sentinel"),
+        ("caching.cache_text_extra_args", validate_cache_text_config, '"--hf_token" test-sentinel'),
+        ("training.extra_args", validate_training_config, "--wandb_a test-sentinel"),
+        ("full_finetune.extra_args", validate_full_finetune_config, "--huggingface_token test-sentinel"),
+    ],
+)
+def test_credential_preflight(tmp_path, field, validate, extra):
+    config = _config(tmp_path)
+    config.training.model_type = "ltx2"
+    section, name = field.split(".")
+    setattr(getattr(config, section), name, extra)
+    report = validate(config)
+    assert any("external authentication" in message for message in report["field_errors"][field])
+    assert "test-sentinel" not in str(report)
+
+
+@pytest.mark.parametrize("extra", ['--task "unclosed', "--h3_text_visual_max_pixels notanint"])
+def test_invalid_cache_overrides_do_not_block_consumers(tmp_path, extra):
+    config = _config(tmp_path)
+    config.caching.h3_text_visual_max_pixels = 4096
+    config.caching.cache_text_extra_args = extra
+    config.inference.h3_model = "model"
+    config.inference.prompt = "test"
+    assert "caching.cache_text_extra_args" in validate_cache_text_config(config)["field_errors"]
+    assert _parsed(config, build_inference_cmd, inference_parser).h3_text_visual_max_pixels == 4096
+    assert _parsed(config, build_training_cmd, create_parser).h3_text_visual_max_pixels == 4096
 
 
 def test_cache_inherited_options_and_identity(tmp_path):

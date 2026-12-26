@@ -475,7 +475,7 @@
 								<FormField type="number" label={adapter.name ? (index + 1) + '. ' + adapter.name : 'LoRA multiplier'} value={adapter.multiplier} oninput={(e) => update('lora_multiplier', editMultiplier(adapters, index, e.target.value))} step="any" />
 							{/each}
 						{:else}
-							<FormField type="number" fieldPath="inference.lora_multiplier" value={s.lora_multiplier ?? 1.0} oninput={(e) => update('lora_multiplier', Number(e.target.value))} step="0.1" min={0} tooltip="LoRA weight multiplier" />
+							<FormField type="number" fieldPath="inference.lora_multiplier" value={adapters[0].multiplier} oninput={(e) => update('lora_multiplier', Number(e.target.value))} step="0.1" min={0} tooltip="LoRA weight multiplier" />
 						{/if}
 						{#if $advancedMode}
 							<FormField fieldPath="inference.include_patterns" value={s.include_patterns || ''} oninput={(e) => update('include_patterns', e.target.value)} placeholder="Comma or space separated" tooltip="Optional module include filters for LoRA" />

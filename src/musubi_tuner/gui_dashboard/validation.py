@@ -94,6 +94,15 @@ def _split_cli_args(raw: str | None) -> list[str]:
         return []
 
 
+def _validate_extra_args(raw: str, field: str, errors: list[dict[str, Any]]) -> None:
+    from musubi_tuner.gui_dashboard.command_builder import _split_cli_args as split_command_args
+
+    try:
+        split_command_args(raw)
+    except ValueError as exc:
+        errors.append(_make_issue("error", field, str(exc), page=field.partition(".")[0]))
+
+
 def _normalized_cli_args(raw: str | None) -> list[str]:
     """Match the command builder's removal of one shell-quoting layer."""
     return [
@@ -216,6 +225,7 @@ def _h3_cache_route_extra_args(raw: str | None, defaults: argparse.Namespace, *,
         parser.add_argument("--reference_image_size_mode", choices=("short_edge", "target_area"))
         parser.add_argument("--reference_image_max_pixels", type=int)
     if route == "cache":
+        parser.add_argument("--h3_text_visual_max_pixels", type=int)
         parser.add_argument("--h3_keyframe_visuals")
         parser.add_argument("--teacher_conditions", choices=("first,last", "ref", "subject_ref"))
         parser.add_argument("--h3_dop_trigger")
@@ -1217,6 +1227,8 @@ def validate_training_config(config: ProjectConfig) -> dict[str, Any]:
     t = config.training
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    if t.model_type != "minimax_h3":
+        _validate_extra_args(t.extra_args, "training.extra_args", errors)
     if t.max_data_loader_n_workers is not None and t.max_data_loader_n_workers < 0:
         errors.append(
             _make_issue(
@@ -4852,6 +4864,7 @@ def validate_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
     t = config.full_finetune
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    _validate_extra_args(t.extra_args, "full_finetune.extra_args", errors)
     effective_gemma_safetensors = _effective_gemma_safetensors(t.gemma_safetensors, config.default_gemma_safetensors, t.gemma_root)
 
     if not _has_full_finetune_checkpoint(config):
@@ -5544,6 +5557,7 @@ def validate_cache_latents_config(config: ProjectConfig) -> dict[str, Any]:
     c = config.caching
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    _validate_extra_args(c.cache_latents_extra_args, "caching.cache_latents_extra_args", errors)
     if c.model_type == "minimax_h3":
         _validate_h3_cache_shards(c, errors)
         effective, route_error = _h3_cache_route_settings(c, route="latent")
@@ -5678,6 +5692,7 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
     c = config.caching
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    _validate_extra_args(c.cache_text_extra_args, "caching.cache_text_extra_args", errors)
     if c.model_type == "minimax_h3":
         _validate_h3_cache_shards(c, errors)
         effective, route_error = _h3_cache_route_settings(c)

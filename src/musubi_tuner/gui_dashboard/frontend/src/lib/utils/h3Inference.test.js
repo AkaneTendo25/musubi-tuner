@@ -8,6 +8,13 @@ test('legacy scalar applies only to the first quoted adapter', () => {
 	assert.deepEqual(editMultiplier(rows, 1, '0.25'), [0, 0.25, 1]);
 });
 
+test('non-breaking spaces stay inside unquoted adapter paths', () => {
+	assert.deepEqual(adapterRows('my\u00a0adapter.pt\tsecond.pt', [0, 0.5]), [
+		{ name: 'my\u00a0adapter.pt', multiplier: 0 },
+		{ name: 'second.pt', multiplier: 0.5 }
+	]);
+});
+
 test('array edits preserve positions and single adapter edits return a scalar', () => {
 	const rows = adapterRows('a b c', [0.2, 0]);
 	assert.deepEqual(editMultiplier(rows, 2, '-1'), [0.2, 0, -1]);

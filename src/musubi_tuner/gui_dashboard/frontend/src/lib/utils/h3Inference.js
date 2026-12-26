@@ -1,6 +1,6 @@
 // Mirror the builder's non-POSIX shlex tokens, including quoted Windows paths.
 export function adapterRows(weights, multipliers) {
-	const paths = weights?.match(/"[^"]*"|'[^']*'|[^\s]+/g) ?? [];
+	const paths = weights?.match(/"[^"]*"|'[^']*'|[^ \t\r\n]+/g) ?? [];
 	const values = Array.isArray(multipliers) ? multipliers : [multipliers];
 	return (paths.length ? paths : ['']).map((path, index) => ({
 		name: path.replace(/^(["'])(.*)\1$/, '$2').split(/[\\/]/).pop(),

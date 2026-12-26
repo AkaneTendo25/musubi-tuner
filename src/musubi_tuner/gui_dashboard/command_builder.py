@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
 import hashlib
 import shlex
@@ -338,10 +339,16 @@ def _h3_cache_identity(c, *, building_cache=False):
 
     # Cache commands append their own trailing overrides. Other workflows
     # inherit those overrides only when they refer to the shared dataset.
-    cache = effective_h3_text_cache(c, apply_overrides=not building_cache)
-    if cache._h3_gui_external_dataset:
-        return effective_h3_text_cache(c, apply_overrides=False)
-    return cache
+    if not building_cache:
+        try:
+            cache = effective_h3_text_cache(c, apply_overrides=True)
+        except (ValueError, argparse.ArgumentError):
+            # Invalid overrides belong to the cache page, not its consumers.
+            pass
+        else:
+            if not cache._h3_gui_external_dataset:
+                return cache
+    return effective_h3_text_cache(c, apply_overrides=False)
 
 
 def _h3_cache_common_args(cmd: list[str], section) -> None:
@@ -1862,7 +1869,10 @@ def build_inference_cmd(config: ProjectConfig) -> list[str]:
     # LoRA
     if s.lora_weight:
         cmd += ["--lora_weight"] + _split_cli_args(s.lora_weight)
-        cmd += ["--lora_multiplier", str(s.lora_multiplier)]
+        multiplier = s.lora_multiplier
+        if isinstance(multiplier, list):
+            multiplier = multiplier[0] if multiplier else 1.0
+        cmd += ["--lora_multiplier", str(multiplier)]
     if s.include_patterns:
         cmd += ["--include_patterns"] + _split_cli_args(s.include_patterns)
     if s.exclude_patterns:
