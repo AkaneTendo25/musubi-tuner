@@ -491,6 +491,14 @@
 				{#if caching.model_type !== 'minimax_h3'}<FormToggle fieldPath="caching.cache_distributed" checked={caching.cache_distributed ?? false} onchange={(e) => updateCaching('cache_distributed', e.target.checked)} tooltip="Shard caching work across multiple processes (opt-in multi-process cache sharding)." />{/if}
 				<FormToggle fieldPath="caching.cpu_staged_checkpoint_loading" checked={caching.cpu_staged_checkpoint_loading ?? false} onchange={(e) => updateCaching('cpu_staged_checkpoint_loading', e.target.checked)} tooltip="Stage checkpoint tensors through CPU before moving them to the selected device." />
 				{#if caching.model_type === 'minimax_h3'}
+					<FormField label="Faster check samples" type="number" fieldPath="caching.faster_check_samples" value={caching.faster_check_samples ?? 8} oninput={(e) => updateCaching('faster_check_samples', Number(e.target.value))} min={0} disabled={!caching.faster_check} />
+					<FormToggle label="Disable cuDNN" fieldPath="caching.disable_cudnn_backend" checked={caching.disable_cudnn_backend ?? false} onchange={(e) => updateCaching('disable_cudnn_backend', e.target.checked)} />
+					<FormSelect label="Latent debug mode" fieldPath="caching.debug_mode" value={caching.debug_mode ?? ''} onchange={(e) => updateCaching('debug_mode', e.target.value || null)} options={[{value:'', label:'None'}, 'image', 'console', 'video']} />
+					{#if caching.debug_mode === 'console'}
+						<FormField label="Console width" type="number" fieldPath="caching.console_width" value={caching.console_width ?? 80} oninput={(e) => updateCaching('console_width', Number(e.target.value))} min={1} />
+						<FormField label="Console background" fieldPath="caching.console_back" value={caching.console_back ?? ''} oninput={(e) => updateCaching('console_back', e.target.value.trim() ? e.target.value : null)} placeholder="Default" />
+						<FormField label="Console image count" type="number" fieldPath="caching.console_num_images" value={caching.console_num_images ?? ''} oninput={(e) => updateCaching('console_num_images', e.target.value === '' ? null : Number(e.target.value))} min={1} placeholder="Default" />
+					{/if}
 					<FormField type="number" label="Cache shards" fieldPath="caching.h3_num_shards" value={caching.h3_num_shards ?? 1} oninput={(e) => updateCaching('h3_num_shards', Number(e.target.value))} min={1} tooltip="Total number of deterministic H3 cache shards. Run each shard index separately for both latent and text caches." />
 					<FormField type="number" label="Shard index" fieldPath="caching.h3_shard_index" value={caching.h3_shard_index ?? 0} oninput={(e) => updateCaching('h3_shard_index', Number(e.target.value))} min={0} max={Math.max(0, (caching.h3_num_shards ?? 1) - 1)} disabled={(caching.h3_num_shards ?? 1) <= 1} tooltip="Zero-based H3 cache shard index." />
 				{/if}
@@ -679,7 +687,10 @@
 							{#if caching.model_type === 'minimax_h3'}
 								<div class="grid grid-cols-2 gap-2">
 									<FormField type="number" fieldPath="caching.h3_max_caption_tokens" value={caching.h3_max_caption_tokens ?? 0} oninput={(e) => updateCaching('h3_max_caption_tokens', Number(e.target.value))} min={0} tooltip="Maximum caption tokens; 0 keeps the complete caption." />
-									<FormField fieldPath="caching.h3_keyframe_visuals" value={caching.h3_keyframe_visuals || ''} oninput={(e) => updateCaching('h3_keyframe_visuals', e.target.value)} placeholder="first,last or frame indices" tooltip="Target frames shown to Qwen3-VL as visual spans." />
+									<FormField fieldPath="caching.h3_keyframe_visuals" disabled={(caching.h3_task ?? 't2va') !== 't2va' && !caching.h3_keyframe_visuals} value={caching.h3_keyframe_visuals || ''} oninput={(e) => updateCaching('h3_keyframe_visuals', e.target.value)} placeholder="first,last or frame indices" tooltip="Target frames shown to Qwen3-VL as visual spans." />
+									{#if (caching.h3_task ?? 't2va') !== 't2va'}
+										<p class="text-xs" style="color: var(--text-muted);">Keyframe visuals require T2VA. Clear any saved frames before caching another task.</p>
+									{/if}
 									<FormField type="number" fieldPath="caching.h3_reference_video_fps" value={caching.h3_reference_video_fps ?? 0} oninput={(e) => updateH3ReferenceVideoSizing('fps', Number(e.target.value))} min={0} step="0.1" tooltip="Reference-video sampling FPS; shared with latent caching, training and inference." />
 									<FormToggle fieldPath="caching.h3_qwen_control_dropout" checked={caching.h3_qwen_control_dropout ?? false} onchange={(e) => updateCaching('h3_qwen_control_dropout', e.target.checked)} tooltip="Also cache control-free Qwen conditioning for per-step control dropout." />
 								</div>

@@ -4,11 +4,15 @@
 	import FormToggle from '$lib/components/FormToggle.svelte';
 	import FormGroup from '$lib/components/FormGroup.svelte';
 	import PathInput from '$lib/components/PathInput.svelte';
+	import { processValidation } from '$lib/stores/processes.js';
 	import { projectConfig, updateSection } from '$lib/stores/project.js';
 
 	let t = $derived($projectConfig?.h3_full_finetune || {});
 	function update(key, value) { updateSection('h3_full_finetune', key, value); }
 	function optionalNumber(value) { return value === '' ? null : Number(value); }
+	function fieldError(path) {
+		return $processValidation.full_finetune?.field_errors?.[path]?.[0] || '';
+	}
 </script>
 
 <div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -69,6 +73,28 @@
 			</div>
 		</div>
 	</FormGroup>
+	<FormGroup title="Dense FFT Memory &amp; Kernel Optimizations">
+		<div class="space-y-2 pt-2">
+			<FormField label="Linear cache blocks" type="number" fieldPath="h3_full_finetune.h3_linear_cache_blocks" value={t.h3_linear_cache_blocks ?? 0} oninput={(e) => update('h3_linear_cache_blocks', Number(e.target.value))} error={fieldError('h3_full_finetune.h3_linear_cache_blocks')} min={0} max={50} />
+			<FormSelect label="Cached projections" fieldPath="h3_full_finetune.h3_linear_cache_mode" value={t.h3_linear_cache_mode ?? 'ffn_out'} onchange={(e) => update('h3_linear_cache_mode', e.target.value)} error={fieldError('h3_full_finetune.h3_linear_cache_mode')} options={['out_fc2', 'fc1', 'ffn_out', 'all']} />
+			<FormField label="Cache RAM limit (GiB)" type="number" fieldPath="h3_full_finetune.h3_linear_cache_max_ram_gib" value={t.h3_linear_cache_max_ram_gib ?? 0} oninput={(e) => update('h3_linear_cache_max_ram_gib', Number(e.target.value))} error={fieldError('h3_full_finetune.h3_linear_cache_max_ram_gib')} min={0} step="0.5" />
+			<p class="text-xs" style="color: var(--text-muted);">A positive RAM limit requires at least one cached block. MXFP8 requires fc1. Linear caching excludes Quartet-II, CPU offload, fullgraph and chunked SwiGLU.</p>
+			<FormToggle label="BF16 TMA weight gradients" fieldPath="h3_full_finetune.h3_bf16_tma_dw" checked={t.h3_bf16_tma_dw ?? false} onchange={(e) => update('h3_bf16_tma_dw', e.target.checked)} error={fieldError('h3_full_finetune.h3_bf16_tma_dw')} />
+			<p class="text-xs" style="color: var(--text-muted);">Requires SM120 CUDA and Triton TensorDescriptor.from_tensor. Set checkpoint_keep to none or attention. Disable fullgraph when compiling.</p>
+		</div>
+	</FormGroup>
+	<FormGroup title="Parameter Freezing (Advanced)" collapsed={true}>
+		<div class="space-y-2 pt-2">
+			<FormField label="Frozen blocks" fieldPath="h3_full_finetune.h3_freeze_blocks" value={t.h3_freeze_blocks ?? ''} oninput={(e) => update('h3_freeze_blocks', e.target.value)} error={fieldError('h3_full_finetune.h3_freeze_blocks')} placeholder="0-19,45" />
+			<label class="block text-xs">Frozen parameter patterns
+				<textarea class="w-full mt-1 p-2 rounded" rows="4" style="background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border);" value={t.h3_freeze_params ?? ''} oninput={(e) => update('h3_freeze_params', e.target.value)} placeholder="One regex per line"></textarea>
+			</label>
+			{#if fieldError('h3_full_finetune.h3_freeze_params')}
+				<div class="app-field-error">{fieldError('h3_full_finetune.h3_freeze_params')}</div>
+			{/if}
+			<p class="text-xs" style="color: var(--text-muted);">Leave both fields empty to train all parameters. Blank lines are ignored. Freezing is incompatible with Quartet-II.</p>
+		</div>
+	</FormGroup>
 	<FormGroup title="Output and resume">
 		<div class="space-y-2 pt-2">
 			<PathInput label="Output directory" fieldPath="h3_full_finetune.output_dir" value={t.output_dir || ''} oninput={(e) => update('output_dir', e.target.value)} />
@@ -80,6 +106,7 @@
 				<FormToggle label="Skip final save" fieldPath="h3_full_finetune.skip_final_save" checked={t.skip_final_save ?? false} onchange={(e) => update('skip_final_save', e.target.checked)} tooltip="Skip final checkpoint and state; periodic saves are unaffected." />
 				<FormToggle label="Save training state" fieldPath="h3_full_finetune.save_state" checked={t.save_state ?? false} onchange={(e) => update('save_state', e.target.checked)} />
 				<FormToggle label="Auto-resume" fieldPath="h3_full_finetune.autoresume" checked={t.autoresume ?? false} onchange={(e) => update('autoresume', e.target.checked)} />
+				<FormToggle label="Resume from Hugging Face" fieldPath="h3_full_finetune.resume_from_huggingface" checked={t.resume_from_huggingface ?? false} onchange={(e) => update('resume_from_huggingface', e.target.checked)} error={fieldError('h3_full_finetune.resume_from_huggingface')} />
 			</div>
 		</div>
 	</FormGroup>
@@ -101,6 +128,8 @@
 				<p class="mt-2 break-words"><strong>Conditioning:</strong> <code>--h3_reference_route --h3_reference_video_stride_rope --h3_max_caption_tokens --h3_text_visual_max_pixels --h3_target_noise_coupling --h3_loss_mask_normalization --h3_video_loss_weight --h3_audio_loss_weight --h3_mask_mode --h3_mask_audio --h3_mask_probability --h3_mask_min_fraction --h3_mask_max_fraction --h3_observed_modality --h3_image_timestep_sampling --h3_image_flow_shift --h3_shift_video --h3_shift_audio --h3_sigma_sqrt_max_weight --h3_caption_dropout_rate</code></p>
 				<p class="mt-2 break-words"><strong>Memory:</strong> <code>--h3_gradient_checkpointing_blocks --h3_gradient_checkpointing_swapped --gradient_checkpointing_cpu_offload --h3_gradient_checkpointing_cpu_offload_pin_memory --h3_reusable_activation_offload --h3_activation_offload_growth_mib --gradient_checkpointing_cpu_offload_dtype --h3_attention_cache_blocks</code></p>
 				<p class="mt-2 break-words"><strong>Preview and validation:</strong> <code>--h3_sample_keep_dit_resident --h3_profile_steps --h3_validation_field_probe --h3_validation_std --validation_seed --max_validation_items --validation_timestep_bins --validation_min_timestep --validation_max_timestep</code></p>
+				<p class="mt-2 break-words"><strong>Sampling and diagnostics:</strong> <code>--h3_train_sigma_bins --h3_log_step_telemetry --no_h3_nan_guard --h3_timestep_focus_min --h3_timestep_focus_max --h3_timestep_focus_probability --h3_batched_microbatch --h3_measured_variance_weighting --h3_measured_variance_weight_max</code></p>
+				<p class="mt-2 break-words"><strong>Fused operations:</strong> <code>--h3_fused_qk_norm_rope --no_h3_fused_qk_norm_rope --h3_fused_indexed_adaln --no_h3_fused_indexed_adaln --h3_fused_elementwise</code></p>
 				<p class="mt-2 break-words"><strong>Dense kernels and resume:</strong> <code>--h3_fused_swiglu --no_h3_fused_swiglu --h3_swiglu_chunk_rows --h3_compile_attention --compile --compile_mode --compile_dynamic --compile_fullgraph --compile_cache_size_limit --compile_auto_cache_size_limit --compile_fallback_to_eager --h3_attn_auto_dispatch --h3_attn_autotune --h3_varlen_padding --h3_adaln_rank --resume_as_new_shard</code></p>
 			</details>
 		</div>

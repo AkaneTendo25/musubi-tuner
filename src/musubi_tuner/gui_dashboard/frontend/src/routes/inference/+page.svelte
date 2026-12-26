@@ -1,4 +1,6 @@
 <script>
+	import { adapterRows, editMultiplier, pixelBudget } from '$lib/utils/h3Inference.js';
+	import FieldResetButton from '$lib/components/FieldResetButton.svelte';
 	import FormField from '$lib/components/FormField.svelte';
 	import FormSelect from '$lib/components/FormSelect.svelte';
 	import FormToggle from '$lib/components/FormToggle.svelte';
@@ -73,6 +75,14 @@
 	}
 
 	let s = $derived($projectConfig?.inference || {});
+	let adapters = $derived(adapterRows(s.lora_weight, s.lora_multiplier));
+
+	function updateSampler(sampler) {
+		update('h3_sampler', sampler || null);
+		if (sampler !== 'sde' && s.h3_sde_eta != null) update('h3_sde_eta', null);
+		if (sampler !== 'res_2s' && s.h3_res_c2 != null) update('h3_res_c2', null);
+	}
+
 	let textQuantInherit = $derived(s.h3_text_encoder_quantization_inherit ?? ((s.h3_text_encoder_quantization || 'none') === 'none'));
 	let textStreamInherit = $derived(s.h3_text_encoder_blocks_to_stream_inherit ?? ((s.h3_text_encoder_blocks_to_stream ?? 0) === 0));
 	let effectiveTextQuant = $derived(textQuantInherit ? ($projectConfig?.caching?.h3_text_encoder_quantization || 'none') : s.h3_text_encoder_quantization);
@@ -298,16 +308,17 @@
 								<FormSelect label="Text block streaming" value={textStreamInherit ? 'inherit' : 'override'} options={[{ value: 'inherit', label: 'Use Caching setting' }, { value: 'override', label: 'Set for inference' }]} onchange={(e) => update('h3_text_encoder_blocks_to_stream_inherit', e.target.value === 'inherit')} tooltip="Reuse the Caching setting or set a separate stream count for inference." />
 								<FormField label="Text blocks to stream" type="number" fieldPath="inference.h3_text_encoder_blocks_to_stream" value={s.h3_text_encoder_blocks_to_stream ?? 0} oninput={(e) => update('h3_text_encoder_blocks_to_stream', Number(e.target.value))} min={0} max={50} disabled={textStreamInherit} tooltip="Stream this many Qwen3-VL blocks from CPU during prompt encoding. 0 keeps them resident." />
 								<FormToggle label="NVFP4 scaled GEMM" fieldPath="inference.h3_nvfp4_scaled_mm" checked={Boolean(s.h3_nvfp4_scaled_mm || inheritedScaledMm)} onchange={(e) => update('h3_nvfp4_scaled_mm', e.target.checked)} disabled={!s.h3_nvfp4_scaled_mm && (inheritedScaledMm || effectiveTextQuant !== 'nvfp4_awq')} tooltip={inheritedScaledMm ? 'Enabled by the Caching setting; change it there.' : 'Use scaled NVFP4 matrix multiplication for a compatible NVFP4/AWQ text encoder.'} />
-								<FormField label="Visual max pixels" type="number" fieldPath="inference.h3_text_visual_max_pixels" value={s.h3_text_visual_max_pixels ?? 0} oninput={(e) => update('h3_text_visual_max_pixels', Number(e.target.value))} min={0} step={1024} tooltip="Cap pixels passed through Qwen3-VL visual conditioning. 0 uses the encoder default." />
+								<FormField label="Visual max pixels" type="number" fieldPath="inference.h3_text_visual_max_pixels" value={s.h3_text_visual_max_pixels ?? ''} oninput={(e) => update('h3_text_visual_max_pixels', pixelBudget(e.target.value))} min={0} step={1} placeholder="Inherit from caching" tooltip="Blank inherits the caching budget. Enter 0 for uncapped or a positive pixel limit." />
 							</div>
 							<div class="grid grid-cols-2 gap-2">
 								<FormToggle label="One-frame image" fieldPath="inference.h3_one_frame" checked={s.h3_one_frame ?? false} onchange={(e) => update('h3_one_frame', e.target.checked)} tooltip="Generate one image as a PNG. Three or more timed controls are experimental." />
 								<FormField type="number" fieldPath="inference.h3_duration" value={s.h3_duration ?? 5} oninput={(e) => update('h3_duration', Number(e.target.value || 5))} min={5} max={15} disabled={s.h3_one_frame || s.h3_frame_count != null} tooltip="Video duration in seconds (5-15), used when frame count is blank." />
-								<FormField label="Frame count" type="number" fieldPath="inference.h3_frame_count" value={s.h3_frame_count ?? ''} oninput={(e) => update('h3_frame_count', e.target.value === '' ? null : Number(e.target.value))} min={1} placeholder="From duration" disabled={s.h3_one_frame} tooltip="Optional explicit frame count: 1 or 5 plus a multiple of 17. Overrides duration." />
+								<FormField label="Frame count" type="number" fieldPath="inference.h3_frame_count" value={s.h3_one_frame ? 1 : s.h3_frame_count ?? ''} oninput={(e) => update('h3_frame_count', e.target.value === '' ? null : Number(e.target.value))} min={1} placeholder="From duration" disabled={s.h3_one_frame} tooltip="Optional explicit frame count: 1 or 5 plus a multiple of 17. Overrides duration." />
 										<FormSelect label="Conditioned image mode" fieldPath="inference.h3_image_mode" value={s.h3_image_mode || 'none'} options={['none', 'first', 'first_last']} onchange={(e) => update('h3_image_mode', e.target.value)} tooltip="Legacy image mode; use first or first and last frame controls. Cannot be combined with native one-frame mode." />
 									<FormField label="Image frame count" type="number" fieldPath="inference.h3_image_frame_count" value={s.h3_image_frame_count ?? 5} oninput={(e) => update('h3_image_frame_count', Number(e.target.value))} min={5} disabled={s.h3_image_mode === 'none'} tooltip="Must be 5 plus a multiple of 17." />
 									<FormField label="Select image frame" type="number" fieldPath="inference.h3_select_frame" value={s.h3_select_frame ?? 0} oninput={(e) => update('h3_select_frame', Number(e.target.value))} min={0} disabled={s.h3_image_mode === 'none'} tooltip="Zero-based generated frame to save." />
 								{#if s.h3_one_frame}
+									<p class="col-span-full text-xs" style="color: var(--text-muted);">One-frame mode sets frame_count=1. Use condition images or first/last images, never both. Supply one control index per condition image. Timed FL2VA controls cannot be combined with Ref2VA references. Non-default reference routes require image conditions. Remove keyframes and guides.</p>
 									<FormField label="Frame positions" fieldPath="inference.h3_one_frame_options" value={s.h3_one_frame_options || ''} oninput={(e) => update('h3_one_frame_options', e.target.value)} placeholder="target_index=24,control_index=0;48;96" tooltip="Positions in 24 fps pixel frames. Supply one control index per image, in list order." />
 									<label class="block text-xs">Condition images, one path per line
 										<textarea class="w-full mt-1 p-2 rounded" rows="3" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle);" value={s.h3_condition_images || ''} oninput={(e) => update('h3_condition_images', e.target.value)} placeholder="/images/first.png&#10;/images/middle.png&#10;/images/last.png"></textarea>
@@ -457,8 +468,15 @@
 
 				<FormGroup title="LoRA">
 					<div class="space-y-2 pt-2">
-						<PathInput fieldPath="inference.lora_weight" value={s.lora_weight || ''} oninput={(e) => update('lora_weight', e.target.value)} showFiles tooltip="Path to LoRA safetensors file" />
-						<FormField type="number" fieldPath="inference.lora_multiplier" value={s.lora_multiplier ?? 1.0} oninput={(e) => update('lora_multiplier', Number(e.target.value))} step="0.1" min={0} tooltip="LoRA weight multiplier" />
+						<PathInput fieldPath="inference.lora_weight" value={s.lora_weight || ''} oninput={(e) => update('lora_weight', e.target.value)} showFiles tooltip={s.model_type === 'minimax_h3' ? 'Separate paths with spaces. Quote each path that contains spaces.' : 'Path to LoRA safetensors file'} />
+						{#if s.model_type === 'minimax_h3'}
+							<p class="text-xs" style="color: var(--text-muted);">Separate adapters with spaces. Quote paths containing spaces. Multipliers follow list order. <FieldResetButton fieldPath="inference.lora_multiplier" /></p>
+							{#each adapters as adapter, index}
+								<FormField type="number" label={adapter.name ? (index + 1) + '. ' + adapter.name : 'LoRA multiplier'} value={adapter.multiplier} oninput={(e) => update('lora_multiplier', editMultiplier(adapters, index, e.target.value))} step="any" />
+							{/each}
+						{:else}
+							<FormField type="number" fieldPath="inference.lora_multiplier" value={s.lora_multiplier ?? 1.0} oninput={(e) => update('lora_multiplier', Number(e.target.value))} step="0.1" min={0} tooltip="LoRA weight multiplier" />
+						{/if}
 						{#if $advancedMode}
 							<FormField fieldPath="inference.include_patterns" value={s.include_patterns || ''} oninput={(e) => update('include_patterns', e.target.value)} placeholder="Comma or space separated" tooltip="Optional module include filters for LoRA" />
 							<FormField fieldPath="inference.exclude_patterns" value={s.exclude_patterns || ''} oninput={(e) => update('exclude_patterns', e.target.value)} placeholder="Comma or space separated" tooltip="Optional module exclude filters for LoRA" />
@@ -523,12 +541,16 @@
 						<div class="space-y-2 pt-2">
 							<FormField type="number" fieldPath="inference.seed" value={s.seed ?? ''} oninput={(e) => update('seed', e.target.value ? Number(e.target.value) : null)} placeholder="42" tooltip="Random seed" />
 							<div class="grid grid-cols-2 gap-2">
-								<FormSelect label="Sampler" fieldPath="inference.h3_sampler" value={s.h3_sampler || ''} options={[{value:'',label:'Default (euler)'}, 'euler', 'sde', 'res_2s', 'res_2m']} onchange={(e) => update('h3_sampler', e.target.value || null)} tooltip="Ref2VA reference generation currently requires Euler with the released schedule and shifts." />
+								<FormSelect label="Sampler" fieldPath="inference.h3_sampler" value={s.h3_sampler || ''} options={[{value:'',label:'Default (euler)'}, 'euler', 'sde', 'res_2s', 'res_2m']} onchange={(e) => updateSampler(e.target.value)} tooltip="Ref2VA reference generation currently requires Euler with the released schedule and shifts." />
 								<FormSelect label="Base schedule" fieldPath="inference.h3_base_schedule" value={s.h3_base_schedule || ''} options={[{value:'',label:'Default (linear)'}, 'linear', 'beta', 'beta57']} onchange={(e) => update('h3_base_schedule', e.target.value || null)} />
-								<FormField label="SDE eta" type="number" fieldPath="inference.h3_sde_eta" value={s.h3_sde_eta ?? ''} oninput={(e) => update('h3_sde_eta', e.target.value === '' ? null : Number(e.target.value))} min={0} max={1} step="0.01" placeholder="0" tooltip="Fresh-noise share for the SDE sampler." />
-								<FormField label="RES node c2" type="number" fieldPath="inference.h3_res_c2" value={s.h3_res_c2 ?? ''} oninput={(e) => update('h3_res_c2', e.target.value === '' ? null : Number(e.target.value))} min={0} max={1} step="0.01" placeholder="0.5" tooltip="Interior node for res_2s; must be greater than 0 and at most 1." />
-								<FormField label="Video flow shift" type="number" fieldPath="inference.h3_video_shift" value={s.h3_video_shift ?? ''} oninput={(e) => update('h3_video_shift', e.target.value === '' ? null : Number(e.target.value))} min={0} step="0.1" placeholder="12" />
-								<FormField label="Audio flow shift" type="number" fieldPath="inference.h3_audio_shift" value={s.h3_audio_shift ?? ''} oninput={(e) => update('h3_audio_shift', e.target.value === '' ? null : Number(e.target.value))} min={0} step="0.1" placeholder="3" />
+								<FormField label="SDE eta" type="number" fieldPath="inference.h3_sde_eta" value={s.h3_sde_eta ?? ''} oninput={(e) => update('h3_sde_eta', e.target.value === '' ? null : Number(e.target.value))} min={0} max={1} step="0.01" placeholder="0" tooltip="Fresh-noise share for the SDE sampler." disabled={s.h3_sampler !== 'sde'} />
+								<FormField label="RES node c2" type="number" fieldPath="inference.h3_res_c2" value={s.h3_res_c2 ?? ''} oninput={(e) => update('h3_res_c2', e.target.value === '' ? null : Number(e.target.value))} min={0.001} max={1} step="any" placeholder="0.5" tooltip="Interior node for res_2s; must be greater than 0 and at most 1." disabled={s.h3_sampler !== 'res_2s'} />
+								<FormField label="Video flow shift" type="number" fieldPath="inference.h3_video_shift" value={s.h3_video_shift ?? ''} oninput={(e) => update('h3_video_shift', e.target.value === '' ? null : Number(e.target.value))} min={0.001} step="any" placeholder="12" />
+								<FormField label="Audio flow shift" type="number" fieldPath="inference.h3_audio_shift" value={s.h3_audio_shift ?? ''} oninput={(e) => update('h3_audio_shift', e.target.value === '' ? null : Number(e.target.value))} min={0.001} step="any" placeholder="3" />
+								<p class="col-span-full text-xs" style="color: var(--text-muted);">Eta applies only to SDE and c2 only to res_2s. Switching samplers clears unused overrides.</p>
+								{#if (s.h3_sampler !== 'sde' && s.h3_sde_eta) || (s.h3_sampler !== 'res_2s' && s.h3_res_c2 != null && s.h3_res_c2 !== 0.5)}
+									<button type="button" class="text-xs underline" onclick={() => updateSampler(s.h3_sampler)}>Clear incompatible sampler overrides</button>
+								{/if}
 							</div>
 							{#if $advancedMode}
 								<div class="grid grid-cols-2 gap-2">
@@ -538,6 +560,9 @@
 									<FormToggle label="Use LoRA in first pass" fieldPath="inference.h3_first_pass_lora" checked={s.h3_first_pass_lora ?? false} onchange={(e) => update('h3_first_pass_lora', e.target.checked)} />
 									<PathInput label="Latent upscaler" fieldPath="inference.h3_latent_upscaler" value={s.h3_latent_upscaler || ''} oninput={(e) => update('h3_latent_upscaler', e.target.value)} showFiles />
 									<FormField label="Latent upscale factor" type="number" fieldPath="inference.h3_latent_upscale_scale" value={s.h3_latent_upscale_scale ?? 1} oninput={(e) => update('h3_latent_upscale_scale', Number(e.target.value))} min={1} step="0.1" />
+									{#if s.h3_latent_upscaler?.trim() && (s.h3_latent_upscale_scale ?? 1) <= 1}
+										<p class="col-span-full text-xs" style="color: var(--warning);">Latent upscaler inactive. Set the upscale factor above 1 to enable it.</p>
+									{/if}
 								</div>
 							{/if}
 						</div>

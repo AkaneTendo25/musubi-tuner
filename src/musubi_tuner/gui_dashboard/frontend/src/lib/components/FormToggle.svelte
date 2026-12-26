@@ -2,11 +2,11 @@
 	import FieldResetButton from './FieldResetButton.svelte';
 	import { labelFromFieldPath } from '$lib/utils/fieldLabels.js';
 
-	let { label = '', checked = $bindable(false), tooltip = '', disabled = false, fieldPath = '', ...rest } = $props();
+	let { label = '', checked = $bindable(false), tooltip = '', disabled = false, fieldPath = '', error = '', ...rest } = $props();
 	let displayLabel = $derived(label || labelFromFieldPath(fieldPath));
 </script>
 
-<div class="h-full flex items-end min-w-0 w-full max-w-full">
+<div class="h-full flex flex-col justify-end min-w-0 w-full max-w-full">
 	<label class="grid w-full grid-cols-[40px_minmax(0,1fr)] items-center gap-3 cursor-pointer select-none {disabled ? 'opacity-40 pointer-events-none' : ''}">
 		<div class="relative flex-shrink-0">
 			<input type="checkbox" bind:checked {disabled} {...rest} class="sr-only peer" />
@@ -21,4 +21,5 @@
 			<FieldResetButton {fieldPath} {disabled} />
 		</span>
 	</label>
+	{#if error}<div class="app-field-error">{error}</div>{/if}
 </div>

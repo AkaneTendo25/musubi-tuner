@@ -470,48 +470,6 @@ FFT = "training/full-finetune/H3FullFinetune.svelte"
 CACHE = "caching/+page.svelte"
 INFER = "inference/+page.svelte"
 
-# Exact field names, or literal switches for the FFT advanced help panel.
-_PENDING_FRONTEND_CONTROLS = {
-    TRAIN: {
-        "h3_lora_triton_up_add",
-        "h3_nan_guard",
-        "h3_lora_lr_multipliers",
-        "h3_token_refiner_lr_scale",
-        "h3_log_step_telemetry",
-        "validation_dataset_config",
-        "validate_at_start",
-        "validation_seed",
-        "validation_timestep_bins",
-        "validation_min_timestep",
-        "validation_max_timestep",
-        "max_validation_items",
-    },
-    FFT: {
-        "h3_freeze_blocks",
-        "h3_freeze_params",
-        "h3_bf16_tma_dw",
-        "h3_linear_cache_blocks",
-        "h3_linear_cache_mode",
-        "h3_linear_cache_max_ram_gib",
-        "resume_from_huggingface",
-        "--h3_train_sigma_bins",
-        "--h3_log_step_telemetry",
-        "--no_h3_nan_guard",
-        "--h3_timestep_focus_min",
-        "--h3_timestep_focus_max",
-        "--h3_timestep_focus_probability",
-        "--h3_batched_microbatch",
-        "--h3_fused_qk_norm_rope",
-        "--no_h3_fused_qk_norm_rope",
-        "--h3_fused_indexed_adaln",
-        "--no_h3_fused_indexed_adaln",
-        "--h3_fused_elementwise",
-        "--h3_measured_variance_weighting",
-        "--h3_measured_variance_weight_max",
-    },
-    CACHE: {"faster_check_samples", "console_back", "console_width", "console_num_images", "debug_mode", "disable_cudnn_backend"},
-}
-
 SHARED_VALUES = {
     "cuda_allow_tf32": True,
     "cuda_cudnn_benchmark": True,
@@ -565,7 +523,7 @@ def _assert_route(route, fields, section, flags=()):
     assert fields <= type(section).model_fields.keys()
     controls = set(re.findall(r"(?<![\w-])\w+\b", page))
     switches = set(re.findall(r"--[\w-]+", page))
-    assert (fields - controls) | (set(flags) - switches) == _PENDING_FRONTEND_CONTROLS.get(route, set())
+    assert (fields - controls) | (set(flags) - switches) == set()
 
 
 def test_training_routes():

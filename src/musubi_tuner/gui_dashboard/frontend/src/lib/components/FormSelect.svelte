@@ -2,7 +2,7 @@
 	import FieldResetButton from './FieldResetButton.svelte';
 	import { labelFromFieldPath } from '$lib/utils/fieldLabels.js';
 
-	let { label = '', value = $bindable(''), options = [], tooltip = '', disabled = false, fieldPath = '', onchange, ...rest } = $props();
+	let { label = '', value = $bindable(''), options = [], tooltip = '', disabled = false, fieldPath = '', error = '', onchange, ...rest } = $props();
 	let displayLabel = $derived(label || labelFromFieldPath(fieldPath));
 
 	function handleChange(e) {
@@ -34,4 +34,5 @@
 			{/if}
 		{/each}
 	</select>
+	{#if error}<div class="app-field-error">{error}</div>{/if}
 </label>
