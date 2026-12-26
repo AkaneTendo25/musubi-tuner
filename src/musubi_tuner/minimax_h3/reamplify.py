@@ -7,24 +7,8 @@ from collections.abc import Sequence
 
 import torch
 
+from musubi_tuner.minimax_h3.options import REAMPLIFY_AUTO as REAMPLIFY_AUTO, parse_reamplify_schedule as parse_reamplify_schedule
 from musubi_tuner.minimax_h3.training import H3ModelPrediction
-
-REAMPLIFY_AUTO = "auto"
-
-
-def parse_reamplify_schedule(value: str | None) -> tuple[float, ...] | str | None:
-    """Parse one or more explicit field scales; an empty value disables the objective."""
-    if value is None or not str(value).strip():
-        return None
-    if str(value).strip().lower() == "auto":
-        return REAMPLIFY_AUTO
-    try:
-        schedule = tuple(float(item.strip()) for item in str(value).split(","))
-    except ValueError as error:
-        raise ValueError("--h3_reamplify_scale requires comma-separated finite factors greater than 1") from error
-    if not schedule or any(not math.isfinite(item) or item <= 1.0 or item > torch.finfo(torch.float32).max for item in schedule):
-        raise ValueError("--h3_reamplify_scale factors must be finite in FP32 and greater than 1")
-    return schedule
 
 
 def resolve_reamplify_schedule(ratios: dict[int, float], expected_bins: int) -> tuple[float, ...]:

@@ -1,18 +1,17 @@
 from __future__ import annotations
 
-import argparse
 import hashlib
 import logging
 from collections.abc import Sequence
-from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
+from musubi_tuner.minimax_h3.parsers import create_text_cache_parser as create_parser
+from musubi_tuner.minimax_h3.parsers import setup_text_cache_parser as setup_parser  # noqa: F401 - public CLI API
 from musubi_tuner import cache_text_encoder_outputs
 from musubi_tuner.dataset import config_utils
 from musubi_tuner.dataset.image_video_dataset import ItemInfo
-from musubi_tuner.minimax_h3.assets import default_text_encoder_assets
 from musubi_tuner.minimax_h3.backend import create_conditioning_encoder
 from musubi_tuner.minimax_h3.cache import (
     H3_CONDITIONING_TASK_IDS,
@@ -60,17 +59,12 @@ from musubi_tuner.minimax_h3.caption_preflight import require_caption_preflight
 from musubi_tuner.minimax_h3.dataset import attach_h3_media, create_h3_dataset_group
 from musubi_tuner.minimax_h3.image_training import (
     H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY,
-    add_image_training_arguments,
 )
 from musubi_tuner.minimax_h3.media import MediaModality
-from musubi_tuner.minimax_h3.one_frame import H3_REFERENCE_ROUTE_IDS, H3_REFERENCE_ROUTES
+from musubi_tuner.minimax_h3.one_frame import H3_REFERENCE_ROUTE_IDS
 from musubi_tuner.minimax_h3.references import (
     REFERENCE_FINGERPRINT_KEY,
-    REFERENCE_IMAGE_SHORT_EDGE,
-    REFERENCE_IMAGE_SIZE_MODES,
     REFERENCE_VIDEO_FPS,
-    REFERENCE_VIDEO_MAX_PIXELS,
-    REFERENCE_VIDEO_SHORT_EDGE,
     reference_assets,
 )
 
@@ -96,150 +90,6 @@ def _teacher_identity(item: ItemInfo, mode: str) -> torch.Tensor:
         else:
             digest.update(memoryview(content).tobytes())
     return torch.tensor(list(digest.digest()), dtype=torch.uint8)
-
-
-def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    parser.description = "Cache MiniMax H3 conditioning with Musubi's dataset and cache pipeline"
-    parser.add_argument("--text_encoder", type=Path, required=True, help="H3 Qwen3-VL checkpoint or Comfy model directory")
-    parser.add_argument(
-        "--tokenizer",
-        type=Path,
-        default=default_text_encoder_assets(),
-        help="H3 tokenizer/processor directory; defaults to the metadata bundled with Musubi",
-    )
-    parser.add_argument(
-        "--reference_image_size_mode",
-        choices=REFERENCE_IMAGE_SIZE_MODES,
-        default="short_edge",
-        help="Ref2VA image sizing: released short-edge preprocessing or target-bucket area matching",
-    )
-    parser.add_argument(
-        "--reference_image_max_pixels",
-        type=int,
-        default=0,
-        help="optional target-area reference pixel cap; 0 uses the target bucket area",
-    )
-    parser.add_argument(
-        "--task",
-        choices=("t2va", "i2va", "fl2va", "l2va", "ref2va", "ref2va_omni"),
-        default="t2va",
-        help=(
-            "conditioning presentation: text only, first-frame I2V, first+last-frame FL2VA, last-frame L2V, "
-            "strict ordered references, or experimental zero-or-more Ref2VA references"
-        ),
-    )
-    parser.add_argument("--text_encoder_dtype", default="bfloat16")
-    parser.add_argument(
-        "--teacher_conditions",
-        choices=tuple(H3_TEACHER_CONDITION_IDS),
-        default=None,
-        help="also cache a privileged teacher presentation for T2VA: first,last, ref, or subject_ref",
-    )
-    parser.add_argument(
-        "--text_encoder_quantization",
-        choices=("none", "int8", "nf4", "nvfp4", "nvfp4_awq"),
-        default="none",
-        help=(
-            "text-encoder weight mode: INT8/NF4 or NVFP4 W4A16 quantize the BF16 checkpoint while loading; "
-            "NVFP4_AWQ loads the matching pre-quantized Comfy-Org checkpoint directly"
-        ),
-    )
-    parser.add_argument(
-        "--h3_max_caption_tokens",
-        type=int,
-        default=0,
-        help="optionally truncate only caption text to this many tokens; 0 keeps the full caption",
-    )
-    parser.add_argument(
-        "--h3_text_encoder_blocks_to_stream",
-        type=int,
-        default=0,
-        help="stream this many of the 50 frozen Qwen3-VL layers from CPU during encoding (CUDA only)",
-    )
-    parser.add_argument(
-        "--h3_nvfp4_scaled_mm",
-        "--nvfp4_scaled_mm",
-        action="store_true",
-        help="use Blackwell W4A4 scaled_mm for a native NVFP4/AWQ text encoder (PyTorch 2.10+)",
-    )
-    parser.add_argument(
-        "--reference_image_short_edge",
-        type=int,
-        default=REFERENCE_IMAGE_SHORT_EDGE,
-        help=(
-            "scale every Ref2VA reference image so its short edge reaches this many pixels before it is presented to "
-            "the understanding encoder; keep it equal to the value given to latent caching"
-        ),
-    )
-    parser.add_argument(
-        "--reference_video_short_edge",
-        type=int,
-        default=REFERENCE_VIDEO_SHORT_EDGE,
-        help="Ref2VA reference-video short edge; keep it equal to latent caching",
-    )
-    parser.add_argument(
-        "--reference_video_max_pixels",
-        type=int,
-        default=REFERENCE_VIDEO_MAX_PIXELS,
-        help="maximum pixels per Ref2VA reference-video frame; keep it equal to latent caching",
-    )
-    parser.add_argument(
-        "--reference_video_fps",
-        type=float,
-        default=REFERENCE_VIDEO_FPS,
-        help=(
-            "subsample every Ref2VA reference video to this many frames per source second; 0 (default) keeps the "
-            "released truncation. Keep it equal to latent caching and training"
-        ),
-    )
-    parser.add_argument(
-        "--h3_keyframe_visuals",
-        type=str,
-        default="",
-        help=(
-            "EXPERIMENTAL: comma-separated target-video frames -- 'first', 'last', or a frame index -- presented to "
-            "the Qwen3-VL conditioner as picture spans, so a --task t2va cache shows the conditioner the frames "
-            "--h3_keyframe_anchors will pin at training time. --task t2va only"
-        ),
-    )
-    parser.add_argument(
-        "--h3_qwen_control_dropout",
-        action="store_true",
-        help=(
-            "EXPERIMENTAL: also cache the control-free presentation of every item that carries qwen_control_* assets, "
-            "so training can drop the controls per step with --h3_qwen_control_dropout_rate"
-        ),
-    )
-    parser.add_argument(
-        "--cache_guidance_empty",
-        action="store_true",
-        help="also cache H3's empty-text conditioning for the optional guidance-consistent training objective",
-    )
-    parser.add_argument("--h3_dop_trigger", type=str, default="", help="standalone trigger replaced in the cached DOP caption")
-    parser.add_argument("--h3_dop_class_prompt", type=str, default="", help="class phrase substituted for --h3_dop_trigger")
-    parser.add_argument(
-        "--h3_dop_caption_mode",
-        type=str,
-        default="class",
-        choices=["class", "bare"],
-        help="how the DOP caption is derived: class replaces the trigger with --h3_dop_class_prompt, bare removes it",
-    )
-    parser.add_argument(
-        "--h3_reference_route",
-        choices=H3_REFERENCE_ROUTES,
-        default="dual",
-        help=(
-            "where one-frame timed controls and Ref2VA image references are shown: dual (released: Qwen3-VL and DiT), "
-            "qwen_image_only, dit_latent_only, or text_only. The Qwen3-VL half is fixed here; pass the same route to "
-            "training and inference"
-        ),
-    )
-    add_image_training_arguments(parser, text_visual=True)
-    return parser
-
-
-def create_parser() -> argparse.ArgumentParser:
-    return setup_parser(cache_text_encoder_outputs.setup_parser_common())
 
 
 def main(argv: Sequence[str] | None = None) -> None:

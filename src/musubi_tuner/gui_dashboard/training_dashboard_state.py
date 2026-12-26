@@ -8,7 +8,7 @@ from typing import Optional
 
 from musubi_tuner.gui_dashboard.cli_defaults import get_ltx2_training_output_dir_default
 from musubi_tuner.gui_dashboard.project_schema import ProjectConfig
-from musubi_tuner.utils import train_utils
+from musubi_tuner.utils.state_files import is_complete_state_dir
 
 
 def _get_training_section(config: ProjectConfig, process_type: str = "training"):
@@ -43,7 +43,7 @@ def get_latest_local_autoresume_state(config: ProjectConfig, process_type: str =
     latest_mtime = -1.0
     for path in state_paths:
         try:
-            if path.name.endswith("-state") and train_utils.is_complete_state_dir(str(path)):
+            if path.name.endswith("-state") and is_complete_state_dir(str(path)):
                 mtime = path.stat().st_mtime
                 if mtime > latest_mtime:
                     latest_path = path

@@ -15,6 +15,16 @@ import numpy as np
 import torch
 from PIL import Image, ImageOps
 
+from musubi_tuner.minimax_h3.options import (
+    REFERENCE_IMAGE_SHORT_EDGE as REFERENCE_IMAGE_SHORT_EDGE,
+    REFERENCE_IMAGE_SIZE_MODES as REFERENCE_IMAGE_SIZE_MODES,
+    REFERENCE_VIDEO_SHORT_EDGE as REFERENCE_VIDEO_SHORT_EDGE,
+    REFERENCE_VIDEO_MAX_PIXELS as REFERENCE_VIDEO_MAX_PIXELS,
+    REFERENCE_VIDEO_FPS as REFERENCE_VIDEO_FPS,
+    validate_reference_image_short_edge as validate_reference_image_short_edge,
+    validate_reference_image_sizing as validate_reference_image_sizing,
+    validate_reference_video_fps as validate_reference_video_fps,
+)
 from musubi_tuner.minimax_h3.architecture import AUDIO_SAMPLE_RATE, CANVAS_MULTIPLE, VIDEO_FPS, temporal_shape
 from musubi_tuner.minimax_h3.audio import load_audio_asset
 from musubi_tuner.minimax_h3.image_training import file_identity
@@ -29,14 +39,9 @@ from musubi_tuner.minimax_h3.media import (
 
 REFERENCE_FINGERPRINT_KEY = "reference_fingerprint"
 
-REFERENCE_IMAGE_SHORT_EDGE = 2048
 REFERENCE_IMAGE_SIZE_MODE = "short_edge"
-REFERENCE_IMAGE_SIZE_MODES = ("short_edge", "target_area")
-REFERENCE_VIDEO_SHORT_EDGE = 768
-REFERENCE_VIDEO_MAX_PIXELS = 768 * 1344
 REFERENCE_VIDEO_SAMPLE_FPS = 2
 REFERENCE_VIDEO_TEMPORAL_PATCH = 2
-REFERENCE_VIDEO_FPS = 0.0
 MAX_REFERENCE_IMAGES = 9
 MAX_REFERENCE_VIDEOS = 3
 MAX_REFERENCE_AUDIOS = 3
@@ -158,22 +163,6 @@ def _multiple_size(width: float, height: float, max_pixels: int | None = None) -
     return resolved_height, resolved_width
 
 
-def validate_reference_image_short_edge(short_edge: int) -> int:
-    if short_edge < CANVAS_MULTIPLE:
-        raise ValueError(f"H3 reference image short edge must be at least {CANVAS_MULTIPLE}, got {short_edge}")
-    return short_edge
-
-
-def validate_reference_image_sizing(mode: str, max_pixels: int) -> tuple[str, int]:
-    if mode not in REFERENCE_IMAGE_SIZE_MODES:
-        raise ValueError(f"unsupported H3 reference image sizing mode: {mode}")
-    if max_pixels < 0:
-        raise ValueError(f"H3 reference image max pixels must be non-negative, got {max_pixels}")
-    if mode == "short_edge" and max_pixels:
-        raise ValueError("H3 reference image max pixels applies only to target_area sizing")
-    return mode, max_pixels
-
-
 def resolve_reference_image_size(width: int, height: int, short_edge: int = REFERENCE_IMAGE_SHORT_EDGE) -> tuple[int, int]:
     if width <= 0 or height <= 0 or width > 4 * height or height > 4 * width:
         raise ValueError(f"H3 reference image must have a positive 1:4 to 4:1 aspect ratio, got {width}x{height}")
@@ -197,14 +186,6 @@ def validate_reference_video_sizing(short_edge: int, max_pixels: int) -> tuple[i
     if max_pixels < CANVAS_MULTIPLE**2:
         raise ValueError(f"H3 reference video max pixels must be at least {CANVAS_MULTIPLE**2}, got {max_pixels}")
     return short_edge, max_pixels
-
-
-def validate_reference_video_fps(sample_fps: float) -> float:
-    """Accept the opt-in reference subsampling rate; 0 keeps the released truncation."""
-    value = float(sample_fps)
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"H3 reference video fps must be a finite non-negative rate (0 disables), got {sample_fps}")
-    return value
 
 
 def reference_video_rope_stride(sample_fps: float, source_fps: float | None) -> float:

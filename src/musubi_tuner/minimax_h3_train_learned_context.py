@@ -8,7 +8,9 @@ from pathlib import Path
 
 import torch
 
-from musubi_tuner.hv_train_network import read_config_from_file, setup_parser_common
+from musubi_tuner.minimax_h3.parsers import create_learned_context_parser as create_parser
+from musubi_tuner.minimax_h3.parsers import setup_learned_context_parser as setup_parser  # noqa: F401 - public CLI API
+from musubi_tuner.hv_train_network import read_config_from_file
 from musubi_tuner.minimax_h3.cache import H3_TEXT_HIDDEN_KEY, H3_TEXT_TOKEN_TAGS_KEY
 from musubi_tuner.minimax_h3.backend import create_conditioning_encoder
 from musubi_tuner.minimax_h3.learned_context import (
@@ -21,7 +23,6 @@ from musubi_tuner.minimax_h3.learned_context import (
     validate_learned_context,
 )
 from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer
-from musubi_tuner.minimax_h3_train_network import setup_parser as setup_h3_parser
 from musubi_tuner.utils import async_save
 from musubi_tuner.utils.device_utils import clean_memory_on_device
 
@@ -256,39 +257,6 @@ class MiniMaxH3LearnedContextTrainer(MiniMaxH3NetworkTrainer):
             }
         )
         return metadata
-
-
-def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    parser = setup_h3_parser(parser)
-    parser.description = "Train a ComfyUI-compatible MiniMax H3 learned context"
-    parser.add_argument("--h3_learned_context_init", type=Path, help="saved H3 learned context to continue training")
-    parser.add_argument(
-        "--h3_learned_context_init_prompt",
-        type=str,
-        help="encode this prompt once with frozen Qwen and use its complete hidden-state sequence as initialization",
-    )
-    parser.add_argument(
-        "--h3_learned_context_composition",
-        choices=("prepend", "replace"),
-        default="prepend",
-        help="prepend the context to the cached caption, or replace the caption with the context",
-    )
-    parser.set_defaults(
-        network_module=None,
-        network_dim=None,
-        network_alpha=None,
-        learning_rate=1e-4,
-        optimizer_type="AdamW",
-        lr_scheduler="constant",
-        gradient_checkpointing=True,
-        output_name="h3_learned_context",
-        save_precision="bf16",
-    )
-    return parser
-
-
-def create_parser() -> argparse.ArgumentParser:
-    return setup_parser(setup_parser_common())
 
 
 def main(argv: Sequence[str] | None = None) -> None:

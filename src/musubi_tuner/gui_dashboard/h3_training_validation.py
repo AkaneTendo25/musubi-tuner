@@ -30,7 +30,7 @@ def validate_attention_cache(args, error) -> None:
 
 
 def validate_dense_options(t, advanced, error) -> None:
-    from musubi_tuner.minimax_h3_train import compile_freeze_patterns, parse_block_spec
+    from musubi_tuner.minimax_h3.options import compile_freeze_patterns, parse_block_spec
 
     blocks = t.h3_linear_cache_blocks
     cap = t.h3_linear_cache_max_ram_gib
@@ -73,7 +73,7 @@ def validate_dense_options(t, advanced, error) -> None:
 
 
 def _validate_adapter_options(args, method, error) -> None:
-    from musubi_tuner.minimax_h3_train_network import _parse_h3_lora_targets, _parse_lora_lr_multipliers
+    from musubi_tuner.minimax_h3.options import _parse_h3_lora_targets, _parse_lora_lr_multipliers
 
     if args.h3_linear_cache_blocks or args.h3_linear_cache_max_ram_gib:
         error("extra_args", "Linear caching requires dense full fine-tuning.")
@@ -173,7 +173,7 @@ def validate_h3_training_options(
             error("h3_cfg_consistency_empty_fm_weight", "Empty FM requires gradients on the empty branch.")
     if args.h3_cfg_consistency_weight > 0:
         from musubi_tuner.gui_dashboard.h3_fft_advanced import effective_h3_text_cache
-        from musubi_tuner.minimax_h3_train_network import _parse_cfg_consistency_scales
+        from musubi_tuner.minimax_h3.options import _parse_cfg_consistency_scales
 
         for field in ("h3_cfg_consistency_video_scale", "h3_cfg_consistency_audio_scale"):
             try:

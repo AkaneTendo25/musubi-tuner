@@ -88,7 +88,7 @@ class _OptionsParser(argparse.ArgumentParser):
 
 @lru_cache(maxsize=1)
 def h3_fft_parser() -> argparse.ArgumentParser:
-    from musubi_tuner.minimax_h3_train import create_parser
+    from musubi_tuner.minimax_h3.parsers import create_fft_parser as create_parser
 
     fft = create_parser()
 
@@ -141,7 +141,7 @@ def parse_h3_fft_advanced(raw: str | None) -> tuple[list[str], dict]:
 
 @lru_cache(maxsize=1)
 def _cache_parser() -> argparse.ArgumentParser:
-    from musubi_tuner.minimax_h3_cache_text_encoder_outputs import create_parser
+    from musubi_tuner.minimax_h3.parsers import create_text_cache_parser as create_parser
 
     parser = create_parser()
 

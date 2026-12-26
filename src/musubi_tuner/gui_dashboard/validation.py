@@ -13,10 +13,10 @@ from typing import Any
 
 from musubi_tuner.gui_dashboard.cli_defaults import get_ltx2_training_network_module_default
 from musubi_tuner.gui_dashboard.project_schema import DatasetEntry, ProjectConfig
-from musubi_tuner.minimax_h3.marginal_repair import parse_scale_schedule
+from musubi_tuner.minimax_h3.options import parse_scale_schedule
 from musubi_tuner.minimax_h3.one_frame import parse_one_frame_options, validate_target_slot_indices
-from musubi_tuner.minimax_h3.reamplify import parse_reamplify_schedule
-from musubi_tuner.minimax_h3.references import validate_reference_image_short_edge, validate_reference_image_sizing
+from musubi_tuner.minimax_h3.options import parse_reamplify_schedule
+from musubi_tuner.minimax_h3.options import validate_reference_image_short_edge, validate_reference_image_sizing
 
 try:
     from musubi_tuner.ltx2_av_cross_grad_surgery import parse_av_cross_grad_surgery_args
@@ -27,7 +27,7 @@ except ModuleNotFoundError:  # LTX-2 is optional on the minimax-h3 branch.
         return None
 
 
-from musubi_tuner.modules.group_lr_scheduler import parse_group_lr_scheduler_args
+from musubi_tuner.modules.group_lr_args import parse_group_lr_scheduler_args
 
 
 def _parse_reward_spec_for_validation(spec: str, reward_plugins: str = "") -> tuple[dict[str, float] | None, str | None]:
@@ -4826,7 +4826,12 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         # Run the dense trainer's CPU argument gates on the actual generated
         # command. Placeholder paths avoid writing dashboard dataset exports.
         from musubi_tuner.gui_dashboard.command_builder import build_full_finetune_cmd
-        from musubi_tuner.minimax_h3_train import MiniMaxH3Trainer
+
+        try:
+            from musubi_tuner.minimax_h3_train import MiniMaxH3Trainer
+        except Exception as exc:
+            error("h3_advanced_options", f"Dense H3 trainer preflight unavailable ({type(exc).__name__}).")
+            return _build_report(errors, warnings)
 
         shadow = config.model_copy(deep=True)
         # Avoid expanding rejected ranges or recompiling invalid patterns in the trainer.

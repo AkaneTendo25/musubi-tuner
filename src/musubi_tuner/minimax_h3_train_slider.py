@@ -12,7 +12,9 @@ from pathlib import Path
 
 import torch
 
-from musubi_tuner.hv_train_network import read_config_from_file, setup_parser_common
+from musubi_tuner.minimax_h3.parsers import create_slider_parser as create_parser
+from musubi_tuner.minimax_h3.parsers import setup_slider_parser as setup_parser  # noqa: F401 - public CLI API
+from musubi_tuner.hv_train_network import read_config_from_file
 from musubi_tuner.minimax_h3.architecture import AUDIO_FLOW_SHIFT, VIDEO_FLOW_SHIFT
 from musubi_tuner.minimax_h3.backend import create_conditioning_encoder
 from musubi_tuner.minimax_h3.cache import (
@@ -37,7 +39,6 @@ from musubi_tuner.minimax_h3.training import (
     prepare_joint_noisy_inputs,
 )
 from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer
-from musubi_tuner.minimax_h3_train_network import setup_parser as setup_h3_parser
 from musubi_tuner.utils.device_utils import clean_memory_on_device
 
 logger = logging.getLogger(__name__)
@@ -619,16 +620,6 @@ class MiniMaxH3SliderTrainer(MiniMaxH3NetworkTrainer):
         del args, epoch, steps, vae, transformer, sample_parameters, dit_dtype
         self._network_multiplier(accelerator, network, 1.0)
         self._slider_sampling_network = None
-
-
-def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    parser = setup_h3_parser(parser)
-    parser.add_argument("--slider_config", type=str, required=True, help="H3 slider TOML configuration")
-    return parser
-
-
-def create_parser() -> argparse.ArgumentParser:
-    return setup_parser(setup_parser_common())
 
 
 def main(argv: Sequence[str] | None = None) -> None:

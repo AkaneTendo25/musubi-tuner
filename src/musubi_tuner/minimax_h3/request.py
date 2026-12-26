@@ -7,7 +7,7 @@ from pathlib import Path
 
 from musubi_tuner.minimax_h3.architecture import VIDEO_FPS, H3TemporalShape, temporal_shape
 from musubi_tuner.minimax_h3.one_frame import validate_reference_route, validate_target_noise_coupling, validate_target_slot_indices
-from musubi_tuner.minimax_h3.references import validate_reference_video_fps
+from musubi_tuner.minimax_h3.options import validate_reference_video_fps
 
 
 class ReferenceKind(str, Enum):

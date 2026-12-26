@@ -1100,7 +1100,23 @@ def get_management_status(repo_root: Path | None = None, project_config: Project
         "recommendations": recommendations,
         "checked_utc": _utc_now_iso(),
     }
-    result["doctor"] = build_doctor_status(project_config, result)
+    try:
+        result["doctor"] = build_doctor_status(project_config, result)
+    except Exception as exc:
+        # Optional package initialization can fail with version or native loader errors.
+        warning = f"Environment and project checks unavailable ({type(exc).__name__})."
+        warnings.append(warning)
+        result["doctor"] = {
+            "loaded_project": project_config is not None,
+            "project_name": project_config.name if project_config else "",
+            "ready": False,
+            "summary": warning,
+            "error_count": 0,
+            "warning_count": 1,
+            "environment_checks": [_doctor_item("environment", "Environment", "warning", warning, page="/settings")],
+            "asset_checks": [],
+            "processes": [],
+        }
     return result
 
 

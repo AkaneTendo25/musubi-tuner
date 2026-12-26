@@ -16,11 +16,11 @@ def _parser_exit(status: int = 0, message: str | None = None) -> None:
 @lru_cache(maxsize=3)
 def _parser(method: str) -> argparse.ArgumentParser:
     if method == "learned_context":
-        from musubi_tuner.minimax_h3_train_learned_context import create_parser
+        from musubi_tuner.minimax_h3.parsers import create_learned_context_parser as create_parser
     elif method == "slider":
-        from musubi_tuner.minimax_h3_train_slider import create_parser
+        from musubi_tuner.minimax_h3.parsers import create_slider_parser as create_parser
     else:
-        from musubi_tuner.minimax_h3_train_network import create_parser
+        from musubi_tuner.minimax_h3.parsers import create_network_parser as create_parser
     parser = create_parser()
     parser.exit_on_error = False
     parser.error = _parser_error

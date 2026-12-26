@@ -11,7 +11,7 @@ import os
 import pathlib
 
 import toml
-from accelerate.utils import DynamoBackend
+
 
 from musubi_tuner.training.validation import add_validation_args
 
@@ -159,7 +159,25 @@ def _add_compile_and_dynamo_args(parser: argparse.ArgumentParser) -> None:
         "--dynamo_backend",
         type=str,
         default="NO",
-        choices=[e.value for e in DynamoBackend],
+        # DynamoBackend values from the pinned Accelerate CLI, without importing torch.
+        choices=[
+            "NO",
+            "EAGER",
+            "AOT_EAGER",
+            "INDUCTOR",
+            "AOT_TS_NVFUSER",
+            "NVPRIMS_NVFUSER",
+            "CUDAGRAPHS",
+            "OFI",
+            "FX2TRT",
+            "ONNXRT",
+            "TENSORRT",
+            "AOT_TORCHXLA_TRACE_ONCE",
+            "TORCHXLA_TRACE_ONCE",
+            "IPEX",
+            "TVM",
+            "HPU_BACKEND",
+        ],
         help="dynamo backend type (default is None) / dynamoのbackendの種類（デフォルトは None）",
     )
 

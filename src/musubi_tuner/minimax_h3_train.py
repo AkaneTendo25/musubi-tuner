@@ -11,12 +11,13 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from musubi_tuner.hv_train_network import setup_parser_common
+from musubi_tuner.minimax_h3.parsers import create_fft_parser as create_parser
+from musubi_tuner.minimax_h3.parsers import setup_fft_parser as setup_parser  # noqa: F401 - public CLI API
+from musubi_tuner.minimax_h3.options import parse_block_spec as parse_block_spec, compile_freeze_patterns as compile_freeze_patterns
 from musubi_tuner.minimax_h3.adaln_lowrank import ADALN_INFIX, TABLE_KEY
 from musubi_tuner.minimax_h3.model_loader import infer_transformer_config, resolve_transformer_checkpoint
 from musubi_tuner.minimax_h3.weights import CheckpointInspectionError
 from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer, read_config_from_file
-from musubi_tuner.minimax_h3_train_network import setup_parser as setup_h3_parser
 from musubi_tuner.training.sampling_prompts import should_sample_images
 from musubi_tuner.utils.safetensors_utils import mem_eff_save_file
 
@@ -76,35 +77,6 @@ def _match_immiscible_noise(video: torch.Tensor, noise: torch.Tensor) -> torch.T
         swap = torch.where(ambiguous, direct_swap, swap)
     order = torch.arange(2, device=noise.device) ^ swap.long()
     return noise.index_select(0, order)
-
-
-def parse_block_spec(spec: str) -> set[int]:
-    """Parse ``"0-19,45"`` into block indices; bounds are checked against the model later."""
-    indices: set[int] = set()
-    for item in spec.split(","):
-        item = item.strip()
-        if not item:
-            raise ValueError(f"empty entry in block list {spec!r}")
-        start, separator, end = item.partition("-")
-        try:
-            first = int(start)
-            last = int(end) if separator else first
-        except ValueError:
-            raise ValueError(f"invalid block list entry {item!r}; expected N or N-M") from None
-        if first < 0 or last < first:
-            raise ValueError(f"invalid block range {item!r}")
-        indices.update(range(first, last + 1))
-    return indices
-
-
-def compile_freeze_patterns(patterns: Sequence[str] | None) -> list[re.Pattern]:
-    compiled = []
-    for pattern in patterns or []:
-        try:
-            compiled.append(re.compile(pattern))
-        except re.error as error:
-            raise ValueError(f"invalid --h3_freeze_params pattern {pattern!r}: {error}") from None
-    return compiled
 
 
 def freeze_transformer_parameters(
@@ -753,110 +725,6 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             # before this option existed.
             metadata["ss_h3_adaln_layout"] = "pruned"
         return metadata
-
-
-def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
-    parser = setup_h3_parser(parser)
-    parser.description = "Full-parameter BF16 training for MiniMax H3 FL2VA and Ref2VA"
-    parser.add_argument("--full_fp16", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--full_bf16", action="store_true", help="train MiniMax H3 weights directly in BF16")
-    parser.add_argument(
-        "--h3_apollo_mini",
-        action="store_true",
-        help="use experimental APOLLO-Mini on supported dense BF16 matrices; requires --adafactor_triton",
-    )
-    parser.add_argument(
-        "--h3_attention_mxfp8",
-        choices=("off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"),
-        default="off",
-        help="experimental SM120 MXFP8 QKV and output projections for BF16 full fine-tuning",
-    )
-    parser.add_argument(
-        "--h3_bf16_tma_dw",
-        action="store_true",
-        help="use SM120 BF16 TMA weight-gradient kernel (128x128x32) for eligible main-block Linear projections (QKV/Out/FC1/FC2) during BF16 full fine-tuning",
-    )
-    parser.add_argument(
-        "--skip_final_save",
-        action="store_true",
-        help="skip automatic final weights and training state, including dashboard stop; periodic saves and explicit save-and-stop requests still save",
-    )
-    parser.add_argument(
-        "--block_swap_trainable_ring",
-        action="store_true",
-        help="stream trainable blocks through a coalesced pinned-memory GPU ring; requires fused backward",
-    )
-    parser.add_argument(
-        "--h3_defer_ring_writeback",
-        action="store_true",
-        help="delay a completed trainable ring's last writeback until the next block traversal",
-    )
-    parser.add_argument(
-        "--h3_split_trainable_ring",
-        action="store_true",
-        help="use separate H2D and D2H streams with displaced prefetch in the three-slot trainable ring",
-    )
-    parser.add_argument(
-        "--h3_multi_timestep_per_clip",
-        action="store_true",
-        help="train on two independent noise and timestep draws per clip in one update",
-    )
-    parser.add_argument(
-        "--h3_short_batch_swap",
-        type=int,
-        nargs=2,
-        metavar=("SWAP", "MAX_LATENT_FRAMES"),
-        help="use this smaller swap count for video batches within the latent-frame limit",
-    )
-    parser.add_argument(
-        "--h3_immiscible",
-        action="store_true",
-        help="assign existing video noise draws by minimum Euclidean distance for batch size 1 or 2",
-    )
-    parser.add_argument(
-        "--h3_freeze_blocks",
-        type=str,
-        default=None,
-        help="transformer blocks kept frozen, e.g. 0-19,45; they are saved unchanged",
-    )
-    parser.add_argument(
-        "--h3_freeze_params",
-        type=str,
-        nargs="+",
-        default=None,
-        help="regexes (re.search) over transformer parameter names to keep frozen, e.g. adaln_proj",
-    )
-    parser.add_argument(
-        "--mem_eff_save",
-        action="store_true",
-        help="stream the full checkpoint tensor-by-tensor instead of cloning the model in host memory (default)",
-    )
-    parser.add_argument(
-        "--no_mem_eff_save",
-        dest="mem_eff_save",
-        action="store_false",
-        help="write the checkpoint with the ordinary safetensors writer instead of the streaming writer",
-    )
-    parser.add_argument("--debug_no_save_weights", action="store_true", help=argparse.SUPPRESS)
-    parser.set_defaults(
-        network_module=None,
-        mixed_precision="bf16",
-        full_bf16=True,
-        optimizer_type="Adafactor",
-        optimizer_args=["scale_parameter=False", "relative_step=False", "warmup_init=False"],
-        learning_rate=1e-6,
-        lr_scheduler="constant_with_warmup",
-        max_grad_norm=0.0,
-        gradient_checkpointing=True,
-        fused_backward_pass=True,
-        mem_eff_save=True,
-        output_name="minimax_h3_full_finetune",
-    )
-    return parser
-
-
-def create_parser() -> argparse.ArgumentParser:
-    return setup_parser(setup_parser_common())
 
 
 def main(argv: Sequence[str] | None = None) -> None:

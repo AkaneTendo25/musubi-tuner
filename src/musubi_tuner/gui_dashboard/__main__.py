@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 import uvicorn
+from musubi_tuner.gui_dashboard.http_files import warn_external_bind
 
 from musubi_tuner.gui_dashboard.management_server import create_management_app
 
@@ -20,11 +21,12 @@ FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "frontend")
 def main():
     parser = argparse.ArgumentParser(description="Musubi Training Manager")
     parser.add_argument("--port", type=int, default=7860, help="Server port (default: 7860)")
-    parser.add_argument("--host", type=str, default="0.0.0.0", help="Server host (default: 0.0.0.0)")
+    parser.add_argument("--host", type=str, default="127.0.0.1", help="Server host (default: 127.0.0.1)")
     parser.add_argument("--project", type=str, default=None, help="Path to project.json to load on startup")
     parser.add_argument("--dev", action="store_true", help="Start Vite dev server alongside the API backend")
     parser.add_argument("--dev-port", type=int, default=5173, help="Vite dev server port (default: 5173)")
     args = parser.parse_args()
+    warn_external_bind(args.host)
 
     vite_proc = None
     if args.dev:
@@ -50,6 +52,7 @@ def _start_vite(port: int) -> subprocess.Popen:
     proc = subprocess.Popen(
         [npm_cmd, "run", "dev", "--", "--host", "127.0.0.1", "--port", str(port)],
         cwd=FRONTEND_DIR,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
         # Let Vite output go to the same console
         stdout=sys.stdout,
         stderr=sys.stderr,

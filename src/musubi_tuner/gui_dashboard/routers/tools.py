@@ -14,24 +14,15 @@ from pathlib import Path
 from typing import Optional
 
 import safetensors
-import torch
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from musubi_tuner.gui_dashboard.command_builder import _effective_ltx2_checkpoint
 from musubi_tuner.gui_dashboard.project_schema import ProjectConfig
-
-try:
-    from musubi_tuner.ltx2_model_loading import detect_ltx2_dtype
-except ModuleNotFoundError:
-    detect_ltx2_dtype = None
-
-try:
-    from musubi_tuner.networks import lora_ltx2
-except ImportError:
-    lora_ltx2 = None
-
-from musubi_tuner.utils import model_utils
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +246,12 @@ def _checkpoint_needs_base_model(path: Path) -> bool:
 
 
 def _base_dtype_for_training(config: ProjectConfig, base_model_path: str) -> torch.dtype:
+    import torch
+
+    try:
+        from musubi_tuner.ltx2_model_loading import detect_ltx2_dtype
+    except ModuleNotFoundError:
+        detect_ltx2_dtype = None
     try:
         if detect_ltx2_dtype is not None:
             return detect_ltx2_dtype(base_model_path)
@@ -269,6 +266,8 @@ def _base_dtype_for_training(config: ProjectConfig, base_model_path: str) -> tor
 
 
 def _build_convert_comfy_cmd(job: ConvertComfyJob, config: ProjectConfig, device: str, base_dtype: torch.dtype) -> list[str]:
+    from musubi_tuner.utils import model_utils
+
     t = config.training
     cmd = [
         sys.executable,
@@ -310,6 +309,8 @@ def _build_convert_comfy_cmd(job: ConvertComfyJob, config: ProjectConfig, device
 
 def _run_convert_comfy_job(job: ConvertComfyJob, config: ProjectConfig, device: str) -> None:
     try:
+        import torch
+
         needs_base = bool(job.base_model_path)
         _set_job_state(
             job,
@@ -591,6 +592,10 @@ async def start_extract_lora(req: ExtractLoRARequest, request: Request):
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     target_preset = (req.target_preset or "full").strip()
+    try:
+        from musubi_tuner.networks import lora_ltx2
+    except ImportError:
+        lora_ltx2 = None
     valid_presets = {"custom"} if lora_ltx2 is None else set(lora_ltx2.LTX2_LORA_TARGET_PRESETS.keys()) | {"custom"}
     if target_preset not in valid_presets:
         raise HTTPException(status_code=400, detail=f"Unknown target preset: {target_preset}")

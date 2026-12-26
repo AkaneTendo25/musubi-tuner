@@ -15,20 +15,9 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from musubi_tuner.minimax_h3.options import parse_scale_schedule as parse_scale_schedule
 from musubi_tuner.minimax_h3.cache import H3_TEXT_HIDDEN_KEY, logical_cache_key
 from musubi_tuner.minimax_h3.training import H3JointLoss, H3ModelPrediction
-
-
-def parse_scale_schedule(text: str) -> tuple[float, float]:
-    try:
-        values = tuple(float(value.strip()) for value in text.split(","))
-    except (ValueError, AttributeError) as error:
-        raise ValueError("--h3_repair_scale must be constant or intercept,slope") from error
-    if len(values) not in (1, 2) or not all(math.isfinite(value) for value in values):
-        raise ValueError("--h3_repair_scale must contain one or two finite numbers")
-    if (len(values) == 1 or values[1] == 0) and values[0] < 1:
-        raise ValueError("constant --h3_repair_scale must be at least 1")
-    return values[0], values[1] if len(values) == 2 else 0.0
 
 
 def scale_at(schedule: tuple[float, float], sigma: torch.Tensor) -> torch.Tensor:

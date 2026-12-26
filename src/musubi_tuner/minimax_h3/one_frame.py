@@ -3,7 +3,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-import torch
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 # Several one-frame target slots in one packed sequence. Each slot is its own
 # single-frame latent slice at an explicit pixel-frame index; the slices are

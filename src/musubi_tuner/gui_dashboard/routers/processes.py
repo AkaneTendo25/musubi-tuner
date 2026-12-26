@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import ntpath
 import shlex
 import subprocess
 from typing import Optional
@@ -103,8 +104,15 @@ def _render_command_script(cmd: list[str], cwd: str | None = None) -> str:
     if os.name == "nt":
         lines = ["@echo off"]
         if cwd:
-            lines.append(f"cd /d {subprocess.list2cmdline([str(cwd)])}")
-        lines.append(subprocess.list2cmdline([str(part) for part in cmd]))
+            lines.append(f"cd /d {subprocess.list2cmdline([ntpath.normpath(cwd)])}")
+        parts = []
+        for part in cmd:
+            value = str(part)
+            prefix, sep, path = value.partition("=") if value.startswith("--") and "=" in value else ("", "", value)
+            if ntpath.isabs(path) or path.startswith(("./", "../")) or ("\\" in path and "/" in path and "://" not in path):
+                value = prefix + sep + ntpath.normpath(path)
+            parts.append(value)
+        lines.append(subprocess.list2cmdline(parts))
         return "\r\n".join(lines) + "\r\n"
 
     lines = ["#!/usr/bin/env sh", "set -e"]
@@ -148,6 +156,8 @@ async def start_process(proc_type: str, request: Request):
 
     try:
         pm.start(proc_type, cmd, cwd=config.project_dir or None)
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"Failed to start process: {e}") from e
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
 

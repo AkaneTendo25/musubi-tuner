@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 
+from musubi_tuner.minimax_h3.options import H3_TEACHER_CONDITION_IDS as H3_TEACHER_CONDITION_IDS
 from musubi_tuner.dataset.architectures import ARCHITECTURE_MINIMAX_H3_FULL
 from musubi_tuner.dataset.cache_io import save_latent_cache_common, save_text_encoder_output_cache_common
 from musubi_tuner.dataset.image_video_dataset import ItemInfo
@@ -43,7 +44,6 @@ H3_TEACHER_TOKEN_TAGS_KEY = "mmh3_teacher_token_tags"
 H3_TEACHER_CONDITIONS_KEY = "mmh3_teacher_conditions"
 H3_TEACHER_FINGERPRINT_KEY = "mmh3_teacher_fingerprint"
 H3_TEACHER_FINGERPRINT_CACHE_KEY = f"{H3_TEACHER_FINGERPRINT_KEY}_uint8"
-H3_TEACHER_CONDITION_IDS = {"first,last": 1, "ref": 2, "subject_ref": 3}
 H3_MAX_CAPTION_TOKENS_KEY = "mmh3_max_caption_tokens"
 H3_TEXT_VISUAL_MAX_PIXELS_KEY = "mmh3_text_visual_max_pixels"
 H3_EMPTY_TEXT_HIDDEN_KEY = "mmh3_empty_hidden_states"

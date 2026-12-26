@@ -41,6 +41,10 @@ from typing import Any
 import torch
 from safetensors import safe_open
 
+from musubi_tuner.minimax_h3.options import (
+    TEACHER_PRIVILEGE_CHANNELS as TEACHER_PRIVILEGE_CHANNELS,
+    MAX_ROLLOUT_WINDOW as MAX_ROLLOUT_WINDOW,
+)
 from musubi_tuner.minimax_h3.cache import (
     H3_CONDITIONING_TASK_IDS,
     H3_CONDITIONING_TASK_KEY,
@@ -114,11 +118,6 @@ REFERENCE_BUNDLE_KEYS = (
     H3_REFERENCE_AUDIO_ROWS_KEY,
 )
 
-# How a teacher may be privileged. ``auto`` reads the caches and decides; the
-# explicit values exist only to pin the channel when a corpus happens to carry
-# more than one and the operator wants to measure a particular one.
-TEACHER_PRIVILEGE_CHANNELS = ("auto", "qwen", "reference", "keyframe", "caption")
-
 # The conditioning tasks that make a teacher an ENDPOINT teacher: it reads the
 # clip's own first and/or last frames as conditioning, through the channel the
 # checkpoint was distilled to use, while a ``t2va`` student reads none of them.
@@ -127,11 +126,6 @@ TEACHER_PRIVILEGE_CHANNELS = ("auto", "qwen", "reference", "keyframe", "caption"
 # only channel here whose privilege reaches the model as clean latent rows
 # rather than as pictures shown to the conditioner.
 TEACHER_KEYFRAME_TASKS = ("i2va", "fl2va", "l2va")
-
-# A window longer than this stops being a local correction: every sub-step past
-# the first is taken under stop-grad from the student's own prediction, so the
-# state drifts away from anything the teacher was measured on.
-MAX_ROLLOUT_WINDOW = 3
 
 # The supervision window may not walk the state into an exactly clean latent:
 # sigma 0 leaves the flow field undefined for the next advance and gives the

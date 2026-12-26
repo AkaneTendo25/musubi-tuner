@@ -14,7 +14,7 @@ def _parser_exit(status: int = 0, message: str | None = None) -> None:
 
 @lru_cache(maxsize=1)
 def _parser() -> argparse.ArgumentParser:
-    from musubi_tuner.minimax_h3_generate_video import create_parser
+    from musubi_tuner.minimax_h3.parsers import create_inference_parser as create_parser
 
     parser = create_parser()
     parser.exit_on_error = False

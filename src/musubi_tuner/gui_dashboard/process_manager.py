@@ -332,6 +332,23 @@ class ProcessState(str, Enum):
     ERROR = "error"
 
 
+_SECRET_OPTIONS = {"--hf_token", "--huggingface_token", "--token", "--api_key", "--auth_token", "--wandb_api_key"}
+
+
+def _log_command(cmd: list[str]) -> str:
+    parts = []
+    redact_next = False
+    for part in cmd:
+        flag, sep, _ = part.partition("=")
+        if flag in _SECRET_OPTIONS:
+            parts.append(flag + "=[REDACTED]" if sep else flag)
+            redact_next = not sep
+        else:
+            parts.append("[REDACTED]" if redact_next else part)
+            redact_next = False
+    return " ".join(parts)
+
+
 class ManagedProcess:
     """Wraps a subprocess with state tracking and log buffering."""
 
@@ -366,13 +383,13 @@ class ManagedProcess:
 
     def start(self):
         with self._lock:
-            if self.state == ProcessState.RUNNING:
+            if self.state in (ProcessState.RUNNING, ProcessState.STOPPING):
                 raise RuntimeError("Process already running")
 
             self.state = ProcessState.RUNNING
             self.exit_code = None
             self.logs.clear()
-            self.logs.append(f"$ {' '.join(self.cmd)}\n")
+            self.logs.append(f"$ {_log_command(self.cmd)}\n")
             if self.progress_file:
                 try:
                     self.progress_file.unlink(missing_ok=True)
@@ -387,16 +404,23 @@ class ManagedProcess:
             self._force_kill_delay_seconds = _STOP_GRACE_SECONDS
             self._stop_process_refs = []
 
-            self._proc = subprocess.Popen(
-                self.cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                cwd=self.cwd,
-                env=self.env,
-                creationflags=_CREATION_FLAGS,
-                start_new_session=sys.platform != "win32",
-                bufsize=0,
-            )
+            try:
+                self._proc = subprocess.Popen(
+                    self.cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    cwd=self.cwd,
+                    env=self.env,
+                    creationflags=_CREATION_FLAGS,
+                    start_new_session=sys.platform != "win32",
+                    bufsize=0,
+                )
+
+            except OSError as exc:
+                self._proc = None
+                self.state = ProcessState.ERROR
+                self.logs.append(f"\n[Failed to start process: {exc}]\n")
+                raise
 
             self._reader_thread = threading.Thread(target=self._read_output, daemon=True)
             self._reader_thread.start()
@@ -453,33 +477,35 @@ class ManagedProcess:
                 self._append_log_line(_decode_output(pending))
             self._proc.wait()
         except Exception as e:
-            self.logs.append(f"\n[Process reader error: {e}]\n")
+            with self._lock:
+                self.logs.append(f"\n[Process reader error: {e}]\n")
 
         self._finalize_process_state()
 
     def _append_log_line(self, line: str) -> bool:
-        if self.proc_type in {"cache_latents", "cache_text", "cache_dino"} and _CACHE_ENCODING_RE.search(line):
-            self._cache_progress_started = True
-            self._last_tqdm_progress = None
-            self._last_progress_signature = None
+        with self._lock:
+            if self.proc_type in {"cache_latents", "cache_text", "cache_dino"} and _CACHE_ENCODING_RE.search(line):
+                self._cache_progress_started = True
+                self._last_tqdm_progress = None
+                self._last_progress_signature = None
 
-        parsed_progress = _parse_tqdm_progress(line)
-        if parsed_progress is not None and _cache_process_accepts_progress(self.proc_type, self._cache_progress_started):
-            self._last_tqdm_progress = parsed_progress
-        signature = _progress_signature(line)
-        if signature is not None:
-            if signature == self._last_progress_signature:
+            parsed_progress = _parse_tqdm_progress(line)
+            if parsed_progress is not None and _cache_process_accepts_progress(self.proc_type, self._cache_progress_started):
+                self._last_tqdm_progress = parsed_progress
+            signature = _progress_signature(line)
+            if signature is not None:
+                if signature == self._last_progress_signature:
+                    return False
+                self._last_progress_signature = signature
+            else:
+                self._last_progress_signature = None
+
+            clean = line.rstrip("\r\n")
+            if not clean.strip():
                 return False
-            self._last_progress_signature = signature
-        else:
-            self._last_progress_signature = None
 
-        clean = line.rstrip("\r\n")
-        if not clean.strip():
-            return False
-
-        self.logs.append(f"{clean}\n")
-        return True
+            self.logs.append(f"{clean}\n")
+            return True
 
     def terminate(self):
         force_stop = False
@@ -552,7 +578,8 @@ class ManagedProcess:
             try:
                 self._proc.wait(timeout=delay_seconds)
             except subprocess.TimeoutExpired:
-                self.logs.append("\n[Force killing process tree...]\n")
+                with self._lock:
+                    self.logs.append("\n[Force killing process tree...]\n")
                 _kill_process_refs(_dedupe_process_refs(process_refs + _collect_process_tree_refs(self._proc.pid)))
                 try:
                     self._proc.wait(timeout=2)
@@ -563,29 +590,32 @@ class ManagedProcess:
 
             orphan_refs = [ref for ref in process_refs if ref[0] != self._proc.pid and _process_ref_still_matches(ref)]
             if orphan_refs:
-                self.logs.append("\n[Force killing remaining child processes...]\n")
+                with self._lock:
+                    self.logs.append("\n[Force killing remaining child processes...]\n")
                 _kill_process_refs(orphan_refs)
             self._finalize_process_state()
 
     def get_status(self) -> dict:
-        status = {
-            "state": self.state.value,
-            "exit_code": self.exit_code,
-            "stop_requested": self._stop_requested,
-        }
+        with self._lock:
+            status = {
+                "state": self.state.value,
+                "exit_code": self.exit_code,
+                "stop_requested": self._stop_requested,
+            }
+            if self._last_tqdm_progress is not None:
+                status["log_progress"] = self._last_tqdm_progress.copy()
         if self.progress_file and self.progress_file.is_file():
             try:
                 status["progress"] = json.loads(self.progress_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 pass
-        if self._last_tqdm_progress is not None:
-            status["log_progress"] = self._last_tqdm_progress
         return status
 
     def get_logs(self, last_n: Optional[int] = None) -> list[str]:
-        if last_n is None:
-            return list(self.logs)
-        return list(self.logs)[-last_n:]
+        with self._lock:
+            if last_n is None:
+                return list(self.logs)
+            return list(self.logs)[-last_n:]
 
 
 class ProcessManager:
@@ -599,7 +629,7 @@ class ProcessManager:
     def start(self, proc_type: ProcessType, cmd: list[str], cwd: Optional[str] = None):
         with self._lock:
             existing = self._processes.get(proc_type)
-            if existing and existing.state == ProcessState.RUNNING:
+            if existing and existing.state in (ProcessState.RUNNING, ProcessState.STOPPING):
                 raise RuntimeError(f"{proc_type} is already running")
 
             env = os.environ.copy()
@@ -642,8 +672,8 @@ class ProcessManager:
                 self._last_training_proc_type = proc_type
             self._processes[proc_type] = mp
 
-        mp.start()
-        logger.info(f"Started {proc_type}: {' '.join(cmd[:5])}...")
+            mp.start()
+        logger.info("Started %s", proc_type)
 
     def stop(self, proc_type: ProcessType):
         with self._lock:
