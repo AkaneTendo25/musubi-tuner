@@ -185,7 +185,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         if getattr(args, "h3_immiscible", False) and getattr(args, "h3_multi_timestep_per_clip", False):
             raise ValueError("--h3_immiscible cannot be combined with --h3_multi_timestep_per_clip")
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
-        if mx_mode not in {"off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"}:
+        if mx_mode not in {"off", "forward", "forward_dx", "forward_dx_tma_qkv_dw", "forward_dx_dw"}:
             raise ValueError(f"unsupported MXFP8 attention mode: {mx_mode}")
         if mx_mode != "off" and getattr(args, "h3_checkpoint_keep", "none") not in {"none", "attention"}:
             raise ValueError("--h3_attention_mxfp8 cannot use --h3_checkpoint_keep qkv/adaln/mlp")
@@ -422,8 +422,11 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 select_quartet2_bf16_tail(transformer, bf16_tail)
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
         if mx_mode != "off":
-            from musubi_tuner.minimax_h3.mxfp8_attention import install
+            from musubi_tuner.minimax_h3.mxfp8_attention import MXFP8_DW_MODE, install, seed_mxfp8_dw_rng
 
+            if mx_mode == MXFP8_DW_MODE:
+                raw_seed = getattr(args, "seed", None)
+                seed_mxfp8_dw_rng(0 if raw_seed is None else int(raw_seed))
             install(transformer, mx_mode)
             logger.info("MiniMax H3 MXFP8 attention training mode: %s", mx_mode)
         if getattr(args, "h3_bf16_tma_dw", False):
@@ -664,6 +667,10 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             from musubi_tuner.minimax_h3.quartet2_ffn import register_quartet2_disabled_state_hooks
 
             self._quartet2_state_hooks = register_quartet2_disabled_state_hooks(accelerator, network)
+        if getattr(args, "h3_attention_mxfp8", "off") == "forward_dx_dw":
+            from musubi_tuner.minimax_h3.mxfp8_attention import register_mxfp8_dw_state_hooks
+
+            self._mxfp8_dw_state_hooks = register_mxfp8_dw_state_hooks(accelerator)
         return super()._register_hooks_and_resume(args, accelerator, network)
 
     @staticmethod

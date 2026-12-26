@@ -1988,9 +1988,9 @@ def setup_fft_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
     )
     parser.add_argument(
         "--h3_attention_mxfp8",
-        choices=("off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"),
+        choices=("off", "forward", "forward_dx", "forward_dx_tma_qkv_dw", "forward_dx_dw"),
         default="off",
-        help="experimental SM120 MXFP8 QKV and output projections for BF16 full fine-tuning",
+        help="experimental SM120 MXFP8 QKV and output projections for BF16 full fine-tuning (forward_dx_dw adds independent-seed stochastic-rounded MXFP8 weight gradients)",
     )
     parser.add_argument(
         "--h3_bf16_tma_dw",

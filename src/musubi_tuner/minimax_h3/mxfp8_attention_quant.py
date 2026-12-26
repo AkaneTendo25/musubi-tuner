@@ -112,6 +112,88 @@ def _quantize_mx32_kernel(
     tl.store(scales_out + offset, encoded_scale)
 
 
+@triton.jit
+def _quantize_mx32_transposed_kernel(
+    src,
+    q_out,
+    scales_out,
+    stride_k: tl.constexpr,
+    stride_r: tl.constexpr,
+    valid_rows,
+    valid_cols,
+    COLS: tl.constexpr,
+    SCALE_BLOCKS: tl.constexpr,
+    seed,
+    STOCHASTIC: tl.constexpr,
+    PAD_ROWS: tl.constexpr,
+    PAD_COLS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Coalesced read of row-major src[k, r] -> transpose -> block-32 MXFP8 quantize [r, k]."""
+    rows = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    k_idx = tl.program_id(1) * 128 + tl.arange(0, 128)
+    src_offset = k_idx[:, None].to(tl.int64) * stride_k + rows[None, :].to(tl.int64) * stride_r
+    if PAD_ROWS and PAD_COLS:
+        mask = (k_idx[:, None] < valid_cols) & (rows[None, :] < valid_rows)
+        v_t = tl.load(src + src_offset, mask=mask, other=0.0)
+    elif PAD_COLS:
+        v_t = tl.load(src + src_offset, mask=k_idx[:, None] < valid_cols, other=0.0)
+    elif PAD_ROWS:
+        v_t = tl.load(src + src_offset, mask=rows[None, :] < valid_rows, other=0.0)
+    else:
+        v_t = tl.load(src + src_offset)
+
+    v = tl.reshape(tl.trans(v_t).to(tl.float32), (BLOCK_R, 4, 32))
+    bits = v.to(tl.int32, bitcast=True)
+    absbits = bits & 0x7FFFFFFF
+    maxbits = tl.max(absbits, 2)
+    biased = (maxbits >> 23) & 255
+    mantissa = maxbits & 0x7FFFFF
+    invalid = biased == 255
+
+    exponent = biased - 127 - 8 + (mantissa > 0x600000).to(tl.int32)
+    exponent = tl.maximum(exponent, -126)
+    exponent = tl.minimum(exponent, 127)
+    exponent = tl.where(maxbits == 0, 0, exponent)
+    encoded_scale = tl.where(invalid, 255, exponent + 127).to(tl.uint8)
+    reciprocal = tl.exp2((-exponent).to(tl.float32))
+    norm = v * reciprocal[:, :, None]
+
+    component_exp = (absbits >> 23) & 255
+    component_mant = absbits & 0x7FFFFF
+    subnorm_mag = component_mant.to(tl.float32) * 1.1920928955078125e-7 * tl.exp2((-126 - exponent).to(tl.float32))[:, :, None]
+    subnorm = tl.where(bits < 0, -subnorm_mag, subnorm_mag)
+    norm = tl.where(component_exp == 0, subnorm, norm)
+    norm = tl.where(invalid[:, :, None], float("nan"), norm)
+
+    if STOCHASTIC:
+        mag = tl.abs(norm)
+        mag_bits = mag.to(tl.int32, bitcast=True)
+        step_exp = tl.maximum(((mag_bits >> 23) & 255) - 127 - 3, -9)
+        step = tl.exp2(step_exp.to(tl.float32))
+        units = mag / step
+        lower = tl.floor(units)
+        groups = tl.program_id(1) * 4 + tl.arange(0, 4)
+        lanes = tl.arange(0, 32)
+        rr = rows[:, None, None]
+        cc = groups[None, :, None] * 32 + lanes[None, None, :]
+        logical_offset = (rr * COLS + cc).to(tl.uint32)
+        u = tl.rand(seed, logical_offset)
+        rounded = (lower + (u < units - lower).to(tl.float32)) * step
+        rounded = tl.minimum(rounded, 448.0)
+        norm = tl.where(norm < 0.0, -rounded, rounded)
+
+    q_tile = tl.reshape(norm.to(tl.float8e4nv), (BLOCK_R, 128))
+    dst_offset = rows[:, None].to(tl.int64) * COLS + k_idx[None, :].to(tl.int64)
+    tl.store(q_out + dst_offset, q_tile)
+
+    r = rows[:, None]
+    s = (tl.program_id(1) * 4 + tl.arange(0, 4))[None, :]
+    tile = (r // 128) * SCALE_BLOCKS + s // 4
+    offset = tile * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + s % 4
+    tl.store(scales_out + offset, encoded_scale)
+
+
 def _check_matrix(x: torch.Tensor, name: str) -> None:
     if x.ndim != 2 or x.dtype != torch.bfloat16 or x.device.type != "cuda" or min(x.shape) <= 0:
         raise ValueError(f"{name} must be a positive BF16 CUDA matrix")
@@ -146,6 +228,36 @@ def _pack(
             rows != valid_rows,
             cols != valid_cols,
             num_warps=4,
+        )
+    return q, scales.view(torch.float8_e8m0fnu)
+
+
+def _pack_transposed(x: torch.Tensor, *, stochastic: bool = False, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack x.T directly into 128-aligned E4M3FN and swizzled E8M0 using coalesced row-major loads."""
+    _check_matrix(x, "MXFP8 input")
+    if x.stride(1) != 1:
+        return _pack(x, transpose=True, stochastic=stochastic, seed=seed)
+    valid_cols, valid_rows = x.shape
+    rows, cols = _round128(valid_rows), _round128(valid_cols)
+    q = torch.empty((rows, cols), device=x.device, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((rows, cols // 32), device=x.device, dtype=torch.uint8)
+    with torch.cuda.device(x.device):
+        _quantize_mx32_transposed_kernel[(rows // 32, cols // 128)](
+            x,
+            q,
+            scales,
+            x.stride(0),
+            x.stride(1),
+            valid_rows,
+            valid_cols,
+            cols,
+            cols // 128,
+            seed,
+            stochastic,
+            rows != valid_rows,
+            cols != valid_cols,
+            BLOCK_R=32,
+            num_warps=8,
         )
     return q, scales.view(torch.float8_e8m0fnu)
 

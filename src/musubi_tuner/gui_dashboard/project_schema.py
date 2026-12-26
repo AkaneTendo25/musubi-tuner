@@ -1414,7 +1414,7 @@ class H3FullFinetuneConfig(BaseModel):
     full_bf16: bool = True
     adafactor_triton: bool = False
     h3_apollo_mini: bool = False
-    h3_attention_mxfp8: Literal["off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"] = "off"
+    h3_attention_mxfp8: Literal["off", "forward", "forward_dx", "forward_dx_tma_qkv_dw", "forward_dx_dw"] = "off"
     h3_quartet2_ffn: bool = False
     h3_quartet2_backward: Literal["nvfp4"] = "nvfp4"
     h3_quartet2_bf16_tail: int = 0

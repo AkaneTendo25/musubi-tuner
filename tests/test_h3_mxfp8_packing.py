@@ -180,6 +180,7 @@ def test_checkpointed_block_wires_replay_scope_for_mxfp8_cache(monkeypatch, mock
     model.blocks_to_swap = 0
     model.offloader = None
     model._quartet2_engine = None
+    model.linear_cache_offloader = None
     model.activation_cpu_offloading = False
     model.reusable_activation_offloader = None
     model.checkpoint_keep = "none"
@@ -320,3 +321,19 @@ def test_cuda_checkpoint_cache_two_generations(monkeypatch, projection):
     for actual, expected in zip(cached, uncached, strict=True):
         for a, b in zip(actual, expected, strict=True):
             _assert_bits(a, b)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("shape", [(1808, 5376), (133, 259)])
+@pytest.mark.parametrize("stochastic", [False, True])
+def test_cuda_pack_transposed_matches_reference_pack(shape, stochastic):
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires SM120")
+    from musubi_tuner.minimax_h3.mxfp8_attention_quant import _pack, _pack_transposed
+
+    x = torch.randn(*shape, device="cuda", dtype=torch.bfloat16)
+    seed = 777 if stochastic else 0
+    actual = _pack_transposed(x, stochastic=stochastic, seed=seed)
+    expected = _pack(x, transpose=True, stochastic=stochastic, seed=seed)
+    for a, b in zip(actual, expected, strict=True):
+        _assert_bits(a, b)

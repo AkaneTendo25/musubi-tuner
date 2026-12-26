@@ -110,17 +110,18 @@ def model(blocks=1):
     return transformer
 
 
-@pytest.mark.parametrize("mode", ["forward", "forward_dx", mx.TMA_QKV_DW_MODE])
+@pytest.mark.parametrize("mode", ["forward", "forward_dx", mx.TMA_QKV_DW_MODE, mx.MXFP8_DW_MODE])
 def test_training_replay_eval_and_no_grad(monkeypatch, mode):
     monkeypatch.setattr(mx, "PROJECTIONS", {"qkv_proj": (4, 3), "out_proj": (3, 4)})
     calls = []
+    dw_calls = []
     tma_requests = []
     project = mx.project
 
-    def observe_project(x, weight, mx_dx, tma_dw):
+    def observe_project(x, weight, mx_dx, tma_dw, mx_dw=False):
         if tma_dw:
             tma_requests.append(tuple(weight.shape))
-        return project(x, weight, mx_dx, tma_dw)
+        return project(x, weight, mx_dx, tma_dw, mx_dw)
 
     monkeypatch.setattr(mx, "project", observe_project)
 
@@ -128,7 +129,13 @@ def test_training_replay_eval_and_no_grad(monkeypatch, mode):
         calls.append(tuple(weight.shape))
         return a.mm(weight.t()) + 0.125
 
+    def fake_native_dw(grad, activation, *, seed_g, seed_x):
+        assert seed_g != seed_x and 0 <= seed_g < (1 << 31) and 0 <= seed_x < (1 << 31)
+        dw_calls.append((grad.shape[1], activation.shape[1], seed_g, seed_x))
+        return grad.t().mm(activation) + 0.0625
+
     monkeypatch.setattr(mx, "_native_mx", fake_native)
+    monkeypatch.setattr(mx, "_native_mx_dw", fake_native_dw)
     transformer = model()
     block = transformer.blocks[0]
     weights = tuple(id(p) for p in transformer.parameters())
@@ -166,6 +173,12 @@ def test_training_replay_eval_and_no_grad(monkeypatch, mode):
         assert tma_requests and set(tma_requests) == {(4, 3)}
     else:
         assert not tma_requests
+    if mode == mx.MXFP8_DW_MODE:
+        assert len(dw_calls) == 4  # 2 generations x (qkv_proj + out_proj)
+        assert {(r, c) for r, c, _, _ in dw_calls} == {(4, 3), (3, 4)}
+        assert len({(sg, sx) for _, _, sg, sx in dw_calls}) == 4
+    else:
+        assert not dw_calls
 
     transformer.eval()
     calls.clear()
@@ -191,7 +204,7 @@ def test_compiled_forward_reuses_graph_after_warmup(monkeypatch):
     assert len(graphs) == 1
 
 
-@pytest.mark.parametrize("mode", ["forward", "forward_dx", mx.TMA_QKV_DW_MODE])
+@pytest.mark.parametrize("mode", ["forward", "forward_dx", mx.TMA_QKV_DW_MODE, mx.MXFP8_DW_MODE])
 def test_four_block_save_resume_lifecycle(monkeypatch, mode):
     monkeypatch.setattr(mx, "PROJECTIONS", {"qkv_proj": (4, 3), "out_proj": (3, 4)})
     calls = []
@@ -200,7 +213,13 @@ def test_four_block_save_resume_lifecycle(monkeypatch, mode):
         calls.append(True)
         return a.mm(weight.t()) + 0.125
 
+    def fake_native_dw(grad, activation, *, seed_g, seed_x):
+        calls.append(True)
+        return grad.t().mm(activation) + ((seed_g ^ seed_x) & 15) * 0.001
+
     monkeypatch.setattr(mx, "_native_mx", fake_native)
+    monkeypatch.setattr(mx, "_native_mx_dw", fake_native_dw)
+    mx.seed_mxfp8_dw_rng(42)
 
     def make():
         transformer = model(blocks=4)
@@ -227,7 +246,10 @@ def test_four_block_save_resume_lifecycle(monkeypatch, mode):
         validation = forward(first, x)
     assert not calls
     stream = io.BytesIO()
-    torch.save({"model": first.state_dict(), "optimizer": first_opt.state_dict()}, stream)
+    torch.save(
+        {"model": first.state_dict(), "optimizer": first_opt.state_dict(), "dw_rng": mx.mxfp8_dw_rng_state_dict()},
+        stream,
+    )
     stream.seek(0)
     saved = torch.load(stream, weights_only=True)
     resumed, resumed_opt = make()
@@ -239,6 +261,7 @@ def test_four_block_save_resume_lifecycle(monkeypatch, mode):
         sample = forward(resumed, x)
     assert not calls and torch.equal(sample, validation)
     step(first, first_opt, x)
+    mx.load_mxfp8_dw_rng_state_dict(saved["dw_rng"])
     step(resumed, resumed_opt, x)
     for a, b in zip(first.parameters(), resumed.parameters(), strict=True):
         assert torch.equal(a, b)
@@ -358,7 +381,7 @@ def test_tma_qkv_backward_dispatches_on_sm120(monkeypatch):
     torch.testing.assert_close(dw, dy.T @ x, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("mode", ["off", "forward_dx", mx.TMA_QKV_DW_MODE])
+@pytest.mark.parametrize("mode", ["off", "forward_dx", mx.TMA_QKV_DW_MODE, mx.MXFP8_DW_MODE])
 def test_full_finetune_passes_attention_mode_to_preflight(monkeypatch, mode):
     from musubi_tuner.minimax_h3_train import MiniMaxH3Trainer
     from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer
@@ -407,3 +430,99 @@ def test_full_trainer_cli_toml_and_install(monkeypatch):
     net = MiniMaxH3Trainer()._build_network(args, None, transformer, None, None)
     net.transformer.blocks[0].attn(torch.randn(1, 2, 3, dtype=torch.bfloat16)).sum().backward()
     assert len(calls) == 4
+
+
+def test_forward_dx_dw_compiled_graph_and_opcheck(monkeypatch):
+    monkeypatch.setattr(mx, "PROJECTIONS", {"qkv_proj": (4, 3), "out_proj": (3, 4)})
+    monkeypatch.setattr(mx, "_native_mx", lambda a, weight, **_: a.mm(weight.t()))
+    monkeypatch.setattr(mx, "_native_mx_dw", lambda grad, activation, *, seed_g, seed_x: grad.t().mm(activation))
+    x = torch.randn(2, 3, 7, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(5, 7, dtype=torch.bfloat16, requires_grad=True)
+    grad = torch.randn(2, 3, 5, dtype=torch.bfloat16)
+    assert all(value == "SUCCESS" for value in torch.library.opcheck(mx.project, (x, weight, True, False, True)).values())
+    assert all(
+        value == "SUCCESS"
+        for value in torch.library.opcheck(mx._backward, (grad, x.detach(), weight.detach(), True, False, True)).values()
+    )
+
+    transformer = model()
+    mx.install(transformer, mx.MXFP8_DW_MODE)
+    graphs = []
+
+    def backend(graph, _inputs):
+        graphs.append(graph)
+        return graph.forward
+
+    compiled = torch.compile(transformer.blocks[0].attn, backend=backend, fullgraph=True)
+    for _ in range(3):
+        inp = torch.randn(1, 7, 3, dtype=torch.bfloat16, requires_grad=True)
+        compiled(inp).sum().backward()
+    assert len(graphs) == 1
+
+
+def test_mxfp8_dw_rng_state_hooks_roundtrip(tmp_path):
+    save_hooks = []
+    load_hooks = []
+    acc = SimpleNamespace(
+        is_main_process=True,
+        register_save_state_pre_hook=lambda fn: save_hooks.append(fn) or fn,
+        register_load_state_pre_hook=lambda fn: load_hooks.append(fn) or fn,
+    )
+    mx.register_mxfp8_dw_state_hooks(acc)
+    mx.seed_mxfp8_dw_rng(123)
+    first_pair = mx._dw_sr_seeds.next_pair()
+    save_hooks[0]([], [], str(tmp_path))
+    expected_next = mx._dw_sr_seeds.next_pair()
+    assert expected_next != first_pair
+    mx.seed_mxfp8_dw_rng(999)
+    load_hooks[0]([], str(tmp_path))
+    assert mx._dw_sr_seeds.next_pair() == expected_next
+    # Missing or corrupt SR RNG state on forward_dx_dw resume must fail instead of replaying seeds.
+    empty_dir = tmp_path / "missing"
+    empty_dir.mkdir()
+    with pytest.raises(RuntimeError, match="missing MXFP8 dW SR RNG state"):
+        load_hooks[0]([], str(empty_dir))
+    (empty_dir / mx._DW_RNG_STATE_FILE).write_text("{bad json", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="cannot read MXFP8 dW SR RNG state"):
+        load_hooks[0]([], str(empty_dir))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("projection", ["qkv_proj", "out_proj"])
+def test_cuda_forward_dx_dw_sm120_end_to_end_and_rng_replay(projection):
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires SM120")
+
+    outputs, inputs = mx.PROJECTIONS[projection]
+    x = torch.randn((1, 1808, inputs), device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn((outputs, inputs), device="cuda", dtype=torch.bfloat16) * 0.02
+    grad = torch.randn((1, 1808, outputs), device="cuda", dtype=torch.bfloat16)
+
+    mx.seed_mxfp8_dw_rng(42)
+    snapshot = mx.mxfp8_dw_rng_state_dict()
+
+    x1 = x.detach().clone().requires_grad_(True)
+    w1 = weight.detach().clone().requires_grad_(True)
+    y1 = mx.project(x1, w1, True, False, True)
+    y1.backward(grad)
+
+    x2 = x.detach().clone().requires_grad_(True)
+    w2 = weight.detach().clone().requires_grad_(True)
+    y2 = mx.project(x2, w2, True, False, True)
+    y2.backward(grad)
+
+    assert torch.isfinite(x1.grad).all() and torch.isfinite(w1.grad).all()
+    assert not torch.equal(w1.grad, w2.grad)  # independent SR seeds per backward call
+
+    ref_dw = grad.reshape(-1, outputs).t().mm(x.reshape(-1, inputs)).float()
+    cos = F.cosine_similarity(w1.grad.float().flatten(), ref_dw.flatten(), dim=0).item()
+    assert cos > 0.99
+
+    # Restoring the host-side SR seed stream reproduces bit-exact dW.
+    mx.load_mxfp8_dw_rng_state_dict(snapshot)
+    x3 = x.detach().clone().requires_grad_(True)
+    w3 = weight.detach().clone().requires_grad_(True)
+    y3 = mx.project(x3, w3, True, False, True)
+    y3.backward(grad)
+    assert torch.equal(w1.grad, w3.grad)
+    assert torch.equal(x1.grad, x3.grad)
