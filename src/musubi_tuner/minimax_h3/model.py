@@ -1193,6 +1193,7 @@ class MiniMaxH3Transformer(nn.Module):
         self.linear_cache_max_ram_gib = 0.0
         self.linear_cache_offloader: LinearOutputOffloader | None = None
         self._linear_cache_enabled_blocks: set[int] = set()
+        self.bf16_tma_dw = False
         self._checkpoint_saved = SavedActivations()
         self._checkpointed_blocks = 0
         self.activation_cpu_offloading = False
@@ -1356,11 +1357,27 @@ class MiniMaxH3Transformer(nn.Module):
             self._linear_cache_enabled_blocks.clear()
             return
         self.linear_cache_offloader = LinearOutputOffloader(max_ram_gib=self.linear_cache_max_ram_gib)
+        active_tags = set(LINEAR_CACHE_TAGS[self.linear_cache_mode])
         for block in self.blocks:
-            wrap_cached_linear(block.attn.qkv_proj, "qkv")
-            wrap_cached_linear(block.attn.out_proj, "out")
-            wrap_cached_linear(block.mlp.fc1, "fc1")
-            wrap_cached_linear(block.mlp.fc2, "fc2")
+            if "qkv" in active_tags:
+                wrap_cached_linear(block.attn.qkv_proj, "qkv")
+            if "out" in active_tags:
+                wrap_cached_linear(block.attn.out_proj, "out")
+            if "fc1" in active_tags:
+                wrap_cached_linear(block.mlp.fc1, "fc1")
+            if "fc2" in active_tags:
+                wrap_cached_linear(block.mlp.fc2, "fc2")
+
+    def set_bf16_tma_dw(self, enabled: bool) -> int:
+        from musubi_tuner.minimax_h3.tma_qkv_dw import wrap_bf16_tma_dw_linear
+
+        self.bf16_tma_dw = bool(enabled)
+        count = 0
+        for block in self.blocks:
+            for layer in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
+                if wrap_bf16_tma_dw_linear(layer, enabled=self.bf16_tma_dw):
+                    count += 1
+        return count
 
     def _begin_checkpoint_pass(self) -> None:
         remaining = self.attention_cache_blocks

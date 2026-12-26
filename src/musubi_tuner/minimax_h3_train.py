@@ -217,6 +217,11 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             raise ValueError(f"unsupported MXFP8 attention mode: {mx_mode}")
         if mx_mode != "off" and getattr(args, "h3_checkpoint_keep", "none") not in {"none", "attention"}:
             raise ValueError("--h3_attention_mxfp8 cannot use --h3_checkpoint_keep qkv/adaln/mlp")
+        if getattr(args, "h3_bf16_tma_dw", False):
+            if getattr(args, "h3_checkpoint_keep", "none") not in {"none", "attention"}:
+                raise ValueError("--h3_bf16_tma_dw cannot use --h3_checkpoint_keep qkv/adaln/mlp")
+            if getattr(args, "compile", False) and getattr(args, "compile_fullgraph", False):
+                raise ValueError("--h3_bf16_tma_dw uses an eager linear boundary; --compile_fullgraph is unsupported")
         if getattr(args, "h3_linear_cache_blocks", 0):
             if getattr(args, "h3_quartet2_ffn", False):
                 raise ValueError("--h3_linear_cache_blocks cannot be combined with --h3_quartet2_ffn")
@@ -392,6 +397,10 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             from musubi_tuner.minimax_h3.mxfp8_attention import preflight
 
             preflight(accelerator.device, getattr(args, "h3_attention_mxfp8", "off"))
+        if getattr(args, "h3_bf16_tma_dw", False):
+            from musubi_tuner.minimax_h3.tma_qkv_dw import preflight_bf16_tma_dw
+
+            preflight_bf16_tma_dw(accelerator.device)
         if getattr(args, "h3_quartet2_ffn", False):
             from musubi_tuner.minimax_h3.quartet2_ffn import load_quartet2_backend
 
@@ -443,6 +452,9 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
 
             install(transformer, mx_mode)
             logger.info("MiniMax H3 MXFP8 attention training mode: %s", mx_mode)
+        if getattr(args, "h3_bf16_tma_dw", False):
+            wrapped = transformer.set_bf16_tma_dw(True)
+            logger.info("MiniMax H3 BF16 TMA dW enabled on %d main-block linear projections", wrapped)
         self._adaln_reduced = getattr(transformer, TABLE_KEY, None) is not None
         if self._adaln_reduced:
             reduced = [p for n, p in transformer.named_parameters() if ADALN_INFIX in n and p.requires_grad]
@@ -725,6 +737,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         )
         if getattr(args, "h3_attention_mxfp8", "off") != "off":
             metadata["ss_h3_attention_mxfp8"] = args.h3_attention_mxfp8
+        if getattr(args, "h3_bf16_tma_dw", False):
+            metadata["ss_h3_bf16_tma_dw"] = "True"
         if args.h3_freeze_blocks:
             metadata["ss_h3_freeze_blocks"] = args.h3_freeze_blocks
         if args.h3_freeze_params:
@@ -754,6 +768,11 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         choices=("off", "forward", "forward_dx", "forward_dx_tma_qkv_dw"),
         default="off",
         help="experimental SM120 MXFP8 QKV and output projections for BF16 full fine-tuning",
+    )
+    parser.add_argument(
+        "--h3_bf16_tma_dw",
+        action="store_true",
+        help="use SM120 BF16 TMA weight-gradient kernel (128x128x32) for eligible main-block Linear projections (QKV/Out/FC1/FC2) during BF16 full fine-tuning",
     )
     parser.add_argument(
         "--skip_final_save",

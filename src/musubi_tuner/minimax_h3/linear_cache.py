@@ -483,6 +483,7 @@ class _CachedLinear(torch.autograd.Function):
         bias: torch.Tensor | None,
         cache: LinearOutputCache,
         tag: str,
+        tma_dw: bool = False,
     ) -> torch.Tensor:
         device_type = x.device.type
         if torch.is_autocast_enabled(device_type):
@@ -516,6 +517,7 @@ class _CachedLinear(torch.autograd.Function):
         ctx.x_dtype = x.dtype
         ctx.w_dtype = weight.dtype
         ctx.b_dtype = bias.dtype if bias is not None else None
+        ctx.tma_dw = tma_dw
         return ret
 
     @staticmethod
@@ -531,14 +533,19 @@ class _CachedLinear(torch.autograd.Function):
         if ctx.needs_input_grad[1]:
             g2 = g.reshape(-1, w_in.shape[0])
             x2 = x_in.reshape(-1, w_in.shape[1])
-            grad_w = torch.matmul(g2.t(), x2)
+            if ctx.tma_dw:
+                from musubi_tuner.minimax_h3.tma_qkv_dw import compute_weight_grad
+
+                grad_w = compute_weight_grad(g2, x2)
+            else:
+                grad_w = torch.matmul(g2.t(), x2)
             if grad_w.dtype != ctx.w_dtype:
                 grad_w = grad_w.to(ctx.w_dtype)
         if ctx.has_bias and ctx.needs_input_grad[2]:
             grad_b = g.reshape(-1, w_in.shape[0]).sum(dim=0)
             if ctx.b_dtype is not None and grad_b.dtype != ctx.b_dtype:
                 grad_b = grad_b.to(ctx.b_dtype)
-        return grad_x, grad_w, grad_b, None, None
+        return grad_x, grad_w, grad_b, None, None, None
 
 
 def wrap_cached_linear(linear: nn.Linear, tag: str) -> None:
@@ -550,9 +557,14 @@ def wrap_cached_linear(linear: nn.Linear, tag: str) -> None:
     @torch.compiler.disable
     def forward(module: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         cache = _active_linear_cache.get()
+        use_tma_dw = bool(getattr(module, "_h3_bf16_tma_dw", False))
         if cache is None or tag not in cache.tags:
+            if use_tma_dw and torch.is_grad_enabled() and module.weight.requires_grad:
+                from musubi_tuner.minimax_h3.tma_qkv_dw import _Bf16TmaDwLinear
+
+                return _Bf16TmaDwLinear.apply(x, module.weight, module.bias)
             return base_forward(x)
-        return _CachedLinear.apply(x, module.weight, module.bias, cache, tag)
+        return _CachedLinear.apply(x, module.weight, module.bias, cache, tag, use_tma_dw)
 
     linear.forward = types.MethodType(forward, linear)
     linear._h3_linear_cache_wrapped = True
