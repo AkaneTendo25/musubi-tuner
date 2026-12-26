@@ -217,6 +217,11 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             raise ValueError(f"unsupported MXFP8 attention mode: {mx_mode}")
         if mx_mode != "off" and getattr(args, "h3_checkpoint_keep", "none") not in {"none", "attention"}:
             raise ValueError("--h3_attention_mxfp8 cannot use --h3_checkpoint_keep qkv/adaln/mlp")
+        if getattr(args, "h3_linear_cache_blocks", 0):
+            if getattr(args, "h3_quartet2_ffn", False):
+                raise ValueError("--h3_linear_cache_blocks cannot be combined with --h3_quartet2_ffn")
+            if mx_mode != "off" and getattr(args, "h3_linear_cache_mode", "ffn_out") != "fc1":
+                raise ValueError("--h3_linear_cache_blocks with --h3_attention_mxfp8 supports --h3_linear_cache_mode fc1 only")
         if (
             getattr(args, "h3_quartet2_ffn", False)
             or getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4"

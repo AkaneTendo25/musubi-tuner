@@ -38,6 +38,13 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from musubi_tuner.minimax_h3.attention_cache import AttentionCache, attention_cache_context, cached_attention
+from musubi_tuner.minimax_h3.linear_cache import (
+    LINEAR_CACHE_TAGS,
+    LinearOutputOffloader,
+    linear_cache_context,
+    validate_linear_cache_mode,
+    wrap_cached_linear,
+)
 from musubi_tuner.minimax_h3.mxfp8_attention import (
     mxfp8_replay_scope_context,
     mxfp8_weight_cache_enabled,
@@ -1181,6 +1188,11 @@ class MiniMaxH3Transformer(nn.Module):
         self._swapped_block_set_cache: frozenset[int] | None = None
         self.checkpoint_keep = "none"
         self.attention_cache_blocks = 0
+        self.linear_cache_blocks = 0
+        self.linear_cache_mode = "ffn_out"
+        self.linear_cache_max_ram_gib = 0.0
+        self.linear_cache_offloader: LinearOutputOffloader | None = None
+        self._linear_cache_enabled_blocks: set[int] = set()
         self._checkpoint_saved = SavedActivations()
         self._checkpointed_blocks = 0
         self.activation_cpu_offloading = False
@@ -1328,14 +1340,46 @@ class MiniMaxH3Transformer(nn.Module):
             raise ValueError("H3 attention cache block count must be between zero and the number of main blocks")
         self.attention_cache_blocks = blocks
 
+    def set_linear_cache(self, blocks: int, mode: str = "ffn_out", max_ram_gib: float = 0.0) -> None:
+        if blocks < 0 or blocks > len(self.blocks):
+            raise ValueError("H3 linear cache block count must be between zero and the number of main blocks")
+        mode = validate_linear_cache_mode(mode)
+        if max_ram_gib < 0.0:
+            raise ValueError("H3 linear cache max_ram_gib must be non-negative")
+        self.linear_cache_blocks = blocks
+        self.linear_cache_mode = mode
+        self.linear_cache_max_ram_gib = float(max_ram_gib)
+        if blocks == 0:
+            if self.linear_cache_offloader is not None:
+                self.linear_cache_offloader.release_gpu_staging()
+            self.linear_cache_offloader = None
+            self._linear_cache_enabled_blocks.clear()
+            return
+        self.linear_cache_offloader = LinearOutputOffloader(max_ram_gib=self.linear_cache_max_ram_gib)
+        for block in self.blocks:
+            wrap_cached_linear(block.attn.qkv_proj, "qkv")
+            wrap_cached_linear(block.attn.out_proj, "out")
+            wrap_cached_linear(block.mlp.fc1, "fc1")
+            wrap_cached_linear(block.mlp.fc2, "fc2")
+
     def _begin_checkpoint_pass(self) -> None:
         remaining = self.attention_cache_blocks
         if remaining and (self.checkpoint_keep != "none" or self.activation_cpu_offloading):
             raise ValueError("H3 attention side-cache cannot be combined with SAC or activation CPU offload")
+        linear_remaining = self.linear_cache_blocks
+        if linear_remaining and (self.checkpoint_keep != "none" or self.activation_cpu_offloading):
+            raise ValueError("H3 linear output cache cannot be combined with SAC or activation CPU offload")
+        self._linear_cache_enabled_blocks.clear()
         for index, block in enumerate(self.blocks):
-            enabled = remaining > 0 and self._is_checkpointed(index)
+            is_ckpt = self._is_checkpointed(index)
+            enabled = remaining > 0 and is_ckpt
             block.attn.attention_cache_enabled = enabled
             remaining -= int(enabled)
+            if linear_remaining > 0 and is_ckpt:
+                self._linear_cache_enabled_blocks.add(index)
+                linear_remaining -= 1
+        if self.linear_cache_offloader is not None and torch.is_grad_enabled():
+            self.linear_cache_offloader.begin_forward()
         self._checkpoint_saved.reset()
         self._checkpointed_blocks = 0
 
@@ -1612,6 +1656,8 @@ class MiniMaxH3Transformer(nn.Module):
 
     def offload_block_swap_to_cpu(self) -> None:
         """Evacuate the transformer, including the active swap ring, between sequential inference stages."""
+        if self.linear_cache_offloader is not None:
+            self.linear_cache_offloader.release_gpu_staging()
         if not self.blocks_to_swap:
             self.to("cpu")
             return
@@ -1630,6 +1676,8 @@ class MiniMaxH3Transformer(nn.Module):
             self._move_layer_streaming_non_linears(self.offloader.device)
 
     def switch_block_swap_for_inference(self) -> None:
+        if self.linear_cache_offloader is not None:
+            self.linear_cache_offloader.release_gpu_staging()
         if self.blocks_to_swap:
             if self.offloader is None:
                 raise RuntimeError("MiniMax H3 block swap is enabled without an offloader")
@@ -1668,6 +1716,12 @@ class MiniMaxH3Transformer(nn.Module):
         # outlives forward until backward/graph disposal, independently of ring slots.
         cache = AttentionCache() if block.attn.attention_cache_enabled else None
         mx_scope = new_mxfp8_replay_scope() if mxfp8_weight_cache_enabled() else None
+        lin_cache = None
+        if self.linear_cache_offloader is not None and block_index in self._linear_cache_enabled_blocks:
+            lin_cache = self.linear_cache_offloader.make_block_cache(
+                block_index,
+                frozenset(LINEAR_CACHE_TAGS[self.linear_cache_mode]),
+            )
 
         def forward(value: torch.Tensor) -> torch.Tensor:
             # The dense trainable ring advances from forward order to reverse
@@ -1675,10 +1729,13 @@ class MiniMaxH3Transformer(nn.Module):
             # module backward hooks and does not need this second wait.
             if self.blocks_to_swap and getattr(self.offloader, "recompute_requires_wait", False):
                 self.offloader.wait_for_block(block_index)
+            if lin_cache is not None and lin_cache.has_pending_recompute():
+                lin_cache.on_recompute_enter()
             block.attn.reference_sparse_layout = reference_sparse_layout
             with (
                 self._quartet2_block_scope(quartet_token),
                 attention_cache_context(cache),
+                linear_cache_context(lin_cache),
                 mxfp8_replay_scope_context(mx_scope),
             ):
                 return block(
@@ -1703,7 +1760,10 @@ class MiniMaxH3Transformer(nn.Module):
             self._checkpointed_blocks += 1
             context_fn = checkpoint_context_fn(self.checkpoint_keep, self._checkpoint_saved)
             return checkpoint(forward, hidden_states, use_reentrant=False, context_fn=context_fn)
-        return checkpoint(forward, hidden_states, use_reentrant=False)
+        result = checkpoint(forward, hidden_states, use_reentrant=False)
+        if lin_cache is not None and self.linear_cache_offloader is not None:
+            self.linear_cache_offloader.note_block_forward_done(lin_cache.block_key, hidden_states.device)
+        return result
 
     def _time_embedding(self, timestep: torch.Tensor) -> torch.Tensor:
         if self.time_embedder is not None:
@@ -1857,6 +1917,8 @@ class MiniMaxH3Transformer(nn.Module):
             if self.blocks_to_swap:
                 self.offloader.submit_move_blocks_forward(self.blocks, block_index)
         self._verify_checkpoint_pass()
+        if self.linear_cache_offloader is not None and torch.is_grad_enabled():
+            self.linear_cache_offloader.prefetch_last_block()
         outputs = []
         for state, context in zip(states, contexts):
             with context():
@@ -1909,6 +1971,8 @@ class MiniMaxH3Transformer(nn.Module):
             if self.blocks_to_swap:
                 self.offloader.submit_move_blocks_forward(self.blocks, block_index)
         self._verify_checkpoint_pass()
+        if self.linear_cache_offloader is not None and torch.is_grad_enabled():
+            self.linear_cache_offloader.prefetch_last_block()
         return self._finalize(state)
 
     def _prepare(
