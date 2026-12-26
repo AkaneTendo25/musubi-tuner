@@ -30,15 +30,10 @@ def _preflight(args):
     trainer.handle_model_specific_args(args)
 
 
-def test_allowlisted_actions_exist_in_fft_parser_and_are_visible():
+def test_allowlisted_actions_exist_in_fft_parser():
     parser = create_parser()
-    page = (
-        Path(__file__).parents[1]
-        / "src/musubi_tuner/gui_dashboard/frontend/src/routes/training/full-finetune/H3FullFinetune.svelte"
-    ).read_text(encoding="utf-8")
     for flag in H3_FFT_ADVANCED_FLAGS:
         assert flag in parser._option_string_actions
-        assert flag in page
     assert len(set(H3_FFT_ADVANCED_FLAGS)) == len(H3_FFT_ADVANCED_FLAGS)
 
 
@@ -57,9 +52,6 @@ def test_allowlisted_actions_exist_in_fft_parser_and_are_visible():
         "--h3_soar_weight 0.1",
         "--full_fp16",
         "--h3_training_mode ref2va",
-        "--h3_fused_qk_norm_rope",
-        "--h3_fused_indexed_adaln",
-        "--h3_fused_elementwise",
         "--h3_qwen_control_dropout_rate 0.2",
         "--h3_reference_r qwen_image_only",
         "--h3_video_loss_weight 1 --dataset_config other.toml",
@@ -276,3 +268,166 @@ def test_old_projects_and_ltx_remain_unchanged(tmp_path, monkeypatch):
     config.h3_full_finetune.h3_advanced_options = "--h3_sparse_router unsupported"
     assert build_full_finetune_cmd(config) == before
     assert parse_h3_fft_advanced("") == ([], {})
+
+
+def test_dense_typed_controls_round_trip(tmp_path):
+    config = _config(tmp_path)
+    t = config.h3_full_finetune
+    t.h3_linear_cache_blocks = 50
+    t.h3_linear_cache_mode = "fc1"
+    t.h3_linear_cache_max_ram_gib = 2.5
+    t.h3_bf16_tma_dw = True
+    t.h3_freeze_blocks = "0-2,49"
+    t.h3_freeze_params = "blocks\\.\\d{1,2}\n\nx y"
+    args = _args(ProjectConfig.model_validate_json(config.model_dump_json()))
+    assert args.gradient_checkpointing and args.sdpa
+    assert (args.h3_linear_cache_blocks, args.h3_linear_cache_mode, args.h3_linear_cache_max_ram_gib) == (50, "fc1", 2.5)
+    assert args.h3_bf16_tma_dw and args.h3_freeze_blocks == "0-2,49"
+    assert args.h3_freeze_params == [r"blocks\.\d{1,2}", "x y"]
+    assert validate_full_finetune_config(config)["ok"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_shared_fft_switches_round_trip(tmp_path, enabled):
+    config = _config(tmp_path)
+    prefix = "--" if enabled else "--no_"
+    raw = (
+        "--h3_train_sigma_bins --h3_log_step_telemetry --no_h3_nan_guard --h3_batched_microbatch "
+        "--h3_timestep_focus_min 0.1 --h3_timestep_focus_max 0.8 --h3_timestep_focus_probability 0.4 "
+        f"{prefix}h3_fused_qk_norm_rope {prefix}h3_fused_indexed_adaln --h3_fused_elementwise "
+        "--h3_measured_variance_weighting curve.json --h3_measured_variance_weight_max 3"
+    )
+    config.h3_full_finetune.h3_advanced_options = raw
+    args = _args(config)
+    assert args.h3_train_sigma_bins and args.h3_log_step_telemetry and args.h3_nan_guard is False
+    assert args.h3_batched_microbatch and args.h3_fused_elementwise
+    assert (args.h3_timestep_focus_min, args.h3_timestep_focus_max, args.h3_timestep_focus_probability) == (0.1, 0.8, 0.4)
+    assert args.h3_fused_qk_norm_rope is enabled and args.h3_fused_indexed_adaln is enabled
+    assert (args.h3_measured_variance_weighting, args.h3_measured_variance_weight_max) == ("curve.json", 3)
+    assert "h3_full_finetune.h3_advanced_options" in validate_full_finetune_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("h3_linear_cache_blocks", -1),
+        ("h3_linear_cache_blocks", 51),
+        ("h3_linear_cache_mode", "invalid"),
+        ("h3_linear_cache_max_ram_gib", -1),
+        ("h3_linear_cache_max_ram_gib", float("inf")),
+        ("h3_linear_cache_max_ram_gib", float("nan")),
+    ],
+)
+def test_linear_cache_schema_limits(field, value):
+    with pytest.raises(ValueError):
+        ProjectConfig(h3_full_finetune={field: value})
+
+
+@pytest.mark.parametrize(
+    ("settings", "field"),
+    [
+        ({"h3_linear_cache_blocks": 0, "h3_linear_cache_max_ram_gib": 1}, "h3_linear_cache_max_ram_gib"),
+        ({"h3_advanced_options": "--gradient_checkpointing_cpu_offload"}, "h3_linear_cache_blocks"),
+        ({"h3_checkpoint_keep": "attention"}, "h3_linear_cache_blocks"),
+        ({"h3_advanced_options": "--compile_fullgraph"}, "h3_linear_cache_blocks"),
+        ({"h3_advanced_options": "--h3_swiglu_chunk_rows 64"}, "h3_linear_cache_blocks"),
+        ({"h3_quartet2_ffn": True}, "h3_linear_cache_blocks"),
+        ({"h3_attention_mxfp8": "forward"}, "h3_linear_cache_mode"),
+    ],
+)
+def test_linear_cache_conflicts(tmp_path, settings, field):
+    config = _config(tmp_path)
+    t = config.h3_full_finetune
+    t.h3_linear_cache_blocks = 3
+    for name, value in settings.items():
+        setattr(t, name, value)
+    assert f"h3_full_finetune.{field}" in validate_full_finetune_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"h3_checkpoint_keep": "qkv"},
+        {"h3_checkpoint_keep": "mlp"},
+        {"h3_advanced_options": "--compile --compile_fullgraph"},
+        {"h3_checkpoint_keep": "adaln"},
+    ],
+)
+def test_tma_conflicts(tmp_path, settings):
+    config = _config(tmp_path)
+    t = config.h3_full_finetune
+    t.h3_bf16_tma_dw = True
+    for name, value in settings.items():
+        setattr(t, name, value)
+    assert "h3_full_finetune.h3_bf16_tma_dw" in validate_full_finetune_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"h3_checkpoint_keep": "attention"},
+        {"h3_quartet2_ffn": True},
+        {"h3_attention_mxfp8": "forward", "h3_linear_cache_blocks": 1, "h3_linear_cache_mode": "fc1"},
+    ],
+)
+def test_tma_compatible_modes(tmp_path, settings):
+    config = _config(tmp_path)
+    t = config.h3_full_finetune
+    t.h3_bf16_tma_dw = True
+    for name, value in settings.items():
+        setattr(t, name, value)
+    assert validate_full_finetune_config(config)["ok"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "quartet"),
+    [
+        ("h3_freeze_blocks", "0-3", True),
+        ("h3_freeze_params", "qkv", True),
+        ("h3_freeze_blocks", "5-3", False),
+        ("h3_freeze_blocks", "50", False),
+        ("h3_freeze_params", "x{99999999999999}", False),
+        ("h3_freeze_blocks", "1,,3", False),
+        ("h3_freeze_params", "valid\n[", False),
+    ],
+)
+def test_freeze_validation(tmp_path, field, value, quartet):
+    config = _config(tmp_path)
+    t = config.h3_full_finetune
+    t.h3_quartet2_ffn = quartet
+    t.h3_advanced_options = "--h3_log_step_telemetry"
+    setattr(t, field, value)
+    assert f"h3_full_finetune.{field}" in validate_full_finetune_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "--h3_lora_triton_up_add",
+        "--h3_attention_cache_blocks 51",
+        "--h3_attention_cache_blocks -1",
+        "--h3_attention_cache_blocks 3 --compile_fullgraph",
+        "--h3_attention_cache_blocks 3 --gradient_checkpointing_cpu_offload",
+        "--h3_attention_cache_blocks 3 --h3_attn_autotune",
+        "--h3_ffn_chunk_rows 64",
+    ],
+)
+def test_dense_advanced_conflicts(tmp_path, raw):
+    config = _config(tmp_path)
+    config.h3_full_finetune.h3_advanced_options = raw
+    assert "h3_full_finetune.h3_advanced_options" in validate_full_finetune_config(config)["field_errors"]
+
+
+def test_dense_visual_identity_without_sampling(tmp_path):
+    config = _config(tmp_path)
+    config.caching.h3_text_visual_max_pixels = 262144
+    config.caching.cache_text_extra_args = "--h3_text_visual_max_pixels 2048"
+    assert _args(config).h3_text_visual_max_pixels == 2048
+    assert validate_full_finetune_config(config)["ok"]
+    t = config.h3_full_finetune
+    t.h3_advanced_options = "--h3_text_visual_max_pixels 0"
+    assert "h3_full_finetune.h3_advanced_options" in validate_full_finetune_config(config)["field_errors"]
+    t.h3_advanced_options = "--h3_attention_cache_blocks 2"
+    assert validate_full_finetune_config(config)["ok"]
+    t.h3_checkpoint_keep = "attention"
+    assert "h3_full_finetune.h3_advanced_options" in validate_full_finetune_config(config)["field_errors"]

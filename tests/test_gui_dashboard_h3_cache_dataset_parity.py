@@ -120,6 +120,8 @@ def test_trailing_flags_and_dop_validation_use_effective_parser_values(tmp_path)
     c.h3_dop_class_prompt = "person"
     args = parsed_command(build_cache_text_cmd(config), "minimax_h3_cache_text_encoder_outputs.py", text_parser)
     assert args.h3_dop_caption_mode == "bare" and args.h3_dop_class_prompt == ""
+    assert "caching.h3_dop_caption_mode" in validate_cache_text_config(config)["field_errors"]
+    c.h3_dop_class_prompt = ""
     assert "caching.h3_dop_caption_mode" not in validate_cache_text_config(config)["field_errors"]
     c.cache_text_extra_args = "--h3_dop_cl person"
     assert "caching.h3_dop_caption_mode" in validate_cache_text_config(config)["field_errors"]

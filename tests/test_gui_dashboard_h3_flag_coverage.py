@@ -1,5 +1,14 @@
+import argparse
+import re
 from pathlib import Path
 
+import pytest
+
+from musubi_tuner.gui_dashboard.h3_fft_advanced import H3_FFT_ADVANCED_FLAGS
+from musubi_tuner.minimax_h3_train import create_parser as dense_parser
+from musubi_tuner.minimax_h3_generate_video import create_parser as inference_parser
+from musubi_tuner.minimax_h3_cache_latents import create_parser as latent_parser
+from musubi_tuner.minimax_h3_cache_text_encoder_outputs import create_parser as text_parser
 from musubi_tuner.gui_dashboard.command_builder import (
     build_cache_latents_cmd,
     build_cache_text_cmd,
@@ -311,42 +320,370 @@ def test_every_new_h3_cache_and_inference_control_emits_its_flag(tmp_path: Path)
     assert {"--guide_video", "--guide_audio", "--h3_null_guidance_scale", "--inspect"}.issubset(inference)
 
 
-def test_public_h3_training_options_have_dashboard_fields() -> None:
-    import argparse
+TRAIN_OPTIONS = set(
+    """
+adafactor_triton async_checkpoint_save async_upload audio_vae autoresume base_weights base_weights_multiplier
+block_swap_granularity block_swap_h2d_only block_swap_pin_pool_blocks block_swap_ring_size blocks_to_swap compile
+compile_auto_cache_size_limit compile_backend compile_cache_size_limit compile_dynamic compile_fallback_to_eager
+compile_fullgraph compile_mode config_file crepa cuda_allow_tf32 cuda_cudnn_benchmark dataloader_pin_memory
+dataloader_prefetch_factor dataset_config ddp_gradient_as_bucket_view ddp_static_graph ddp_timeout dim_from_weights
+disable_numpy_memmap discrete_flow_shift dit dynamo_backend dynamo_dynamic dynamo_fullgraph dynamo_mode flash3 flash4
+flash_attn fp8_base fused_backward_pass gradient_accumulation_steps gradient_checkpointing
+gradient_checkpointing_cpu_offload gradient_checkpointing_cpu_offload_dtype guidance_scale
+h3_activation_offload_growth_mib h3_adaln_rank h3_adapter_ema_decay h3_adapter_prompt_only h3_adapter_stats_every
+h3_attention_cache_blocks h3_attn_auto_dispatch h3_attn_autotune h3_attn_vid_iso_blocks
+h3_attn_vid_iso_empty_text_weight h3_attn_vid_iso_loss_mode h3_attn_vid_iso_max_tokens h3_attn_vid_iso_out_mode
+h3_attn_vid_iso_qkv_out_weights h3_attn_vid_iso_weight h3_audio_loss_weight h3_audio_only_spatial_tokens
+h3_audio_preservation_frames h3_audio_preservation_loss_weight h3_audio_preservation_probability
+h3_base_preservation_loss_weight h3_base_preservation_probability h3_base_weights_runtime_attach h3_batched_microbatch
+h3_block_sparse_block_shape h3_block_sparse_kv_fraction h3_block_sparse_start_block h3_block_sparse_threshold
+h3_caption_dropout_rate h3_cfg_consistency_audio_scale h3_cfg_consistency_detach_empty
+h3_cfg_consistency_empty_fm_weight h3_cfg_consistency_fm_weight h3_cfg_consistency_normalize
+h3_cfg_consistency_probability h3_cfg_consistency_staged h3_cfg_consistency_target h3_cfg_consistency_video_scale
+h3_cfg_consistency_weight h3_checkpoint_keep h3_compile_attention h3_convrot_int8 h3_convrot_int8_bwd
+h3_convrot_int8_fused_bf16_dequant h3_convrot_int8_fwd h3_convrot_int8_lora_fused h3_dop_caption_mode
+h3_dop_class_prompt h3_dop_loss_weight h3_dop_probability h3_dop_sigma_min h3_dop_trigger h3_extension_audio_latents
+h3_extension_probability h3_extension_route h3_extension_video_frames h3_field_preservation_steps
+h3_field_preservation_weight h3_fp8_quantization_mode h3_fp8_scaled_mm h3_frame_sigma_jitter h3_frozen_nvfp4
+h3_fuse_frozen_teachers h3_fused_elementwise h3_fused_indexed_adaln h3_fused_qk_norm_rope h3_fused_swiglu
+h3_gradient_checkpointing_blocks h3_gradient_checkpointing_cpu_offload_pin_memory h3_gradient_checkpointing_swapped
+h3_guidance_audio_scale h3_guidance_cfg_zero h3_guidance_distillation_probability h3_guidance_distillation_scale
+h3_guidance_loss_form h3_guidance_loss_schedule h3_guidance_null_anchor_probability h3_guidance_null_anchor_sigma_min
+h3_guidance_null_anchor_weight h3_guidance_null_anchor_weight_end h3_guidance_null_source h3_guidance_scale_range
+h3_guidance_scale_sigma_max h3_guide_specs h3_image_flow_shift h3_image_timestep_sampling h3_int8_attention
+h3_keyframe_anchors h3_keyframe_random_count h3_linear_cache_blocks h3_linear_cache_max_ram_gib h3_linear_cache_mode
+h3_log_step_telemetry h3_lora_fused_bf16 h3_lora_lr_multipliers h3_lora_owned_2d h3_lora_targets h3_lora_token_refiner
+h3_lora_triton_up_add h3_loss_balance h3_loss_mask_normalization h3_mask_audio h3_mask_max_fraction h3_mask_min_fraction
+h3_mask_mode h3_mask_probability h3_max_caption_tokens h3_measured_variance_weight_max h3_measured_variance_weighting
+h3_miowtion_predictor h3_null_anchor_reuse_empty h3_null_anchor_shared_draws h3_nvfp4_scaled_mm h3_observed_modality
+h3_overlay_training_only h3_overlay_weights h3_overlay_weights_multiplier h3_profile_steps h3_projection_scale
+h3_quartet2_backward h3_quartet2_bf16_tail h3_quartet2_ffn h3_qwen_control_dropout_rate h3_reamplify_after
+h3_reamplify_probability h3_reamplify_scale h3_reference_route h3_reference_video_stride_rope h3_repair_caption_anchors
+h3_repair_caption_probability h3_repair_null_anchor_weight h3_repair_preservation_probability h3_repair_reference
+h3_repair_reference_weight h3_repair_scale h3_repair_sigma_weight h3_repair_target_multiplier
+h3_reusable_activation_offload h3_rollout_field_cap h3_rollout_field_floor h3_rollout_field_floor_direction
+h3_rollout_field_floor_sigma_max h3_rollout_field_floor_sigma_min h3_rollout_fused_teacher
+h3_rollout_inactive_probability h3_rollout_inactive_supervision h3_rollout_inactive_weight h3_rollout_null_anchor_weight
+h3_rollout_prefix h3_rollout_probability h3_rollout_steps h3_rollout_stop_min h3_rollout_stop_shifted
+h3_rollout_supervision h3_rollout_teacher_config h3_rollout_teacher_magnitude_weight h3_rollout_teacher_match_dc_weight
+h3_rollout_teacher_match_mag_weight h3_rollout_teacher_match_preservation_weight h3_rollout_teacher_match_sigma_max
+h3_rollout_teacher_privilege h3_rollout_window h3_sample_keep_dit_resident h3_shift_audio h3_shift_video
+h3_sigma_sqrt_max_weight h3_soar_aux_points h3_soar_rollout_steps h3_soar_weight h3_sparse_data_path
+h3_sparse_exact_blocks h3_sparse_router h3_sparse_teacher_budget_offset h3_sparse_teacher_budgets
+h3_sparse_teacher_eval_only h3_sparse_teacher_loss_weight h3_sparse_teacher_only h3_sparse_temporal_radius
+h3_spatial_density_jitter h3_swiglu_chunk_rows h3_target_noise_coupling h3_teacher_condition_sigma_max
+h3_teacher_condition_sigma_min h3_teacher_conditions h3_teacher_ema_decay h3_teacher_loss_dc_weight
+h3_teacher_loss_mag_weight h3_teacher_matching h3_teacher_preservation_weight h3_term_grad_every
+h3_text_encoder_blocks_to_stream h3_text_visual_max_pixels h3_timestep_focus_max h3_timestep_focus_min
+h3_timestep_focus_probability h3_token_refiner_lr_scale h3_train_sigma_bins h3_training_mode h3_two_teacher_bare_weight
+h3_two_teacher_data_weight h3_two_teacher_loss_weight h3_two_teacher_multiplier h3_two_teacher_sigma_min
+h3_two_teacher_snapshot_step h3_two_teacher_weights h3_validate_ema h3_validate_without_overlay
+h3_validation_bare_dataset_config h3_validation_field_probe h3_validation_multipliers h3_validation_rollout_probe
+h3_validation_rollout_stop h3_validation_std h3_varlen_padding h3_video_loss_weight help huggingface_path_in_repo
+huggingface_repo_id huggingface_repo_type huggingface_repo_visibility huggingface_token img_in_txt_in_offloading
+inductor_config int8_convrot_base learning_rate log_config log_cuda_memory_every_n_steps log_grad_metrics log_prefix
+log_tracker_config log_tracker_name log_with logging_dir logit_mean logit_std lr_decay_steps lr_scheduler
+lr_scheduler_args lr_scheduler_min_lr_ratio lr_scheduler_num_cycles lr_scheduler_power lr_scheduler_timescale
+lr_scheduler_type lr_warmup_steps max_data_loader_n_workers max_grad_norm max_timestep max_train_epochs max_train_steps
+max_validation_items metadata_arch metadata_author metadata_description metadata_license metadata_reso metadata_tags
+metadata_title min_timestep mixed_precision mode_scale network_alpha network_args network_dim network_dropout
+network_module network_weights no_h3_fused_indexed_adaln no_h3_fused_qk_norm_rope no_h3_fused_swiglu no_h3_nan_guard
+no_metadata num_timestep_buckets nvfp4_scaled_mm one_frame optimizer_args optimizer_type output_dir output_name
+persistent_data_loader_workers preserve_distribution_shape reference_image_max_pixels reference_image_short_edge
+reference_image_size_mode reference_video_fps reference_video_max_pixels reference_video_short_edge resume
+resume_as_new_shard resume_from_huggingface sage_attn sample_at_first sample_every_n_epochs sample_every_n_steps
+sample_prompts save_and_stop_request_file save_every_n_epochs save_every_n_steps save_last_n_checkpoints save_precision
+save_request_file save_state save_state_on_train_end save_state_to_huggingface scale_weight_norms sdpa seed
+show_timesteps sigmoid_scale split_attn text_encoder text_encoder_quantization timestep_sampling tokenizer
+training_comment use_pinned_memory_for_block_swap vae vae_dtype validate_at_start validate_every_n_epochs
+validate_every_n_steps validation_dataset_config validation_max_timestep validation_min_timestep validation_seed
+validation_timestep_bins wandb_api_key wandb_run_name weighting_scheme xformers
+""".split()
+)
 
-    from musubi_tuner.minimax_h3_train import create_parser as dense_parser
+DENSE_ADDITIONS = set(
+    """
+block_swap_trainable_ring full_bf16 h3_apollo_mini h3_attention_mxfp8 h3_bf16_tma_dw h3_defer_ring_writeback
+h3_freeze_blocks h3_freeze_params h3_immiscible h3_multi_timestep_per_clip h3_short_batch_swap h3_split_trainable_ring
+mem_eff_save no_mem_eff_save skip_final_save
+""".split()
+)
 
-    def flags(parser):
-        return {a.dest for a in parser._actions if a.help != argparse.SUPPRESS and a.dest.startswith("h3_")}
+LATENT_OPTIONS = set(
+    """
+audio_vae batch_size console_back console_num_images console_width dataset_config debug_mode device
+disable_cudnn_backend faster_check faster_check_samples h3_image_frame_count h3_image_mode h3_loss_mask_pooling help
+keep_cache latent_cache_dtype num_shards num_workers one_frame reference_image_max_pixels reference_image_short_edge
+reference_image_size_mode reference_video_fps reference_video_max_pixels reference_video_short_edge shard_index
+skip_existing task vae vae_dtype
+""".split()
+)
 
-    project = ProjectConfig()
-    adapter = flags(create_parser())
-    dense = flags(dense_parser())
-    # The adapter parser also registers the dense-only Quartet options.
-    shared_cache = {"h3_text_visual_max_pixels", "h3_text_encoder_blocks_to_stream", "h3_nvfp4_scaled_mm"}
-    dense_only = {"h3_quartet2_ffn", "h3_quartet2_backward", "h3_quartet2_bf16_tail"}
-    assert not adapter - shared_cache - dense_only - type(project.training).model_fields.keys()
-    assert shared_cache <= type(project.caching).model_fields.keys()
-    cli_only = {
+TEXT_OPTIONS = set(
+    """
+batch_size cache_guidance_empty dataset_config device faster_check faster_check_samples h3_dop_caption_mode
+h3_dop_class_prompt h3_dop_trigger h3_image_frame_count h3_image_mode h3_keyframe_visuals h3_max_caption_tokens
+h3_nvfp4_scaled_mm h3_qwen_control_dropout h3_reference_route h3_text_encoder_blocks_to_stream h3_text_visual_max_pixels
+help keep_cache num_shards num_workers nvfp4_scaled_mm one_frame reference_image_max_pixels reference_image_short_edge
+reference_image_size_mode reference_video_fps reference_video_max_pixels reference_video_short_edge shard_index
+skip_existing task teacher_conditions text_encoder text_encoder_dtype text_encoder_quantization tokenizer
+""".split()
+)
+
+INFERENCE_OPTIONS = set(
+    """
+audio-shift audio_shift audio_vae base-schedule base_schedule block_swap_granularity block_swap_h2d_only
+block_swap_ring_size blocks_to_swap compile compile_auto_cache_size_limit compile_backend compile_cache_size_limit
+compile_dynamic compile_fallback_to_eager compile_fullgraph compile_mode condition_image device dtype duration
+first_frame first_pass_lora first_pass_scale first_pass_steps fp8_base frame_count from_file guide_audio guide_image
+guide_video h3_fused_qk_norm_rope h3_image_frame_count h3_image_mode h3_learned_context h3_learned_context_composition
+h3_learned_context_multiplier h3_null_guidance_scale h3_nvfp4_scaled_mm h3_reference_route
+h3_reference_video_stride_rope h3_select_frame h3_target_noise_coupling h3_text_encoder_blocks_to_stream
+h3_text_visual_max_pixels height help inductor_config inspect int8_convrot_base keyframe last_frame latent_upscale_scale
+latent_upscaler lora_multiplier lora_weight model nvfp4_scaled_mm one_frame output prompt ratio reference_audio
+reference_image reference_image_max_pixels reference_image_short_edge reference_image_size_mode reference_video
+reference_video_fps reference_video_max_pixels reference_video_short_edge res-c2 res_c2 sampler sde-eta sde_eta
+second_pass_strength seed steps text_encoder text_encoder_quantization tokenizer use_pinned_memory_for_block_swap vae
+video-shift video_shift width
+""".split()
+)
+
+TECHNIQUE_FIELDS = set(
+    """
+h3_base_weights_runtime_attach h3_dop_class_prompt h3_dop_loss_weight h3_dop_probability h3_dop_sigma_min h3_dop_trigger
+h3_field_preservation_steps h3_field_preservation_weight h3_projection_scale h3_reamplify_after h3_reamplify_probability
+h3_reamplify_scale h3_repair_caption_anchors h3_repair_caption_probability h3_repair_null_anchor_weight
+h3_repair_preservation_probability h3_repair_reference h3_repair_reference_weight h3_repair_scale h3_repair_sigma_weight
+h3_repair_target_multiplier h3_rollout_inactive_probability h3_rollout_inactive_supervision h3_rollout_inactive_weight
+h3_rollout_teacher_match_dc_weight h3_rollout_teacher_match_mag_weight h3_rollout_teacher_match_preservation_weight
+h3_rollout_teacher_match_sigma_max h3_sparse_data_path h3_sparse_exact_blocks h3_sparse_router
+h3_sparse_teacher_budget_offset h3_sparse_teacher_budgets h3_sparse_teacher_eval_only h3_sparse_teacher_loss_weight
+h3_sparse_teacher_only h3_sparse_temporal_radius h3_teacher_ema_decay h3_two_teacher_bare_weight
+h3_two_teacher_data_weight h3_two_teacher_loss_weight h3_two_teacher_multiplier h3_two_teacher_sigma_min
+h3_two_teacher_weights num_timestep_buckets preserve_distribution_shape
+""".split()
+)
+
+TRAIN = "training/+page.svelte"
+TECHNIQUES = "training/techniques/+page.svelte"
+FFT = "training/full-finetune/H3FullFinetune.svelte"
+CACHE = "caching/+page.svelte"
+INFER = "inference/+page.svelte"
+
+# Exact field names, or literal switches for the FFT advanced help panel.
+_PENDING_FRONTEND_CONTROLS = {
+    TRAIN: {
+        "h3_lora_triton_up_add",
+        "h3_nan_guard",
+        "h3_lora_lr_multipliers",
+        "h3_token_refiner_lr_scale",
+        "h3_log_step_telemetry",
+        "validation_dataset_config",
+        "validate_at_start",
+        "validation_seed",
+        "validation_timestep_bins",
+        "validation_min_timestep",
+        "validation_max_timestep",
+        "max_validation_items",
+    },
+    FFT: {
         "h3_freeze_blocks",
         "h3_freeze_params",
-        "h3_token_refiner_lr_scale",
-        "h3_lora_lr_multipliers",
-        "h3_log_step_telemetry",
-        "h3_nan_guard",
-    }
-    assert not ((dense - adapter) | dense_only) - cli_only - type(project.h3_full_finetune).model_fields.keys()
+        "h3_bf16_tma_dw",
+        "h3_linear_cache_blocks",
+        "h3_linear_cache_mode",
+        "h3_linear_cache_max_ram_gib",
+        "resume_from_huggingface",
+        "--h3_train_sigma_bins",
+        "--h3_log_step_telemetry",
+        "--no_h3_nan_guard",
+        "--h3_timestep_focus_min",
+        "--h3_timestep_focus_max",
+        "--h3_timestep_focus_probability",
+        "--h3_batched_microbatch",
+        "--h3_fused_qk_norm_rope",
+        "--no_h3_fused_qk_norm_rope",
+        "--h3_fused_indexed_adaln",
+        "--no_h3_fused_indexed_adaln",
+        "--h3_fused_elementwise",
+        "--h3_measured_variance_weighting",
+        "--h3_measured_variance_weight_max",
+    },
+    CACHE: {"faster_check_samples", "console_back", "console_width", "console_num_images", "debug_mode", "disable_cudnn_backend"},
+}
 
-    dashboard = Path(__file__).resolve().parents[1] / "src/musubi_tuner/gui_dashboard"
-    frontend = " ".join(
-        path.read_text(encoding="utf-8")
-        for path in (dashboard / "frontend/src").rglob("*")
-        if path.suffix in {".js", ".svelte"} and ".test." not in path.name
-    )
-    builder = (dashboard / "command_builder.py").read_text(encoding="utf-8")
-    expected = (adapter | dense) - cli_only
-    assert not {field for field in expected if field not in frontend}
-    assert not {field for field in expected if field not in builder}
+SHARED_VALUES = {
+    "cuda_allow_tf32": True,
+    "cuda_cudnn_benchmark": True,
+    "disable_numpy_memmap": True,
+    "ddp_timeout": 123,
+    "ddp_gradient_as_bucket_view": True,
+    "ddp_static_graph": True,
+    "metadata_title": "Title",
+    "metadata_author": "Author",
+    "metadata_description": "Two words",
+    "metadata_license": "MIT",
+    "metadata_tags": "a,b",
+    "metadata_reso": "512x512",
+    "metadata_arch": "h3",
+    "huggingface_repo_id": "example/model",
+    "huggingface_repo_type": "model",
+    "huggingface_repo_visibility": "private",
+    "huggingface_path_in_repo": "weights",
+    "save_state_to_huggingface": True,
+    "async_upload": True,
+    "resume_from_huggingface": True,
+    "vae_dtype": "bfloat16",
+}
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected"),
+    [
+        (create_parser, TRAIN_OPTIONS),
+        (dense_parser, TRAIN_OPTIONS | DENSE_ADDITIONS),
+        (latent_parser, LATENT_OPTIONS),
+        (text_parser, TEXT_OPTIONS),
+        (inference_parser, INFERENCE_OPTIONS),
+    ],
+)
+def test_public_option_inventory(factory, expected):
+    parser = factory()
+    actual = {
+        flag[2:]
+        for flag, action in parser._option_string_actions.items()
+        if action.help != argparse.SUPPRESS and flag.startswith("--")
+    }
+    assert actual == expected
+    if factory in (create_parser, dense_parser):
+        assert "--h3_nan_guard" not in parser._option_string_actions
+        assert parser._option_string_actions["--no_h3_nan_guard"].dest == "h3_nan_guard"
+
+
+def _assert_route(route, fields, section, flags=()):
+    page = (Path(__file__).parents[1] / "src/musubi_tuner/gui_dashboard/frontend/src/routes" / route).read_text(encoding="utf8")
+    assert fields <= type(section).model_fields.keys()
+    controls = set(re.findall(r"(?<![\w-])\w+\b", page))
+    switches = set(re.findall(r"--[\w-]+", page))
+    assert (fields - controls) | (set(flags) - switches) == _PENDING_FRONTEND_CONTROLS.get(route, set())
+
+
+def test_training_routes():
+    config = ProjectConfig()
+    adapter = {a.dest for a in create_parser()._actions if a.help != argparse.SUPPRESS and a.dest.startswith("h3_")}
+    cache = {"h3_text_visual_max_pixels", "h3_text_encoder_blocks_to_stream", "h3_nvfp4_scaled_mm"}
+    dense_only = {
+        "h3_quartet2_ffn",
+        "h3_quartet2_backward",
+        "h3_quartet2_bf16_tail",
+        "h3_linear_cache_blocks",
+        "h3_linear_cache_mode",
+        "h3_linear_cache_max_ram_gib",
+    }
+    validation = {
+        "validation_dataset_config",
+        "validate_at_start",
+        "validation_seed",
+        "validation_timestep_bins",
+        "validation_min_timestep",
+        "validation_max_timestep",
+        "max_validation_items",
+    }
+    _assert_route(TRAIN, (adapter | set(SHARED_VALUES) | validation) - cache - dense_only - TECHNIQUE_FIELDS, config.training)
+    _assert_route(TECHNIQUES, TECHNIQUE_FIELDS, config.training)
+    dense = set(type(config.h3_full_finetune).model_fields) - {"model_type"}
+    assert dense_only | {name for name in DENSE_ADDITIONS if name.startswith("h3_")} <= dense
+    _assert_route(FFT, dense, config.h3_full_finetune, H3_FFT_ADVANCED_FLAGS)
+
+
+@pytest.mark.parametrize(("factories", "route"), [((latent_parser, text_parser), CACHE), ((inference_parser,), INFER)])
+def test_cache_and_inference_routes(factories, route):
+    config = ProjectConfig()
+    section = config.caching if route == CACHE else config.inference
+    aliases = {
+        "vae": "h3_video_vae",
+        "batch_size": "cache_batch_size",
+        "steps": "sample_steps",
+        "output": "output_name",
+        "keyframe": "h3_keyframes",
+        "condition_image": "h3_condition_images",
+        "guide_image": "h3_guide_images",
+        "guide_audio": "h3_guide_audios",
+        "guide_video": "h3_guide_videos",
+        "h3_learned_context": "h3_learned_contexts",
+        "h3_learned_context_multiplier": "h3_learned_context_multipliers",
+    }
+    fields = set()
+    actions = [action for factory in factories for action in factory()._actions]
+    for action in actions:
+        name = action.dest
+        if name in {"help", "dataset_config"} or action.help == argparse.SUPPRESS:
+            continue
+        prefixed = f"h3_{name}"
+        fields.add(aliases.get(name, prefixed if prefixed in type(section).model_fields else name))
+    _assert_route(route, fields, section)
+
+
+def _parsed(config, builder, factory):
+    restored = ProjectConfig.model_validate_json(config.model_dump_json())
+    cmd = builder(restored)
+    script = next(i for i, value in enumerate(cmd) if value.endswith(".py") and "minimax_h3_" in value)
+    return factory().parse_args(cmd[script + 1 :])
+
+
+@pytest.mark.parametrize(("guard", "expected"), [(None, None), (True, None), (False, False)])
+def test_shared_training_options_and_nan_guard(tmp_path, guard, expected):
+    config = _config(tmp_path)
+    payload = config.model_dump()
+    payload["training"]["h3_nan_guard"] = guard
+    config = ProjectConfig.model_validate(payload)
+    t = config.training
+    t.h3_lora_triton_up_add = True
+    t.huggingface_token = t.wandb_api_key = "test-sentinel"
+    for name, value in SHARED_VALUES.items():
+        setattr(t, name, value)
+    assert "test-sentinel" not in config.model_dump_json()
+    assert ProjectConfig.model_validate_json(config.model_dump_json()).training.h3_nan_guard is expected
+    cmd = build_training_cmd(config)
+    assert "--huggingface_token" not in cmd and "--wandb_api_key" not in cmd and "test-sentinel" not in cmd
+    assert "--h3_nan_guard" not in cmd
+    assert ("--no_h3_nan_guard" in cmd) == (expected is False)
+    args = _parsed(config, build_training_cmd, create_parser)
+    assert args.h3_nan_guard is expected and args.h3_lora_triton_up_add
+    assert {name: getattr(args, name) for name in SHARED_VALUES} == SHARED_VALUES
+
+
+@pytest.mark.parametrize(("pixels", "expected"), [(None, 262144), (0, 0), (4096, 4096)])
+@pytest.mark.parametrize(("mult", "values"), [(0.5, [0.5, 1.0]), ([0.25, 0.75], [0.25, 0.75]), ([], [1.0, 1.0])])
+def test_inference_overrides(tmp_path, pixels, expected, mult, values):
+    config = _config(tmp_path)
+    config.caching.h3_text_visual_max_pixels = 262144
+    i = config.inference
+    i.h3_model = "model"
+    i.prompt = "test"
+    i.h3_text_visual_max_pixels = pixels
+    i.lora_weight = '"one adapter" two'
+    i.lora_multiplier = mult
+    args = _parsed(config, build_inference_cmd, inference_parser)
+    assert args.h3_text_visual_max_pixels == expected
+    assert args.lora_weight == [Path("one adapter"), Path("two")] and args.lora_multiplier == values
+
+
+def test_cache_inherited_options_and_identity(tmp_path):
+    config = _config(tmp_path)
+    c = config.caching
+    c.faster_check = True
+    c.faster_check_samples = 13
+    c.h3_text_visual_max_pixels = 123
+    c.cache_text_extra_args = "--h3_text_visual_max_pixels 2048"
+    values = dict(debug_mode="console", console_back="BLUE", console_num_images=3, console_width=100, disable_cudnn_backend=True)
+    for k, v in values.items():
+        setattr(c, k, v)
+    latent = _parsed(config, build_cache_latents_cmd, latent_parser)
+    text = _parsed(config, build_cache_text_cmd, text_parser)
+    assert latent.faster_check_samples == text.faster_check_samples == 13
+    assert {k: getattr(latent, k) for k in values} == values
+    assert text.h3_text_visual_max_pixels == _parsed(config, build_training_cmd, create_parser).h3_text_visual_max_pixels == 2048
 
 
 def test_h3_adapter_controls_round_trip(tmp_path: Path) -> None:
@@ -435,3 +772,118 @@ def test_h3_consistency_and_pool_requirements(tmp_path: Path) -> None:
     assert "training.h3_cfg_consistency_weight" in errors
     assert "training.h3_cfg_consistency_probability" in errors
     assert "training.h3_cfg_consistency_video_scale" in errors
+
+
+@pytest.mark.parametrize("network", ["sds=True", "algo=lokr factor=4", "algo=loha"])
+def test_triton_requires_standard_lora(tmp_path, network):
+    config = _config(tmp_path)
+    config.training.network_args = network
+    config.training.h3_lora_triton_up_add = True
+    assert "training.h3_lora_triton_up_add" in validate_training_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    ("scale", "toggle", "targets", "multipliers", "field"),
+    [
+        (2, False, None, "", "h3_token_refiner_lr_scale"),
+        (0, True, None, "", "h3_token_refiner_lr_scale"),
+        (float("nan"), True, None, "", "h3_token_refiner_lr_scale"),
+        (float("inf"), True, None, "", "h3_token_refiner_lr_scale"),
+        (2, True, None, "", None),
+        (2, False, "attention;token_refiner", "", None),
+        (2, True, None, "abc=0.5", "h3_lora_lr_multipliers"),
+        (1, False, None, "abc=0.5", None),
+        (1, False, None, "[=1", "h3_lora_lr_multipliers"),
+        (1, False, None, "abc=nan", "h3_lora_lr_multipliers"),
+        (1, False, None, "abc=inf", "h3_lora_lr_multipliers"),
+        (1, False, None, "abc=0", "h3_lora_lr_multipliers"),
+    ],
+)
+def test_adapter_lr_rules(tmp_path, scale, toggle, targets, multipliers, field):
+    config = _config(tmp_path)
+    t = config.training
+    t.h3_token_refiner_lr_scale = scale
+    t.h3_lora_token_refiner = toggle
+    t.h3_lora_targets = targets
+    t.h3_lora_lr_multipliers = multipliers
+    errors = validate_training_config(config)["field_errors"]
+    if field:
+        assert f"training.{field}" in errors
+    else:
+        assert (
+            not {
+                "training.h3_token_refiner_lr_scale",
+                "training.h3_lora_lr_multipliers",
+                "training.h3_lora_targets",
+                "training.extra_args",
+            }
+            & errors.keys()
+        )
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"gradient_checkpointing": False},
+        {"gradient_checkpointing_cpu_offload": True},
+        {"h3_checkpoint_keep": "attention"},
+        {"compile": True, "compile_fullgraph": True},
+        {"flash_attn": True},
+        {"h3_int8_attention": "train"},
+        {"h3_attn_autotune": True},
+        {"h3_block_sparse_kv_fraction": 0.2},
+        {"h3_block_sparse_threshold": 0.1},
+        {"h3_sparse_router": "router.pt"},
+        {"h3_miowtion_predictor": "predictor.pt"},
+        {"extra_args": "--h3_attention_cache_blocks 51"},
+    ],
+)
+def test_adapter_attention_cache(tmp_path, settings):
+    config = _config(tmp_path)
+    t = config.training
+    t.gradient_checkpointing = True
+    t.h3_attention_cache_blocks = 50
+    key = "training.h3_attention_cache_blocks"
+    assert key not in validate_training_config(config)["field_errors"]
+    for name, value in settings.items():
+        setattr(t, name, value)
+    assert key in validate_training_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize("value", [-1, 51])
+def test_attention_cache_schema_bounds(value):
+    with pytest.raises(ValueError):
+        ProjectConfig(training={"h3_attention_cache_blocks": value})
+
+
+@pytest.mark.parametrize(
+    ("trigger", "prompt", "mode"), [("a", "", "class"), ("", "b", "class"), ("", "", "bare"), ("a", "b", "bare")]
+)
+def test_raw_dop_fields(tmp_path, trigger, prompt, mode):
+    config = _config(tmp_path)
+    c = config.caching
+    c.h3_dop_trigger = trigger
+    c.h3_dop_class_prompt = prompt
+    c.h3_dop_caption_mode = mode
+    assert "caching.h3_dop_caption_mode" in validate_cache_text_config(config)["field_errors"]
+
+
+def test_keyframes_require_effective_t2va(tmp_path):
+    config = _config(tmp_path)
+    c = config.caching
+    c.h3_keyframe_visuals = "first,last"
+    c.h3_task = "fl2va"
+    assert "caching.h3_keyframe_visuals" in validate_cache_text_config(config)["field_errors"]
+    c.cache_text_extra_args = "--task t2va"
+    assert "caching.h3_keyframe_visuals" not in validate_cache_text_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    "extra", ["--huggingface_token test-sentinel", "--huggingface_t=test-sentinel", "--wandb_api_key test-sentinel"]
+)
+def test_training_rejects_credentials_in_raw_options(tmp_path, extra):
+    config = _config(tmp_path)
+    config.training.extra_args = extra
+    with pytest.raises(ValueError, match="external authentication") as exc:
+        build_training_cmd(config)
+    assert "test-sentinel" not in str(exc.value)

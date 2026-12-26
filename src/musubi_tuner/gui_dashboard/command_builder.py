@@ -279,6 +279,9 @@ def _split_cli_args(raw: str) -> list[str]:
             normalized.append(part[1:-1])
         else:
             normalized.append(part)
+    # Include unambiguous argparse abbreviations, before parsing or logging.
+    if any(part.startswith(("--huggingface_t", "--hf_token", "--wandb_a")) for part in normalized):
+        raise ValueError("Use external authentication instead of passing credentials in command arguments.")
     return normalized
 
 
@@ -330,6 +333,17 @@ def _append_optional(cmd: list[str], flag: str, value) -> None:
         cmd += [flag, str(value)]
 
 
+def _h3_cache_identity(c, *, building_cache=False):
+    from musubi_tuner.gui_dashboard.h3_fft_advanced import effective_h3_text_cache
+
+    # Cache commands append their own trailing overrides. Other workflows
+    # inherit those overrides only when they refer to the shared dataset.
+    cache = effective_h3_text_cache(c, apply_overrides=not building_cache)
+    if cache._h3_gui_external_dataset:
+        return effective_h3_text_cache(c, apply_overrides=False)
+    return cache
+
+
 def _h3_cache_common_args(cmd: list[str], section) -> None:
     if section.cache_batch_size is not None:
         cmd += ["--batch_size", str(section.cache_batch_size)]
@@ -349,6 +363,8 @@ def _h3_cache_common_args(cmd: list[str], section) -> None:
         cmd.append("--skip_existing")
     if getattr(section, "faster_check", False):
         cmd.append("--faster_check")
+    if section.faster_check_samples != 8:
+        cmd += ["--faster_check_samples", str(section.faster_check_samples)]
     if section.keep_cache:
         cmd.append("--keep_cache")
     if section.num_workers is not None:
@@ -371,7 +387,7 @@ def _build_h3_cache_latents_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--vae", c.h3_video_vae]
     if c.h3_audio_vae:
         cmd += ["--audio_vae", c.h3_audio_vae]
-    cmd += ["--task", c.h3_task]
+    cmd += ["--task", _h3_cache_identity(c, building_cache=True).task]
     if c.h3_one_frame:
         cmd.append("--one_frame")
     if c.vae_dtype:
@@ -387,6 +403,12 @@ def _build_h3_cache_latents_cmd(config: ProjectConfig) -> list[str]:
     if c.h3_reference_video_fps:
         cmd += ["--reference_video_fps", str(c.h3_reference_video_fps)]
     _h3_cache_common_args(cmd, c)
+    for name in ("debug_mode", "console_width", "console_back", "console_num_images"):
+        value = getattr(c, name)
+        if value is not None and value != type(c).model_fields[name].default:
+            cmd += [f"--{name}", str(value)]
+    if c.disable_cudnn_backend:
+        cmd.append("--disable_cudnn_backend")
     cmd += _split_cli_args(c.cache_latents_extra_args)
     return cmd
 
@@ -394,6 +416,7 @@ def _build_h3_cache_latents_cmd(config: ProjectConfig) -> list[str]:
 def _build_h3_cache_text_cmd(config: ProjectConfig) -> list[str]:
     toml_path = export_h3_cache_dataset_toml(config)
     c = config.caching
+    identity = _h3_cache_identity(c, building_cache=True)
     cmd = [
         sys.executable,
         "-u",
@@ -403,7 +426,7 @@ def _build_h3_cache_text_cmd(config: ProjectConfig) -> list[str]:
         "--text_encoder",
         c.h3_text_encoder,
         "--task",
-        c.h3_task,
+        identity.task,
         "--text_encoder_dtype",
         c.h3_text_encoder_dtype,
     ]
@@ -421,9 +444,9 @@ def _build_h3_cache_text_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--h3_image_mode", c.h3_image_mode]
     if c.h3_image_frame_count is not None:
         cmd += ["--h3_image_frame_count", str(c.h3_image_frame_count)]
-    if c.h3_text_visual_max_pixels:
-        cmd += ["--h3_text_visual_max_pixels", str(c.h3_text_visual_max_pixels)]
-    if c.h3_cache_guidance_empty:
+    if pixels := identity.h3_text_visual_max_pixels:
+        cmd += ["--h3_text_visual_max_pixels", str(pixels)]
+    if identity.cache_guidance_empty:
         cmd.append("--cache_guidance_empty")
     if c.h3_dop_trigger and c.h3_dop_caption_mode == "bare":
         cmd += ["--h3_dop_trigger", c.h3_dop_trigger, "--h3_dop_caption_mode", "bare"]
@@ -431,16 +454,16 @@ def _build_h3_cache_text_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--h3_dop_trigger", c.h3_dop_trigger, "--h3_dop_class_prompt", c.h3_dop_class_prompt]
     if c.h3_teacher_conditions:
         cmd += ["--teacher_conditions", c.h3_teacher_conditions]
-    if c.h3_reference_route != "dual":
-        cmd += ["--h3_reference_route", c.h3_reference_route]
-    if c.h3_max_caption_tokens:
-        cmd += ["--h3_max_caption_tokens", str(c.h3_max_caption_tokens)]
+    if identity.h3_reference_route != "dual":
+        cmd += ["--h3_reference_route", identity.h3_reference_route]
+    if identity.h3_max_caption_tokens:
+        cmd += ["--h3_max_caption_tokens", str(identity.h3_max_caption_tokens)]
     if c.h3_keyframe_visuals:
         cmd += ["--h3_keyframe_visuals", c.h3_keyframe_visuals]
     if c.h3_qwen_control_dropout:
         cmd.append("--h3_qwen_control_dropout")
-    if c.h3_reference_video_fps:
-        cmd += ["--reference_video_fps", str(c.h3_reference_video_fps)]
+    if identity.reference_video_fps:
+        cmd += ["--reference_video_fps", str(identity.reference_video_fps)]
     _h3_cache_common_args(cmd, c)
     cmd += _split_cli_args(c.cache_text_extra_args)
     return cmd
@@ -524,14 +547,17 @@ def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--h3_image_frame_count", str(s.h3_image_frame_count)]
         if s.h3_select_frame:
             cmd += ["--h3_select_frame", str(s.h3_select_frame)]
-    text_visual_max_pixels = s.h3_text_visual_max_pixels or c.h3_text_visual_max_pixels
-    if text_visual_max_pixels:
-        cmd += ["--h3_text_visual_max_pixels", str(text_visual_max_pixels)]
-    for weight in _split_cli_args(s.lora_weight):
+    pixels = s.h3_text_visual_max_pixels
+    if pixels is None:
+        pixels = _h3_cache_identity(c).h3_text_visual_max_pixels
+    if pixels or s.h3_text_visual_max_pixels is not None:
+        cmd += ["--h3_text_visual_max_pixels", str(pixels)]
+    weights = _split_cli_args(s.lora_weight)
+    multipliers = s.lora_multiplier if isinstance(s.lora_multiplier, list) else [s.lora_multiplier]
+    for index, weight in enumerate(weights):
         cmd += ["--lora_weight", weight]
-    multipliers = _split_cli_args(str(s.lora_multiplier)) if s.lora_weight else []
-    for multiplier in multipliers:
-        cmd += ["--lora_multiplier", multiplier]
+        # As in H3 integration, a legacy scalar affects only the first adapter.
+        cmd += ["--lora_multiplier", str(multipliers[index] if index < len(multipliers) else 1.0)]
     if s.h3_latent_upscaler and s.h3_latent_upscale_scale > 1.0:
         cmd += ["--latent_upscaler", s.h3_latent_upscaler]
         cmd += ["--latent_upscale_scale", str(s.h3_latent_upscale_scale)]
@@ -699,6 +725,40 @@ def _h3_training_input_sources(config: ProjectConfig, method: str):
     return extra_args, extra, protected, config_values, parse_error or config_error
 
 
+def _append_metadata_and_upload(cmd: list[str], t) -> None:
+    # Metadata
+    if t.metadata_title:
+        cmd += ["--metadata_title", t.metadata_title]
+    if t.metadata_author:
+        cmd += ["--metadata_author", t.metadata_author]
+    if t.metadata_description:
+        cmd += ["--metadata_description", t.metadata_description]
+    if t.metadata_license:
+        cmd += ["--metadata_license", t.metadata_license]
+    if t.metadata_tags:
+        cmd += ["--metadata_tags", t.metadata_tags]
+    if t.metadata_reso:
+        cmd += ["--metadata_reso", t.metadata_reso]
+    if t.metadata_arch:
+        cmd += ["--metadata_arch", t.metadata_arch]
+
+    # HuggingFace upload
+    if t.huggingface_repo_id:
+        cmd += ["--huggingface_repo_id", t.huggingface_repo_id]
+    if t.huggingface_repo_type:
+        cmd += ["--huggingface_repo_type", t.huggingface_repo_type]
+    if t.huggingface_path_in_repo:
+        cmd += ["--huggingface_path_in_repo", t.huggingface_path_in_repo]
+    if t.huggingface_repo_visibility:
+        cmd += ["--huggingface_repo_visibility", t.huggingface_repo_visibility]
+    if t.save_state_to_huggingface:
+        cmd.append("--save_state_to_huggingface")
+    if t.resume_from_huggingface:
+        cmd.append("--resume_from_huggingface")
+    if t.async_upload:
+        cmd.append("--async_upload")
+
+
 def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True, method: str | None = None) -> list[str]:
     t = config.training
     c = config.caching
@@ -744,8 +804,6 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
                 cmd += ["--h3_text_encoder_blocks_to_stream", str(c.h3_text_encoder_blocks_to_stream)]
             if c.h3_nvfp4_scaled_mm:
                 cmd.append("--h3_nvfp4_scaled_mm")
-            if c.h3_text_visual_max_pixels:
-                cmd += ["--h3_text_visual_max_pixels", str(c.h3_text_visual_max_pixels)]
         if t.h3_learned_context_init:
             cmd += ["--h3_learned_context_init", t.h3_learned_context_init]
         if t.h3_learned_context_composition != "prepend":
@@ -781,6 +839,8 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
             cmd.append("--h3_convrot_int8_lora_fused")
     if t.h3_lora_fused_bf16:
         cmd.append("--h3_lora_fused_bf16")
+    if t.h3_lora_triton_up_add:
+        cmd.append("--h3_lora_triton_up_add")
     if t.h3_lora_owned_2d:
         cmd.append("--h3_lora_owned_2d")
     if t.h3_adaln_rank is not None and not t.int8_convrot_base:
@@ -1142,8 +1202,6 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
         cmd.append("--log_config")
     if t.wandb_run_name:
         cmd += ["--wandb_run_name", t.wandb_run_name]
-    if t.wandb_api_key:
-        cmd += ["--wandb_api_key", t.wandb_api_key]
     if t.log_cuda_memory_every_n_steps is not None:
         cmd += ["--log_cuda_memory_every_n_steps", str(t.log_cuda_memory_every_n_steps)]
     _append_resume_args(cmd, config, t, native_autoresume=True)
@@ -1170,8 +1228,6 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
                 cmd += ["--h3_text_encoder_blocks_to_stream", str(c.h3_text_encoder_blocks_to_stream)]
             if c.h3_nvfp4_scaled_mm:
                 cmd.append("--h3_nvfp4_scaled_mm")
-            if c.h3_text_visual_max_pixels:
-                cmd += ["--h3_text_visual_max_pixels", str(c.h3_text_visual_max_pixels)]
     if t.sample_at_first:
         cmd.append("--sample_at_first")
     validation_requested = bool(
@@ -1333,6 +1389,22 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
     ):
         if getattr(t, name):
             cmd.append(f"--{name}")
+    _append_metadata_and_upload(cmd, t)
+    for name in (
+        "cuda_allow_tf32",
+        "cuda_cudnn_benchmark",
+        "disable_numpy_memmap",
+        "ddp_gradient_as_bucket_view",
+        "ddp_static_graph",
+    ):
+        if getattr(t, name):
+            cmd.append(f"--{name}")
+    if t.ddp_timeout is not None:
+        cmd += ["--ddp_timeout", str(t.ddp_timeout)]
+    if t.vae_dtype:
+        cmd += ["--vae_dtype", t.vae_dtype]
+    if pixels := _h3_cache_identity(c).h3_text_visual_max_pixels:
+        cmd += ["--h3_text_visual_max_pixels", str(pixels)]
     if t.h3_nan_guard is False:
         cmd.append("--no_h3_nan_guard")
     cmd += extra_args
@@ -2731,8 +2803,6 @@ def build_training_cmd(config: ProjectConfig) -> list[str]:
         cmd.append("--log_config")
     if t.wandb_run_name:
         cmd += ["--wandb_run_name", t.wandb_run_name]
-    if t.wandb_api_key:
-        cmd += ["--wandb_api_key", t.wandb_api_key]
     if t.log_cuda_memory_every_n_steps is not None:
         cmd += ["--log_cuda_memory_every_n_steps", str(t.log_cuda_memory_every_n_steps)]
     _append_resume_args(cmd, config, t)
@@ -2749,39 +2819,7 @@ def build_training_cmd(config: ProjectConfig) -> list[str]:
     if t.loss_type in ("huber", "smooth_l1") and t.huber_delta != 1.0:
         cmd += ["--huber_delta", str(t.huber_delta)]
 
-    # Metadata
-    if t.metadata_title:
-        cmd += ["--metadata_title", t.metadata_title]
-    if t.metadata_author:
-        cmd += ["--metadata_author", t.metadata_author]
-    if t.metadata_description:
-        cmd += ["--metadata_description", t.metadata_description]
-    if t.metadata_license:
-        cmd += ["--metadata_license", t.metadata_license]
-    if t.metadata_tags:
-        cmd += ["--metadata_tags", t.metadata_tags]
-    if t.metadata_reso:
-        cmd += ["--metadata_reso", t.metadata_reso]
-    if t.metadata_arch:
-        cmd += ["--metadata_arch", t.metadata_arch]
-
-    # HuggingFace upload
-    if t.huggingface_repo_id:
-        cmd += ["--huggingface_repo_id", t.huggingface_repo_id]
-    if t.huggingface_repo_type:
-        cmd += ["--huggingface_repo_type", t.huggingface_repo_type]
-    if t.huggingface_path_in_repo:
-        cmd += ["--huggingface_path_in_repo", t.huggingface_path_in_repo]
-    if t.huggingface_token:
-        cmd += ["--huggingface_token", t.huggingface_token]
-    if t.huggingface_repo_visibility:
-        cmd += ["--huggingface_repo_visibility", t.huggingface_repo_visibility]
-    if t.save_state_to_huggingface:
-        cmd.append("--save_state_to_huggingface")
-    if t.resume_from_huggingface:
-        cmd.append("--resume_from_huggingface")
-    if t.async_upload:
-        cmd.append("--async_upload")
+    _append_metadata_and_upload(cmd, t)
 
     # CREPA
     if t.crepa:
@@ -3239,7 +3277,7 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
 
     t = config.h3_full_finetune
     c = config.caching
-    advanced_tokens, _ = parse_h3_fft_advanced(t.h3_advanced_options)
+    advanced_tokens, advanced = parse_h3_fft_advanced(t.h3_advanced_options)
 
     def export_path(preferred: str, external: str, alternate: str) -> Path:
         root = Path(config.project_dir)
@@ -3307,6 +3345,17 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
             cmd.append(f"--{field}")
     if not t.mem_eff_save:
         cmd.append("--no_mem_eff_save")
+    if "h3_text_visual_max_pixels" not in advanced and (pixels := _h3_cache_identity(c).h3_text_visual_max_pixels):
+        cmd += ["--h3_text_visual_max_pixels", str(pixels)]
+    for name in ("h3_linear_cache_blocks", "h3_linear_cache_mode", "h3_linear_cache_max_ram_gib", "h3_freeze_blocks"):
+        value = getattr(t, name)
+        if value != type(t).model_fields[name].default:
+            cmd += [f"--{name}", str(value)]
+    if t.h3_bf16_tma_dw:
+        cmd.append("--h3_bf16_tma_dw")
+    # nargs="+": repeating the option would discard all but the last regex.
+    if patterns := t.freeze_patterns():
+        cmd += ["--h3_freeze_params", *patterns]
     if t.h3_attention_mxfp8 != "off":
         cmd += ["--h3_attention_mxfp8", t.h3_attention_mxfp8]
     if t.h3_quartet2_ffn:
@@ -3360,8 +3409,6 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
             cmd += ["--h3_text_encoder_blocks_to_stream", str(c.h3_text_encoder_blocks_to_stream)]
         if c.h3_nvfp4_scaled_mm:
             cmd.append("--h3_nvfp4_scaled_mm")
-        if c.h3_text_visual_max_pixels:
-            cmd += ["--h3_text_visual_max_pixels", str(c.h3_text_visual_max_pixels)]
     if t.sample_every_n_steps is not None:
         cmd += ["--sample_every_n_steps", str(t.sample_every_n_steps)]
     validation_config = t.validation_dataset_config if t.validation_dataset_config.strip() else ""
@@ -3822,8 +3869,6 @@ def build_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         cmd.append("--log_config")
     if t.wandb_run_name:
         cmd += ["--wandb_run_name", t.wandb_run_name]
-    if t.wandb_api_key:
-        cmd += ["--wandb_api_key", t.wandb_api_key]
     if t.log_cuda_memory_every_n_steps is not None:
         cmd += ["--log_cuda_memory_every_n_steps", str(t.log_cuda_memory_every_n_steps)]
     _append_resume_args(cmd, config, t, "full_finetune")
@@ -4301,8 +4346,6 @@ def build_slider_training_cmd(config: ProjectConfig) -> list[str]:
         cmd.append("--log_config")
     if t.wandb_run_name:
         cmd += ["--wandb_run_name", t.wandb_run_name]
-    if t.wandb_api_key:
-        cmd += ["--wandb_api_key", t.wandb_api_key]
     if t.log_cuda_memory_every_n_steps is not None:
         cmd += ["--log_cuda_memory_every_n_steps", str(t.log_cuda_memory_every_n_steps)]
     if t.save_checkpoint_metadata:
@@ -4352,8 +4395,6 @@ def _build_h3_slider_training_cmd(config: ProjectConfig, slider_toml: Path, *, p
                 cmd += ["--h3_text_encoder_blocks_to_stream", str(c.h3_text_encoder_blocks_to_stream)]
             if c.h3_nvfp4_scaled_mm:
                 cmd.append("--h3_nvfp4_scaled_mm")
-            if c.h3_text_visual_max_pixels:
-                cmd += ["--h3_text_visual_max_pixels", str(c.h3_text_visual_max_pixels)]
     return cmd
 
 

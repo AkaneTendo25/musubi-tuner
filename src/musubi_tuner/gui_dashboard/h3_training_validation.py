@@ -7,6 +7,101 @@ from typing import Any
 from musubi_tuner.gui_dashboard.project_schema import ProjectConfig
 
 
+def validate_attention_cache(args, error) -> None:
+    blocks = args.h3_attention_cache_blocks
+    if not blocks:
+        return
+    field = "h3_attention_cache_blocks"
+    if not 0 <= blocks <= 50:
+        error(field, "Cache size must be between 0 and 50 blocks.")
+    if not args.gradient_checkpointing or args.gradient_checkpointing_cpu_offload or args.h3_checkpoint_keep != "none":
+        error(field, "Attention caching requires gradient checkpointing without CPU offload and checkpoint keep=none.")
+    if args.compile_fullgraph:
+        error(field, "Attention caching is incompatible with fullgraph.")
+    if not args.sdpa or args.h3_int8_attention == "train" or args.h3_attn_autotune:
+        error(field, "Attention caching requires SDPA without training INT8 or attention autotuning.")
+    if (
+        args.h3_block_sparse_kv_fraction > 0
+        or args.h3_block_sparse_threshold > 0
+        or args.h3_sparse_router
+        or args.h3_miowtion_predictor
+    ):
+        error(field, "Attention caching is incompatible with sparse attention.")
+
+
+def validate_dense_options(t, advanced, error) -> None:
+    from musubi_tuner.minimax_h3_train import compile_freeze_patterns, parse_block_spec
+
+    blocks = t.h3_linear_cache_blocks
+    cap = t.h3_linear_cache_max_ram_gib
+    if not 0 <= blocks <= 50:
+        error("h3_linear_cache_blocks", "Cache size must be between 0 and 50 blocks.")
+    if not math.isfinite(cap) or cap < 0 or (cap > 0 and not blocks):
+        error("h3_linear_cache_max_ram_gib", "Use a finite nonnegative RAM limit. A positive limit requires cached blocks.")
+    if blocks:
+        if (
+            advanced.get("gradient_checkpointing_cpu_offload")
+            or t.h3_checkpoint_keep != "none"
+            or advanced.get("compile_fullgraph")
+        ):
+            error("h3_linear_cache_blocks", "Linear caching requires checkpoint keep=none without CPU offload or fullgraph.")
+        if t.h3_quartet2_ffn or advanced.get("h3_ffn_chunk_rows") or advanced.get("h3_swiglu_chunk_rows"):
+            error("h3_linear_cache_blocks", "Linear caching is incompatible with Quartet-II and chunked FFN/SwiGLU.")
+        if t.h3_attention_mxfp8 != "off" and t.h3_linear_cache_mode != "fc1":
+            error("h3_linear_cache_mode", "MXFP8 attention requires fc1 linear caching.")
+    if t.h3_bf16_tma_dw and (
+        t.h3_checkpoint_keep not in {"none", "attention"} or (advanced.get("compile") and advanced.get("compile_fullgraph"))
+    ):
+        error("h3_bf16_tma_dw", "BF16 TMA requires checkpoint keep=none or attention and cannot use fullgraph compilation.")
+    if t.h3_freeze_blocks:
+        try:
+            # Bound endpoints before the trainer expands ranges into a set.
+            if any(int(x) >= 50 for item in t.h3_freeze_blocks.split(",") for x in item.split("-")):
+                raise ValueError("Block indices must be between 0 and 49.")
+            parse_block_spec(t.h3_freeze_blocks)
+        except ValueError as exc:
+            error("h3_freeze_blocks", f"Expected block indices or ranges such as 0-19,45. {exc}")
+    patterns = t.freeze_patterns()
+    try:
+        compile_freeze_patterns(patterns)
+    except (ValueError, OverflowError) as exc:
+        error("h3_freeze_params", str(exc))
+    if t.h3_quartet2_ffn:
+        for field, value in (("h3_freeze_blocks", t.h3_freeze_blocks), ("h3_freeze_params", patterns)):
+            if value:
+                error(field, "Quartet-II does not support freezing parameters.")
+
+
+def _validate_adapter_options(args, method, error) -> None:
+    from musubi_tuner.minimax_h3_train_network import _parse_h3_lora_targets, _parse_lora_lr_multipliers
+
+    if args.h3_linear_cache_blocks or args.h3_linear_cache_max_ram_gib:
+        error("extra_args", "Linear caching requires dense full fine-tuning.")
+    if args.h3_lora_triton_up_add:
+        options = dict(item.lower().split("=", 1) for item in args.network_args or [] if "=" in item)
+        if (
+            method != "lora"
+            or options.get("sds") in {"true", "1"}
+            or options.get("algo") in {"lokr", "loha"}
+            or (args.network_module or "").endswith((".lokr", ".loha"))
+        ):
+            error("h3_lora_triton_up_add", "Triton up+add requires ordinary LoRA without SDS, LoKr or LoHa.")
+    scale = args.h3_token_refiner_lr_scale
+    if not math.isfinite(scale) or scale <= 0:
+        error("h3_token_refiner_lr_scale", "The token refiner LR scale must be finite and positive.")
+    elif scale != 1 and not args.h3_lora_token_refiner:
+        try:
+            if "token_refiner" not in _parse_h3_lora_targets(args.h3_lora_targets):
+                error("h3_token_refiner_lr_scale", "Select token_refiner as a trainable LoRA target.")
+        except ValueError as exc:
+            error("h3_lora_targets", str(exc))
+    try:
+        if _parse_lora_lr_multipliers(args.h3_lora_lr_multipliers) and scale != 1:
+            error("h3_lora_lr_multipliers", "Set the token refiner LR scale to 1 before using regex multipliers.")
+    except (ValueError, OverflowError) as exc:
+        error("h3_lora_lr_multipliers", str(exc))
+
+
 def validate_h3_training_options(
     config: ProjectConfig, errors: list[dict[str, Any]], warnings: list[dict[str, Any]], *, method: str | None = None
 ) -> None:
@@ -47,6 +142,8 @@ def validate_h3_training_options(
             )
         )
         return
+    validate_attention_cache(args, error)
+    _validate_adapter_options(args, method, error)
     if args.block_swap_pin_pool_blocks < 1:
         error("block_swap_pin_pool_blocks", "Pinned allocation size must be at least one block.")
     elif args.block_swap_pin_pool_blocks > 1 and not (

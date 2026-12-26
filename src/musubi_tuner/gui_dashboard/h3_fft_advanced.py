@@ -63,6 +63,20 @@ H3_FFT_ADVANCED_FLAGS = (
     "--h3_varlen_padding",
     "--h3_attention_cache_blocks",
     "--h3_adaln_rank",
+    "--h3_train_sigma_bins",
+    "--h3_log_step_telemetry",
+    "--no_h3_nan_guard",
+    "--h3_timestep_focus_min",
+    "--h3_timestep_focus_max",
+    "--h3_timestep_focus_probability",
+    "--h3_batched_microbatch",
+    "--h3_fused_qk_norm_rope",
+    "--no_h3_fused_qk_norm_rope",
+    "--h3_fused_indexed_adaln",
+    "--no_h3_fused_indexed_adaln",
+    "--h3_fused_elementwise",
+    "--h3_measured_variance_weighting",
+    "--h3_measured_variance_weight_max",
     "--resume_as_new_shard",
 )
 
@@ -142,9 +156,9 @@ def _cache_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def effective_h3_text_cache(c):
+def effective_h3_text_cache(c, *, apply_overrides=True):
     """Read cache identity after trailing options, using the real cache parser."""
-    raw = c.cache_text_extra_args or ""
+    raw = (c.cache_text_extra_args or "") if apply_overrides else ""
     tokens = shlex.split(raw, posix=False)
     tokens = [token[1:-1] if len(token) >= 2 and token[0] == token[-1] and token[0] in ('"', "'") else token for token in tokens]
     defaults = argparse.Namespace(
@@ -155,6 +169,9 @@ def effective_h3_text_cache(c):
         reference_video_fps=c.h3_reference_video_fps,
         cache_guidance_empty=c.h3_cache_guidance_empty,
     )
+    if not apply_overrides or not tokens:
+        defaults._h3_gui_external_dataset = False
+        return defaults
     parser = _cache_parser()
     sentinel = f"__h3_gui_cache_{uuid.uuid4().hex}__.toml"
     parsed, _ = parser.parse_known_args(["--dataset_config", sentinel, "--text_encoder", "__gui__", *tokens], defaults)

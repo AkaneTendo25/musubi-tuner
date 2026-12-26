@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
 
 from musubi_tuner.gui_dashboard.cli_defaults import (
     get_ltx2_training_network_module_default,
@@ -197,6 +197,12 @@ class CachingConfig(BaseModel):
     device: Optional[str] = None
     skip_existing: bool = False
     faster_check: bool = False
+    faster_check_samples: int = 8
+    debug_mode: Literal["image", "console", "video"] | None = None
+    console_width: int = 80
+    console_back: str | None = None
+    console_num_images: int | None = None
+    disable_cudnn_backend: bool = False
     atomic_cache_writes: bool = False
     keep_cache: bool = False
     num_workers: Optional[int] = None
@@ -441,7 +447,15 @@ class TrainingConfig(BaseModel):
     h3_token_refiner_lr_scale: float = 1.0
     h3_lora_lr_multipliers: str = ""
     h3_log_step_telemetry: bool = False
-    h3_nan_guard: Optional[bool] = None
+    h3_lora_triton_up_add: bool = False
+    h3_nan_guard: Literal[False] | None = None
+
+    @field_validator("h3_nan_guard", mode="before")
+    @classmethod
+    def normalize_nan_guard(cls, value):
+        # Legacy True omitted the switch, just like automatic mode.
+        return None if value is True else value
+
     block_swap_pin_pool_blocks: int = 1
     h3_validation_field_probe: bool = False
     h3_validation_rollout_probe: int = 0
@@ -492,7 +506,7 @@ class TrainingConfig(BaseModel):
     h3_compile_attention: Literal["inline", "auto", "opaque"] = "inline"
     h3_swiglu_chunk_rows: int = 0
     h3_checkpoint_keep: Literal["none", "attention", "qkv", "adaln", "mlp"] = "none"
-    h3_attention_cache_blocks: int = Field(default=0, ge=0)
+    h3_attention_cache_blocks: int = Field(default=0, ge=0, le=50)
     h3_base_weights_runtime_attach: bool = False
     h3_sparse_router: Optional[str] = None
     h3_sparse_exact_blocks: int = 64
@@ -913,7 +927,7 @@ class TrainingConfig(BaseModel):
     log_tracker_config: str = ""
     log_config: bool = False
     wandb_run_name: str = ""
-    wandb_api_key: str = ""
+    wandb_api_key: str = Field(default="", exclude=True, repr=False)
     log_cuda_memory_every_n_steps: Optional[int] = None
     resume: str = ""
     autoresume: bool = False
@@ -937,7 +951,7 @@ class TrainingConfig(BaseModel):
     huggingface_repo_id: str = ""
     huggingface_repo_type: str = ""
     huggingface_path_in_repo: str = ""
-    huggingface_token: str = ""
+    huggingface_token: str = Field(default="", exclude=True, repr=False)
     huggingface_repo_visibility: str = ""
     save_state_to_huggingface: bool = False
     resume_from_huggingface: bool = False
@@ -1376,6 +1390,16 @@ class H3FullFinetuneConfig(BaseModel):
     h3_training_mode: Literal["fl2va", "ref2va", "ref2va_omni"] = "fl2va"
     h3_loss_balance: Literal["token", "modality"] = "token"
     h3_advanced_options: str = ""
+    h3_linear_cache_blocks: int = Field(default=0, ge=0, le=50)
+    h3_linear_cache_mode: Literal["out_fc2", "fc1", "ffn_out", "all"] = "ffn_out"
+    h3_linear_cache_max_ram_gib: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    h3_bf16_tma_dw: bool = False
+    h3_freeze_blocks: str = ""
+    h3_freeze_params: str = Field(default="", description="One regex per line. Blank lines are ignored.")
+
+    def freeze_patterns(self) -> list[str]:
+        return [line for line in self.h3_freeze_params.splitlines() if line.strip()]
+
     h3_one_frame: bool = False
     dataset_config: str = ""
     learning_rate: float = 1e-6
@@ -1436,7 +1460,7 @@ class InferenceConfig(BaseModel):
     h3_text_encoder_quantization_inherit: Optional[bool] = None
     h3_text_encoder_blocks_to_stream_inherit: Optional[bool] = None
     h3_nvfp4_scaled_mm: bool = False
-    h3_text_visual_max_pixels: int = 0
+    h3_text_visual_max_pixels: int | None = Field(default=None, ge=0)
     h3_image_mode: Literal["none", "first", "first_last"] = "none"
     h3_image_frame_count: int = 5
     h3_one_frame: bool = False
@@ -1500,7 +1524,7 @@ class InferenceConfig(BaseModel):
     gemma_root: str = ""
     gemma_safetensors: str = ""
     lora_weight: str = ""
-    lora_multiplier: float = 1.0
+    lora_multiplier: float | list[float] = 1.0
     h3_latent_upscaler: str = ""
     h3_latent_upscale_scale: float = 1.0
     h3_first_pass_scale: float = 0.0

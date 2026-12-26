@@ -4567,6 +4567,9 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         advanced_tokens, advanced = [], {}
         error("h3_advanced_options", f"Invalid dense H3 advanced options: {exc}")
 
+    from musubi_tuner.gui_dashboard.h3_training_validation import validate_attention_cache, validate_dense_options
+
+    validate_dense_options(t, advanced, error)
     if not _has_text(t.h3_model):
         error("h3_model", "MiniMax H3 DiT checkpoint is required.")
     if not _has_text(t.output_dir):
@@ -4623,7 +4626,7 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
             ("h3_max_caption_tokens", advanced.get("h3_max_caption_tokens", 0), effective_cache.h3_max_caption_tokens),
             (
                 "h3_text_visual_max_pixels",
-                advanced.get("h3_text_visual_max_pixels", c.h3_text_visual_max_pixels if _has_text(t.sample_prompts) else 0),
+                advanced.get("h3_text_visual_max_pixels", effective_cache.h3_text_visual_max_pixels),
                 effective_cache.h3_text_visual_max_pixels,
             ),
             ("reference_video_fps", c.h3_reference_video_fps, effective_cache.reference_video_fps),
@@ -4631,7 +4634,7 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         for name, requested, cached in identity:
             if requested != cached:
                 error("h3_advanced_options", f"FFT {name}={requested!r} must match the configured text cache ({cached!r}).")
-    if advanced.get("h3_text_visual_max_pixels", c.h3_text_visual_max_pixels if _has_text(t.sample_prompts) else 0) < 0:
+    if advanced.get("h3_text_visual_max_pixels", c.h3_text_visual_max_pixels) < 0:
         error("h3_advanced_options", "H3 text visual max pixels must be non-negative.")
     if shared_rows and effective_cache is not None and advanced.get("h3_caption_dropout_rate", 0) > 0:
         if not effective_cache.cache_guidance_empty:
@@ -4807,13 +4810,17 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         _has_text(t.validation_dataset_config) or config.dataset.validation_datasets
     ):
         error("validation_dataset_config", "Configure a validation dataset before scheduling validation.")
-    if advanced_tokens:
+    if advanced_tokens or t.h3_linear_cache_blocks or t.h3_bf16_tma_dw:
         # Run the dense trainer's CPU argument gates on the actual generated
         # command. Placeholder paths avoid writing dashboard dataset exports.
         from musubi_tuner.gui_dashboard.command_builder import build_full_finetune_cmd
         from musubi_tuner.minimax_h3_train import MiniMaxH3Trainer
 
         shadow = config.model_copy(deep=True)
+        # Avoid expanding rejected ranges or recompiling invalid patterns in the trainer.
+        for issue in errors:
+            if issue.get("field") in {"h3_full_finetune.h3_freeze_blocks", "h3_full_finetune.h3_freeze_params"}:
+                setattr(shadow.h3_full_finetune, issue["field"].split(".")[-1], "")
         if use_shared_training:
             shadow.h3_full_finetune.dataset_config = "__h3_gui_training_dataset__.toml"
         if use_shared_validation and config.dataset.validation_datasets:
@@ -4822,6 +4829,9 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
             command = build_full_finetune_cmd(shadow)
             script = next(index for index, value in enumerate(command) if value.endswith("minimax_h3_train.py"))
             args = h3_fft_parser().parse_args(command[script + 1 :])
+            validate_attention_cache(args, lambda _, message: error("h3_advanced_options", message))
+            if args.h3_linear_cache_blocks and not args.gradient_checkpointing:
+                error("h3_linear_cache_blocks", "Linear caching requires gradient checkpointing.")
             trainer = MiniMaxH3Trainer()
             trainer._validate_full_finetune_args(args)
             # The shared trainer opens validation TOML here. GUI validation
@@ -4830,7 +4840,7 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
             args.validation_dataset_config = None
             args.h3_validation_field_probe = False
             trainer.handle_model_specific_args(args)
-        except (ValueError, TypeError, argparse.ArgumentError) as exc:
+        except (ValueError, TypeError, OSError, argparse.ArgumentError) as exc:
             error("h3_advanced_options", f"Dense H3 trainer preflight: {exc}")
     return _build_report(errors, warnings)
 
@@ -5780,6 +5790,8 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
+        if effective.h3_keyframe_visuals and effective.task != "t2va":
+            errors.append(_make_issue("error", "caching.h3_keyframe_visuals", "Keyframe visuals require T2VA.", page="caching"))
         teacher = effective.teacher_conditions
         if teacher and effective.task != "t2va":
             errors.append(
@@ -5814,14 +5826,17 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                         page="caching",
                     )
                 )
-        trigger = effective.h3_dop_trigger.strip()
-        class_prompt = effective.h3_dop_class_prompt.strip()
-        invalid_dop = (
-            (effective.h3_dop_caption_mode == "bare" and (not trigger or bool(class_prompt)))
-            or (effective.h3_dop_caption_mode == "class" and bool(trigger) != bool(class_prompt))
-            or (bool(trigger) and effective.task in {"ref2va", "ref2va_omni"})
-        )
-        if invalid_dop:
+
+        def incomplete_dop(settings):
+            trigger = bool(settings.h3_dop_trigger.strip())
+            prompt = bool(settings.h3_dop_class_prompt.strip())
+            return (not trigger or prompt) if settings.h3_dop_caption_mode == "bare" else trigger != prompt
+
+        if (
+            incomplete_dop(c)
+            or incomplete_dop(effective)
+            or (effective.h3_dop_trigger.strip() and effective.task in {"ref2va", "ref2va_omni"})
+        ):
             errors.append(
                 _make_issue(
                     "error",
@@ -6298,7 +6313,7 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     page="inference",
                 )
             )
-        if i.h3_text_visual_max_pixels < 0:
+        if i.h3_text_visual_max_pixels is not None and i.h3_text_visual_max_pixels < 0:
             errors.append(
                 _make_issue(
                     "error",
