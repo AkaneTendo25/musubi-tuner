@@ -1,4 +1,5 @@
 <script>
+	import { activeProcessStatus } from '$lib/utils/processStatus.js';
 	import { isH3Project } from '$lib/utils/h3Training.js';
 	import { page } from '$app/state';
 	import { projectConfig, projectLoaded } from '$lib/stores/project.js';
@@ -46,28 +47,7 @@
 	let excess = $derived(peak - vramTotal);
 	let memoryPanel = $state();
 
-	let activeProcess = $derived.by(() => {
-		const order = [
-			['training', 'Training'],
-			['full_finetune', 'Fine-tune'],
-			['cache_latents', 'Cache latents'],
-			['cache_text', 'Cache text'],
-			['cache_dino', 'Cache DINO'],
-			['inference', 'Inference'],
-			['remote_stage_launcher', 'Remote stage'],
-			['remote_stage_server', 'Remote server'],
-			['slider_training', 'Slider'],
-		];
-		for (const [type, label] of order) {
-			const status = $processStatuses[type];
-			if (status?.state === 'running' || status?.state === 'stopping') return { label, state: status.state };
-		}
-		for (const [type, label] of order) {
-			const status = $processStatuses[type];
-			if (status?.state === 'error') return { label, state: 'error' };
-		}
-		return { label: 'Idle', state: 'idle' };
-	});
+	let activeProcess = $derived(activeProcessStatus($processStatuses));
 
 	function processColor(state) {
 		if (state === 'running') return 'var(--success)';

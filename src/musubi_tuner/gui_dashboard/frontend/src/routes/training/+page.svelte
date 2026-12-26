@@ -5,7 +5,6 @@
 
 	let searching = $state(false);
 	setContext('expandForSearch', () => searching);
-	let research = $derived(t.model_type !== 'minimax_h3' || $uiMode === 'research');
 	import { adapterOptions, editAdapter } from '$lib/utils/h3Adapter.js';
 	import FormField from '$lib/components/FormField.svelte';
 	import FormCombobox from '$lib/components/FormCombobox.svelte';
@@ -135,6 +134,7 @@
 	];
 
 	let t = $derived($projectConfig?.training || {});
+	let research = $derived(t.model_type !== 'minimax_h3' || $uiMode === 'research');
 	let adapter = $derived(adapterOptions(t.network_args));
 	function setAdapter(key, value) {
 		update('network_args', editAdapter(t.network_args, key, value));
@@ -524,6 +524,17 @@
 	});
 </script>
 
+{#snippet learnedContextFields(basic = false)}
+	<FormField fieldPath="training.h3_learned_context_init_prompt" value={t.h3_learned_context_init_prompt || ''} oninput={(e) => update('h3_learned_context_init_prompt', e.target.value)} placeholder="Semantic initializer prompt" tooltip="Encode this prompt once with frozen Qwen and train its complete hidden-state sequence. Set either this field or an existing checkpoint, not both." invalid={fieldInvalid('training.h3_learned_context_init_prompt')} error={fieldError('training.h3_learned_context_init_prompt')} />
+	<PathInput fieldPath="training.h3_learned_context_init" value={t.h3_learned_context_init || ''} oninput={(e) => update('h3_learned_context_init', e.target.value)} showFiles placeholder="Existing learned context checkpoint" tooltip="Continue training a post-Qwen H3 context. Multimodal composition requires our inference; stock ComfyUI supports the text-only Load Conditioning path. Set either this field or a prompt, not both." />
+	<div class={basic ? 'sm:col-span-2' : 'grid grid-cols-2 gap-2'}>
+		{#if !basic}
+			<FormSelect fieldPath="training.h3_learned_context_composition" value={t.h3_learned_context_composition || 'prepend'} options={[{value:'prepend',label:'Prepend to captions'},{value:'replace',label:'Replace captions'}]} onchange={(e) => update('h3_learned_context_composition', e.target.value)} tooltip="Prepend preserves each dataset caption and is normally best for transferable concepts; replace substitutes text rows while keeping visual conditioning rows." />
+		{/if}
+		<FormField label="Context learning rate" type="number" fieldPath="training.h3_learned_context_learning_rate" value={t.h3_learned_context_learning_rate ?? 0.0001} oninput={(e) => update('h3_learned_context_learning_rate', Number(e.target.value))} min={0} step="any" tooltip="Dedicated learning rate for the learned context. It does not alter the saved LoRA learning-rate setting." invalid={fieldInvalid('training.h3_learned_context_learning_rate')} error={fieldError('training.h3_learned_context_learning_rate')} />
+	</div>
+{/snippet}
+
 {#if !$projectLoaded}
 	<div class="text-center py-16" style="color: var(--text-muted);">
 		<p>No project loaded. Go to <a href="/" style="color: var(--accent);">Project</a> to create or load one.</p>
@@ -545,9 +556,19 @@
 				</FormGroup>
 				<FormGroup title="Training">
 					<div class="grid sm:grid-cols-2 gap-3 pt-3">
-						<FormField type="number" label="LoRA rank" fieldPath="training.network_dim" value={t.network_dim ?? 32} oninput={(e) => update('network_dim', e.target.value ? Number(e.target.value) : null)} min={1} tooltip="MiniMax H3 LoRA rank" />
-						<FormField type="number" label="LoRA alpha" fieldPath="training.network_alpha" value={t.network_alpha ?? 32} oninput={(e) => update('network_alpha', Number(e.target.value))} min={0} step="0.1" tooltip="MiniMax H3 LoRA alpha" />
-						<FormField type="number" fieldPath="training.learning_rate" value={t.learning_rate ?? 2e-6} oninput={(e) => update('learning_rate', Number(e.target.value))} step="any" tooltip="Learning rate" />
+						{#if t.h3_training_type === 'learned_context'}
+							{@render learnedContextFields(true)}
+						{:else}
+							{#if sliderTrainingSelected}
+								<div class="sm:col-span-2">
+									<SliderTrainingPanel />
+								</div>
+							{:else}
+								<FormField type="number" label="LoRA rank" fieldPath="training.network_dim" value={t.network_dim ?? 32} oninput={(e) => update('network_dim', e.target.value ? Number(e.target.value) : null)} min={1} tooltip="MiniMax H3 LoRA rank" />
+								<FormField type="number" label="LoRA alpha" fieldPath="training.network_alpha" value={t.network_alpha ?? 32} oninput={(e) => update('network_alpha', Number(e.target.value))} min={0} step="0.1" tooltip="MiniMax H3 LoRA alpha" />
+							{/if}
+							<FormField type="number" fieldPath="training.learning_rate" value={t.learning_rate ?? 2e-6} oninput={(e) => update('learning_rate', Number(e.target.value))} step="any" tooltip="Learning rate" />
+						{/if}
 						<FormField type="number" fieldPath="training.gradient_accumulation_steps" value={t.gradient_accumulation_steps ?? 1} oninput={(e) => update('gradient_accumulation_steps', Number(e.target.value))} min={1} tooltip="Gradient accumulation" />
 						<FormField type="number" fieldPath="training.max_train_steps" value={t.max_train_steps ?? 1600} oninput={(e) => update('max_train_steps', Number(e.target.value))} min={1} tooltip="Total training steps" />
 						<FormField type="number" fieldPath="training.max_train_epochs" value={t.max_train_epochs ?? ''} oninput={(e) => update('max_train_epochs', e.target.value ? Number(e.target.value) : null)} placeholder="Optional" tooltip="Epochs (overrides steps)" />
@@ -750,12 +771,7 @@
 							<div class="text-[11px] px-3 py-2" style="color: var(--text-secondary); background: var(--bg-elevated); border-radius: var(--radius-sm);">
 								H3 and Qwen stay frozen. Qwen is loaded only once to encode a prompt initializer, then unloaded before context training begins.
 							</div>
-							<FormField fieldPath="training.h3_learned_context_init_prompt" value={t.h3_learned_context_init_prompt || ''} oninput={(e) => update('h3_learned_context_init_prompt', e.target.value)} placeholder="Semantic initializer prompt" tooltip="Encode this prompt once with frozen Qwen and train its complete hidden-state sequence. Set either this field or an existing checkpoint, not both." invalid={fieldInvalid('training.h3_learned_context_init_prompt')} error={fieldError('training.h3_learned_context_init_prompt')} />
-							<PathInput fieldPath="training.h3_learned_context_init" value={t.h3_learned_context_init || ''} oninput={(e) => update('h3_learned_context_init', e.target.value)} showFiles placeholder="Existing learned context checkpoint" tooltip="Continue training a post-Qwen H3 context. Multimodal composition requires our inference; stock ComfyUI supports the text-only Load Conditioning path. Set either this field or a prompt, not both." />
-							<div class="grid grid-cols-2 gap-2">
-								<FormSelect fieldPath="training.h3_learned_context_composition" value={t.h3_learned_context_composition || 'prepend'} options={[{value:'prepend',label:'Prepend to captions'},{value:'replace',label:'Replace captions'}]} onchange={(e) => update('h3_learned_context_composition', e.target.value)} tooltip="Prepend preserves each dataset caption and is normally best for transferable concepts; replace substitutes text rows while keeping visual conditioning rows." />
-								<FormField label="Context learning rate" type="number" fieldPath="training.h3_learned_context_learning_rate" value={t.h3_learned_context_learning_rate ?? 0.0001} oninput={(e) => update('h3_learned_context_learning_rate', Number(e.target.value))} min={0} step="any" tooltip="Dedicated learning rate for the learned context. It does not alter the saved LoRA learning-rate setting." invalid={fieldInvalid('training.h3_learned_context_learning_rate')} error={fieldError('training.h3_learned_context_learning_rate')} />
-							</div>
+							{@render learnedContextFields()}
 							{#if t.h3_learned_context_init_prompt}
 								<div class="h3-control-cluster">
 									<div class="h3-control-cluster-title">One-time Qwen initializer</div>
