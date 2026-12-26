@@ -27,7 +27,7 @@
 
 <label class="block" data-tooltip={tooltip || undefined}>
 	<span class="text-[11px] font-medium uppercase tracking-wider" style="color: var(--text-muted); font-family: var(--font-label);">{label}</span>
-	<input
+	<input aria-label={label}
 		{type}
 		{value}
 		oninput={handleInput}

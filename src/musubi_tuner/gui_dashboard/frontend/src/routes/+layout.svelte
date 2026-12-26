@@ -4,7 +4,10 @@
 	import { connectSSE, disconnectSSE } from '$lib/stores/sse.js';
 	import { startStatusPolling, stopStatusPolling } from '$lib/stores/status.js';
 	import { startMetricsPolling, stopMetricsPolling } from '$lib/stores/metrics.js';
-	import { loadProject, loadProjectDefaults } from '$lib/stores/project.js';
+	import { page } from '$app/state';
+	import { goto } from '$app/navigation';
+	import { blockedRoute, isH3Project } from '$lib/utils/h3Training.js';
+	import { projectConfig, projectLoaded, loadProject, loadProjectDefaults } from '$lib/stores/project.js';
 	import { connectProcessSSE, disconnectProcessSSE, connectProcessValidationAutoRefresh, disconnectProcessValidationAutoRefresh } from '$lib/stores/processes.js';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import TopStatusBar from '$lib/components/TopStatusBar.svelte';
@@ -16,14 +19,26 @@
 	let mobileNavigationOpen = $state(false);
 	let mobileCloseButton;
 	let mobileNavigation;
-	const h3BlockedRoutes = new Set([
-		'/samples',
-		'/settings',
-		'/tools',
-		'/training/conditioning',
-		'/training/full-finetune',
-		'/training/rl'
-	]);
+	const pageTitles = {
+		'/': 'Overview',
+		'/dataset': 'Dataset',
+		'/caching': 'Caching',
+		'/tools': 'Tools',
+		'/samples': 'Samples',
+		'/training': 'Training',
+		'/training/conditioning': 'Conditioning',
+		'/training/techniques': 'Methods',
+		'/training/full-finetune': 'Fine-tuning',
+		'/training/dashboard': 'Monitor',
+		'/inference': 'Inference',
+		'/settings': 'Manage',
+		'/training/rl': 'RL Post-Training',
+	};
+	let currentPageTitle = $derived(pageTitles[page.url.pathname] || 'Dashboard');
+	let isH3 = $derived(isH3Project($projectConfig));
+	$effect(() => {
+		if (blockedRoute(page.url.pathname, $projectLoaded, isH3)) goto('/', { replaceState: true });
+	});
 
 	function commitTooltipState(nextState) {
 		const revision = ++tooltipStateRevision;
@@ -129,10 +144,6 @@
 		startMetricsPolling();
 		await loadProjectDefaults();
 		await loadProject();
-		if (h3BlockedRoutes.has(window.location.pathname)) {
-			window.location.replace('/');
-			return;
-		}
 		connectProcessSSE();
 		connectProcessValidationAutoRefresh();
 	});
@@ -177,7 +188,8 @@
 		<Sidebar />
 	</div>
 	<div class="content-shell flex-1 flex flex-col min-w-0 overflow-hidden">
-		<div class="mobile-navigation-bar">
+		<div class="flex items-center shrink-0">
+			<div class="mobile-navigation-bar">
 			<button
 				type="button"
 				aria-label="Open navigation"
@@ -190,11 +202,12 @@
 				<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
 					<path d="M4 7h16M4 12h16M4 17h16" />
 				</svg>
-				<span>Menu</span>
 			</button>
 		</div>
-		<TopStatusBar />
+		<TopStatusBar {currentPageTitle} />
+		</div>
 		<main class="app-main flex-1 min-w-0 overflow-auto p-5">
+			<h1 class="sr-only">{currentPageTitle}</h1>
 			{@render children()}
 		</main>
 	</div>
@@ -282,9 +295,9 @@
 		.mobile-navigation-bar {
 			display: flex;
 			flex: 0 0 auto;
-			height: 2.75rem;
+			height: 3rem;
 			align-items: center;
-			padding: 0 0.75rem;
+			padding-left: 0.5rem;
 			background: var(--bg-base);
 			border-bottom: 1px solid var(--border-subtle);
 		}

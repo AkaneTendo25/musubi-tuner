@@ -1,4 +1,5 @@
 <script>
+	import { hasDataset } from '$lib/utils/h3Training.js';
 	import StatusBar from '$lib/components/StatusBar.svelte';
 	import LossChart from '$lib/components/LossChart.svelte';
 	import LRChart from '$lib/components/LRChart.svelte';
@@ -16,7 +17,7 @@
 	import { status, clearStatus } from '$lib/stores/status.js';
 	import { onMount } from 'svelte';
 
-	let projectName = $derived($projectConfig?.name || 'Untitled');
+	let projectName = $derived($projectConfig?.name || 'Training');
 
 	let rawTrainingStatus = $derived($processStatuses.training || { state: 'idle', exit_code: null });
 	let rawFullFinetuneStatus = $derived($processStatuses.full_finetune || { state: 'idle', exit_code: null });
@@ -293,6 +294,16 @@
 	);
 </script>
 
+{#if trainingStatus.state === 'idle' && !trainingLogs.length && !hasLossChartData && !hasGradNormChartData && !hasBottomCharts}
+	<section class="max-w-xl mx-auto mt-8 p-5 space-y-3" style="background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius-md)">
+		<h2 class="font-semibold">No active training run</h2>
+		<p class="text-sm" style="color:var(--text-secondary)">Metrics and samples will appear here when training starts.</p>
+		<a style="color:var(--accent)" href={!$projectConfig ? '/' : hasDataset($projectConfig) ? '/training' : '/dataset'}>
+			Next step · {!$projectConfig ? 'Open a project' : hasDataset($projectConfig) ? 'Review training settings' : 'Add dataset'} →
+		</a>
+	</section>
+{:else}
+
 <div class="space-y-4">
 	<!-- Status + Hardware row -->
 	<StatusBar active={trainingActive} />
@@ -504,3 +515,4 @@
 		<SampleGallery />
 	{/if}
 </div>
+{/if}

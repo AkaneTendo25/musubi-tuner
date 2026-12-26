@@ -118,7 +118,7 @@
 	<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Target</span>
-			<select
+			<select aria-label="Target format"
 				bind:value={targetFormat}
 				disabled={active}
 				class="w-full h-8 px-2 text-[12px]"
@@ -130,7 +130,7 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Diffusers prefix</span>
-			<input
+			<input aria-label="Diffusers prefix"
 				bind:value={diffusersPrefix}
 				disabled={active || targetFormat !== 'other'}
 				placeholder="Auto: diffusion_model"

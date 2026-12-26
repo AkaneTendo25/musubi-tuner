@@ -1,4 +1,11 @@
 <script>
+	import { setContext } from 'svelte';
+	import H3RunSummary from '$lib/components/H3RunSummary.svelte';
+	import { uiMode } from '$lib/stores/uiMode.js';
+
+	let searching = $state(false);
+	setContext('expandForSearch', () => searching);
+	let research = $derived(t.model_type !== 'minimax_h3' || $uiMode === 'research');
 	import { adapterOptions, editAdapter } from '$lib/utils/h3Adapter.js';
 	import FormField from '$lib/components/FormField.svelte';
 	import FormCombobox from '$lib/components/FormCombobox.svelte';
@@ -523,18 +530,60 @@
 	</div>
 {:else}
 	<div class="space-y-4">
+		{#if t.model_type === 'minimax_h3'}
+			<H3RunSummary validation={trainingValidation} bind:searching />
+		{/if}
+		{#if t.model_type === 'minimax_h3' && !$advancedMode}
+			<div class="grid xl:grid-cols-2 gap-4">
+				<FormGroup title="Model and data">
+					<div class="grid sm:grid-cols-2 gap-3 pt-3">
+						<FormSelect label="Training method" fieldPath="training.h3_training_type" value={t.h3_training_type || 'lora'} options={[{value:'lora',label:'LoRA adapter'},{value:'learned_context',label:'Learned context'},{value:'slider',label:'Slider LoRA'}]} onchange={(e) => update('h3_training_type', e.target.value)} tooltip="Train a normal H3 LoRA, freeze H3 and learn a Qwen context tensor, or train a controllable slider LoRA." />
+						<FormSelect label="Conditioning mode" fieldPath="training.h3_training_mode" value={t.h3_training_mode || 'fl2va'} options={['fl2va', 'ref2va', 'ref2va_omni']} onchange={(e) => update('h3_training_mode', e.target.value)} tooltip="FL2VA, strict reference conditioning, or experimental zero-or-more-reference training" />
+						<PathInput label="H3 model checkpoint" fieldPath="training.h3_model" value={t.h3_model || ''} oninput={(e) => update('h3_model', e.target.value)} showFiles tooltip="MiniMax H3 DiT checkpoint" invalid={fieldInvalid('training.h3_model')} error={fieldError('training.h3_model')} />
+						<PathInput label="Dataset config" fieldPath="training.dataset_config" value={t.dataset_config || ''} oninput={(e) => update('dataset_config', e.target.value)} showFiles tooltip="Optional dataset TOML path passed as --dataset_config instead of the dashboard-generated dataset config. Leave blank to use dashboard datasets." />
+					</div>
+				</FormGroup>
+				<FormGroup title="Training">
+					<div class="grid sm:grid-cols-2 gap-3 pt-3">
+						<FormField type="number" label="LoRA rank" fieldPath="training.network_dim" value={t.network_dim ?? 32} oninput={(e) => update('network_dim', e.target.value ? Number(e.target.value) : null)} min={1} tooltip="MiniMax H3 LoRA rank" />
+						<FormField type="number" label="LoRA alpha" fieldPath="training.network_alpha" value={t.network_alpha ?? 32} oninput={(e) => update('network_alpha', Number(e.target.value))} min={0} step="0.1" tooltip="MiniMax H3 LoRA alpha" />
+						<FormField type="number" fieldPath="training.learning_rate" value={t.learning_rate ?? 2e-6} oninput={(e) => update('learning_rate', Number(e.target.value))} step="any" tooltip="Learning rate" />
+						<FormField type="number" fieldPath="training.gradient_accumulation_steps" value={t.gradient_accumulation_steps ?? 1} oninput={(e) => update('gradient_accumulation_steps', Number(e.target.value))} min={1} tooltip="Gradient accumulation" />
+						<FormField type="number" fieldPath="training.max_train_steps" value={t.max_train_steps ?? 1600} oninput={(e) => update('max_train_steps', Number(e.target.value))} min={1} tooltip="Total training steps" />
+						<FormField type="number" fieldPath="training.max_train_epochs" value={t.max_train_epochs ?? ''} oninput={(e) => update('max_train_epochs', e.target.value ? Number(e.target.value) : null)} placeholder="Optional" tooltip="Epochs (overrides steps)" />
+					</div>
+				</FormGroup>
+				<FormGroup title="Output">
+					<div class="grid sm:grid-cols-2 gap-3 pt-3">
+						<PathInput fieldPath="training.output_dir" value={t.output_dir || ''} oninput={(e) => update('output_dir', e.target.value)} tooltip="Checkpoint save directory" invalid={fieldInvalid('training.output_dir')} error={fieldError('training.output_dir')} />
+						<FormField fieldPath="training.output_name" value={t.output_name ?? 'minimax_h3_lora'} oninput={(e) => update('output_name', e.target.value)} tooltip="Checkpoint filename" />
+						<FormField type="number" fieldPath="training.save_every_n_epochs" value={t.save_every_n_epochs ?? ''} oninput={(e) => update('save_every_n_epochs', e.target.value ? Number(e.target.value) : null)} placeholder="Optional" tooltip="Save every N epochs" />
+						<FormField type="number" fieldPath="training.save_every_n_steps" value={t.save_every_n_steps ?? ''} oninput={(e) => update('save_every_n_steps', e.target.value ? Number(e.target.value) : null)} placeholder="Optional" tooltip="Save every N steps" />
+					</div>
+				</FormGroup>
+				<FormGroup title="Sampling">
+					<div class="grid sm:grid-cols-2 gap-3 pt-3">
+						<FormField type="number" fieldPath="training.sample_every_n_steps" value={t.sample_every_n_steps ?? ''} oninput={(e) => update('sample_every_n_steps', e.target.value ? Number(e.target.value) : null)} placeholder="Optional" tooltip="Generate an H3 validation sample every N steps" />
+						<FormField type="number" fieldPath="training.sample_every_n_epochs" value={t.sample_every_n_epochs ?? ''} oninput={(e) => update('sample_every_n_epochs', e.target.value ? Number(e.target.value) : null)} placeholder="Optional" tooltip="Generate an H3 validation sample every N epochs" />
+					</div>
+				</FormGroup>
+			</div>
+		{:else}
 		<!-- Two-column layout -->
 		<div class="grid grid-cols-1 xl:grid-cols-2 gap-4">
 			<!-- Left column -->
 			<div class="space-y-3">
 				<FormGroup title="Model">
 					<div class="space-y-2 pt-2">
-						<div class="text-[12px] font-semibold" style="color: var(--text-primary);">MiniMax H3</div>
+
 						{#if t.model_type === 'minimax_h3'}
-							<PathInput fieldPath="training.h3_model" value={t.h3_model || ''} oninput={(e) => update('h3_model', e.target.value)} showFiles tooltip="MiniMax H3 DiT checkpoint" invalid={fieldInvalid('training.h3_model')} error={fieldError('training.h3_model')} />
+							<PathInput label="Dataset config" fieldPath="training.dataset_config" value={t.dataset_config || ''} oninput={(e) => update('dataset_config', e.target.value)} showFiles tooltip="Optional dataset TOML path passed as --dataset_config instead of the dashboard-generated dataset config. Leave blank to use dashboard datasets." />
+							<p class="text-sm" style="color:var(--text-secondary)">Training precision · BF16</p>
+								<FormSelect fieldPath="training.vae_dtype" value={t.vae_dtype || ''} options={[{ value: '', label: 'Default' }, 'bfloat16', 'float16', 'float32']} onchange={(e) => update('vae_dtype', e.target.value || null)} tooltip="Optional VAE dtype passed to the trainer." />
+							<PathInput label="H3 model checkpoint" fieldPath="training.h3_model" value={t.h3_model || ''} oninput={(e) => update('h3_model', e.target.value)} showFiles tooltip="MiniMax H3 DiT checkpoint" invalid={fieldInvalid('training.h3_model')} error={fieldError('training.h3_model')} />
 							<FormSelect label="Training method" fieldPath="training.h3_training_type" value={t.h3_training_type || 'lora'} options={[{value:'lora',label:'LoRA adapter'},{value:'learned_context',label:'Learned context'},{value:'slider',label:'Slider LoRA'}]} onchange={(e) => update('h3_training_type', e.target.value)} tooltip="Train a normal H3 LoRA, freeze H3 and learn a Qwen context tensor, or train a controllable slider LoRA." />
 							<div class="grid grid-cols-2 gap-2">
-							<FormSelect fieldPath="training.h3_training_mode" value={t.h3_training_mode || 'fl2va'} options={['fl2va', 'ref2va', 'ref2va_omni']} onchange={(e) => update('h3_training_mode', e.target.value)} tooltip="FL2VA, strict reference conditioning, or experimental zero-or-more-reference training" />
+							<FormSelect label="Conditioning mode" fieldPath="training.h3_training_mode" value={t.h3_training_mode || 'fl2va'} options={['fl2va', 'ref2va', 'ref2va_omni']} onchange={(e) => update('h3_training_mode', e.target.value)} tooltip="FL2VA, strict reference conditioning, or experimental zero-or-more-reference training" />
 							<FormToggle label="One-frame images" fieldPath="training.h3_one_frame" checked={t.h3_one_frame ?? false} onchange={(e) => update('h3_one_frame', e.target.checked)} tooltip="Accept caches created with one-frame image mode, including ordered timed FL2VA controls." />
 								<FormSelect fieldPath="training.h3_loss_balance" value={t.h3_loss_balance || 'modality'} options={['modality', 'token']} onchange={(e) => update('h3_loss_balance', e.target.value)} tooltip="Balance video and audio loss by modality or token count" />
 							</div>
@@ -545,14 +594,16 @@
 							<FormField label="Spatial Density Jitter" type="number" fieldPath="training.h3_spatial_density_jitter" value={t.h3_spatial_density_jitter ?? 0} oninput={(e) => update('h3_spatial_density_jitter', Number(e.target.value))} min={0} step="0.05" tooltip="Perturb spatial RoPE density each step; 0 disables it. Enable only as an explicit regularizer." invalid={fieldInvalid('training.h3_spatial_density_jitter')} error={fieldError('training.h3_spatial_density_jitter')} />
 							{#if $advancedMode}
 								<div class="h3-control-cluster">
-									<div class="h3-control-cluster-title">H3 conditioning curriculum</div>
+									<div class="h3-control-cluster-title">{research ? 'Conditioning curriculum' : 'Conditioning'}</div>
 									<div class="grid grid-cols-1 md:grid-cols-2 gap-2">
 										<FormSelect fieldPath="training.h3_observed_modality" value={t.h3_observed_modality || ''} options={[{value:'',label:'Joint video + audio'},{value:'video',label:'Observe video · train audio'},{value:'audio',label:'Observe audio · train video'},{value:'random',label:'Random task each step'}]} onchange={(e) => update('h3_observed_modality', e.target.value || null)} tooltip="Train joint generation, Foley, audio-driven video, or randomly mix all three tasks" />
 										<FormField type="number" fieldPath="training.h3_caption_dropout_rate" value={t.h3_caption_dropout_rate ?? 0} oninput={(e) => update('h3_caption_dropout_rate', Number(e.target.value || 0))} min={0} max={1} step="0.05" tooltip="Probability of using cached empty conditioning; requires Cache Guidance Empty" />
 									<FormField type="number" fieldPath="training.h3_frame_sigma_jitter" value={t.h3_frame_sigma_jitter ?? 0} oninput={(e) => update('h3_frame_sigma_jitter', Number(e.target.value || 0))} min={0} max={1} step="0.01" tooltip="Spread per-frame noise positions around the shared schedule. Incompatible with observed-modality, extension, keyframe, and masked conditioning." />
+									{#if research}
 									<FormField type="number" fieldPath="training.h3_timestep_focus_probability" value={t.h3_timestep_focus_probability ?? 0} oninput={(e) => update('h3_timestep_focus_probability', Number(e.target.value || 0))} min={0} max={1} step="0.05" tooltip="Optional share of video/AV timesteps sampled from the focus band. Zero preserves the native uniform schedule; image batches keep their resolution-aware schedule." />
 									<FormField type="number" fieldPath="training.h3_timestep_focus_min" value={t.h3_timestep_focus_min ?? 0.4} oninput={(e) => update('h3_timestep_focus_min', Number(e.target.value))} min={0} max={1} step="0.05" tooltip="Lower edge of the unshifted video/AV base-sigma focus band." />
 									<FormField type="number" fieldPath="training.h3_timestep_focus_max" value={t.h3_timestep_focus_max ?? 0.8} oninput={(e) => update('h3_timestep_focus_max', Number(e.target.value))} min={0} max={1} step="0.05" tooltip="Upper edge of the unshifted video/AV base-sigma focus band." />
+									{/if}
 										<FormField type="number" fieldPath="training.h3_image_flow_shift" value={t.h3_image_flow_shift ?? ''} oninput={(e) => update('h3_image_flow_shift', e.target.value ? Number(e.target.value) : null)} min={0} step="0.1" placeholder="Automatic" tooltip="Optional image-batch flow-shift override" />
 										<FormField type="number" fieldPath="training.h3_shift_video" value={t.h3_shift_video ?? 12} oninput={(e) => update('h3_shift_video', Number(e.target.value || 12))} min={0} step="0.1" tooltip="Released H3 video flow shift" />
 										<FormField type="number" fieldPath="training.h3_shift_audio" value={t.h3_shift_audio ?? 3} oninput={(e) => update('h3_shift_audio', Number(e.target.value || 3))} min={0} step="0.1" tooltip="Released H3 audio flow shift" />
@@ -565,6 +616,7 @@
 									<FormField type="number" fieldPath="training.reference_video_max_pixels" value={t.reference_video_max_pixels ?? 1032192} oninput={(e) => updateH3ReferenceVideoSizing('max_pixels', Number(e.target.value || 1032192))} min={256} step={256} tooltip="Shared maximum pixels per reference-video frame." />
 									</div>
 								</div>
+								{#if research}
 								<div class="h3-control-cluster">
 									<div class="h3-control-cluster-title">Temporal representation alignment</div>
 									<div class="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -576,6 +628,7 @@
 										<FormField fieldPath="training.crepa_args" value={t.crepa_args || ''} oninput={(e) => update('crepa_args', e.target.value)} placeholder="tau=1.0 num_neighbors=2" disabled={!t.crepa} tooltip="Additional H3 CREPA KEY=VALUE options" />
 									</div>
 								</div>
+								{/if}
 								<div class="h3-control-cluster">
 									<div class="h3-control-cluster-title">Keyframes and masks</div>
 									<div class="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -589,6 +642,7 @@
 									<FormField type="number" fieldPath="training.h3_mask_probability" value={t.h3_mask_probability ?? 1} oninput={(e) => update('h3_mask_probability', Number(e.target.value || 1))} min={0} max={1} step="0.05" disabled={t.h3_mask_mode === 'off' && !t.h3_mask_audio} tooltip="Train the masked recipe on this synchronized fraction of steps; the rest train the plain objective. With extension also configured the two probabilities must not exceed 1 together." invalid={fieldInvalid('training.h3_mask_probability')} error={fieldError('training.h3_mask_probability')} />
 									</div>
 								</div>
+								{#if research}
 								<div class="grid grid-cols-1 md:grid-cols-2 gap-2">
 									<FormField type="number" fieldPath="training.h3_guidance_distillation_scale" value={t.h3_guidance_distillation_scale ?? ''} oninput={(e) => update('h3_guidance_distillation_scale', e.target.value ? Number(e.target.value) : null)} min={1.01} step="0.1" placeholder="Optional" tooltip="Enable two-pass guidance-consistent training at this target scale" />
 									<FormField fieldPath="training.h3_guidance_scale_range" value={t.h3_guidance_scale_range || ''} oninput={(e) => update('h3_guidance_scale_range', e.target.value)} placeholder="e.g. 2.5,3.5" disabled={t.h3_guidance_distillation_scale != null} tooltip="Draw the guidance scale uniformly in LOWER,UPPER per sample and step instead of pinning one value. Replaces the single distillation scale; 1 &lt; LOWER ≤ UPPER." invalid={fieldInvalid('training.h3_guidance_scale_range')} error={fieldError('training.h3_guidance_scale_range')} />
@@ -601,6 +655,7 @@
 									<FormField type="number" fieldPath="training.h3_base_preservation_probability" value={t.h3_base_preservation_probability ?? 1} oninput={(e) => update('h3_base_preservation_probability', Number(e.target.value || 1))} min={0.01} max={1} step="0.05" disabled={!(t.h3_base_preservation_loss_weight > 0)} tooltip="Run the frozen-base forward on this fraction of batches. Active losses are scaled automatically by 1/probability; 0.25–0.5 is the recommended faster range." invalid={fieldInvalid('training.h3_base_preservation_probability')} error={fieldError('training.h3_base_preservation_probability')} />
 									<FormToggle label="Fuse Frozen Teachers" fieldPath="training.h3_fuse_frozen_teachers" checked={t.h3_fuse_frozen_teachers ?? false} onchange={(e) => update('h3_fuse_frozen_teachers', e.target.checked)} disabled={t.h3_guidance_null_source !== 'frozen' || !(t.h3_base_preservation_loss_weight > 0) || (!(t.h3_guidance_distillation_scale > 1) && !t.h3_guidance_scale_range)} tooltip="Batch the frozen empty-guidance and preservation teachers into one forward. This reduces auxiliary overhead but can raise transient teacher memory." invalid={fieldInvalid('training.h3_fuse_frozen_teachers')} error={fieldError('training.h3_fuse_frozen_teachers')} />
 								</div>
+								{/if}
 								<PathInput fieldPath="training.h3_overlay_weights" value={t.h3_overlay_weights || ''} oninput={(e) => update('h3_overlay_weights', e.target.value)} showFiles tooltip="Optional frozen LoRA kept live on top of the base by default: never merged, never trained, never saved into the trained adapter. Works with an INT8 ConvRot base, where merging would have to requantize." />
 								<div class="grid grid-cols-2 gap-2">
 									<FormField type="number" fieldPath="training.h3_overlay_weights_multiplier" value={t.h3_overlay_weights_multiplier ?? 1} oninput={(e) => update('h3_overlay_weights_multiplier', Number(e.target.value || 1))} step="0.05" disabled={!t.h3_overlay_weights} tooltip="Strength of the live overlay LoRA (default 1.0)." invalid={fieldInvalid('training.h3_overlay_weights_multiplier')} error={fieldError('training.h3_overlay_weights_multiplier')} />
@@ -610,11 +665,15 @@
 								{#if t.dataset_manifest}
 									<PathInput fieldPath="training.dataset_manifest" value={t.dataset_manifest} oninput={(e) => update('dataset_manifest', e.target.value)} showFiles tooltip="H3 does not support dataset manifests. Clear this value and use a dataset config." invalid={true} error="Clear this unsupported H3 manifest." />
 								{/if}
+								{#if research}
 								<PathInput fieldPath="training.config_file" value={t.config_file || ''} oninput={(e) => update('config_file', e.target.value)} showFiles tooltip="Optional trainer TOML config" />
+								{/if}
 							{/if}
 							<div class="grid grid-cols-2 gap-2">
 								<FormToggle fieldPath="training.fp8_base" checked={(t.fp8_base ?? false) || (t.fp8_scaled ?? false)} onchange={(e) => { if (e.target.checked) { update('int8_convrot_base', false); update('h3_convrot_int8', false); } update('fp8_base', e.target.checked); update('fp8_scaled', false); }} tooltip="Quantize the full H3 checkpoint to scaled FP8 while loading" />
+								{#if research}
 								<FormToggle label="Pruned INT8 ConvRot Base" fieldPath="training.int8_convrot_base" checked={t.int8_convrot_base ?? false} onchange={(e) => updateQuantizedBaseMode('int8_convrot_base', e.target.checked)} tooltip="Load the pruned Comfy INT8 ConvRot checkpoint and train LoRA adapters with W8A8 compute" />
+								{/if}
 							</div>
 						{:else}
 						<CheckpointInput fieldPath="training.ltx2_checkpoint" label="LTX-2 Checkpoint" value={t.ltx2_checkpoint || ''} onchange={(v) => update('ltx2_checkpoint', v)} showFiles tooltip="Path to LTX-2 checkpoint" invalid={fieldInvalid('training.ltx2_checkpoint')} error={fieldError('training.ltx2_checkpoint')} actionLabel="D" actionBusyLabel="..." actionDisabled={hasActiveDownload || ltxDownloadExists} actionTooltip={modelDownloadTooltip(downloadPresets, 'ltxav', resolvedLtx, ltxDownloadExists)} onaction={() => downloadModel('ltxav')} />
@@ -713,6 +772,7 @@
 							<SliderTrainingPanel />
 						{:else if t.model_type === 'minimax_h3'}
 							<div class="grid grid-cols-2 gap-2">
+								{#if research}
 								{#if adapter.invalid}
 									<p class="col-span-2 text-xs">Check quotes and escapes in Advanced options → Extra network args before editing the adapter.</p>
 								{:else}
@@ -725,9 +785,12 @@
 										<FormToggle label="SDS-LoRA" checked={['true','1'].includes(adapter.sds?.toLowerCase())} onchange={(e) => setAdapter('sds', e.target.checked ? 'True' : '')} tooltip="Incompatible with Owned 2-D LoRA." />
 									{/if}
 								{/if}
+								<PathInput label="Initial weights (LoRA / EVA)" fieldPath="training.network_weights" value={t.network_weights || ''} oninput={(e) => update('network_weights', e.target.value)} showFiles tooltip="Load a calibrated EVA checkpoint or an existing adapter." />
+								<FormToggle label="Infer rank from weights" fieldPath="training.dim_from_weights" checked={t.dim_from_weights ?? false} onchange={(e) => update('dim_from_weights', e.target.checked)} />
+								{/if}
 								{#if adapter.algo !== 'lokr'}
-									<FormField type="number" fieldPath="training.network_dim" value={t.network_dim ?? 32} oninput={(e) => update('network_dim', e.target.value ? Number(e.target.value) : null)} min={1} tooltip="MiniMax H3 LoRA rank" />
-									<FormField type="number" fieldPath="training.network_alpha" value={t.network_alpha ?? 32} oninput={(e) => update('network_alpha', Number(e.target.value))} min={0} step="0.1" tooltip="MiniMax H3 LoRA alpha" />
+									<FormField type="number" label="LoRA rank" fieldPath="training.network_dim" value={t.network_dim ?? 32} oninput={(e) => update('network_dim', e.target.value ? Number(e.target.value) : null)} min={1} tooltip="MiniMax H3 LoRA rank" />
+									<FormField type="number" label="LoRA alpha" fieldPath="training.network_alpha" value={t.network_alpha ?? 32} oninput={(e) => update('network_alpha', Number(e.target.value))} min={0} step="0.1" tooltip="MiniMax H3 LoRA alpha" />
 								{/if}
 							</div>
 							{#if $advancedMode}
@@ -960,18 +1023,24 @@
 							<FormField type="number" fieldPath="training.gradient_accumulation_steps" value={t.gradient_accumulation_steps ?? 1} oninput={(e) => update('gradient_accumulation_steps', Number(e.target.value))} min={1} tooltip="Gradient accumulation" />
 						</div>
 						{#if $advancedMode}
+							{#if t.model_type !== 'minimax_h3'}
 							<div class="grid grid-cols-2 gap-2">
 								<FormSelect fieldPath="training.accumulation_group_by" value={t.accumulation_group_by || 'none'} options={[{value:'none',label:'None'},{value:'frames',label:'Frames'},{value:'bucket',label:'Bucket'},{value:'dataset',label:'Dataset'}]} onchange={(e) => update('accumulation_group_by', e.target.value)} tooltip="Keep gradient accumulation windows grouped by frame count, full bucket, or dataset. Bucket is safest for mixed frame lengths." />
 								<FormSelect fieldPath="training.accumulation_group_remainder" value={t.accumulation_group_remainder || 'drop'} options={[{value:'drop',label:'Drop'},{value:'pad',label:'Pad'},{value:'allow_mixed',label:'Allow Mixed'}]} onchange={(e) => update('accumulation_group_remainder', e.target.value)} disabled={(t.accumulation_group_by || 'none') === 'none'} tooltip="How to handle incomplete accumulation groups." />
 							</div>
+							{/if}
 							<div class="grid grid-cols-2 gap-2">
 								<FormField type="number" fieldPath="training.max_grad_norm" value={t.max_grad_norm ?? 1.0} oninput={(e) => update('max_grad_norm', Number(e.target.value))} step="0.1" tooltip="Gradient clipping" />
+								{#if research}
 								<FormField fieldPath="training.optimizer_args" value={t.optimizer_args || ''} oninput={(e) => update('optimizer_args', e.target.value)} placeholder="key=value ..." tooltip="Extra optimizer args" />
+								{/if}
 							</div>
+							{#if t.model_type !== 'minimax_h3'}
 							<div class="grid grid-cols-2 gap-2">
 								<FormSelect fieldPath="training.weight_noise_mode" value={t.weight_noise_mode || 'none'} options={weightNoiseModeOptions} onchange={(e) => update('weight_noise_mode', e.target.value)} tooltip="Post-step weight perturbation mode." />
 								<FormField type="number" fieldPath="training.weight_noise_scale" value={t.weight_noise_scale ?? 0.01} oninput={(e) => update('weight_noise_scale', Number(e.target.value))} min={0} step="0.001" disabled={(t.weight_noise_mode || 'none') === 'none'} tooltip="Perturbation scale. Relative mode multiplies each tensor RMS; absolute mode uses this value directly." />
 							</div>
+							{/if}
 							<div class="grid grid-cols-2 gap-2">
 								<FormField type="number" fieldPath="training.lr_decay_steps" value={t.lr_decay_steps ?? ''} oninput={(e) => update('lr_decay_steps', e.target.value ? Number(e.target.value) : null)} placeholder="None" tooltip="LR decay steps" />
 								<FormField type="number" fieldPath="training.lr_scheduler_timescale" value={t.lr_scheduler_timescale ?? ''} oninput={(e) => update('lr_scheduler_timescale', e.target.value ? Number(e.target.value) : null)} placeholder="None" tooltip="LR scheduler timescale" />
@@ -983,8 +1052,11 @@
 							<div class="grid grid-cols-3 gap-2">
 								<FormField type="number" fieldPath="training.lr_scheduler_power" value={t.lr_scheduler_power ?? 1.0} oninput={(e) => update('lr_scheduler_power', e.target.value ? Number(e.target.value) : null)} step="0.1" tooltip="Polynomial scheduler power." />
 								<FormField fieldPath="training.lr_scheduler_type" value={t.lr_scheduler_type || ''} oninput={(e) => update('lr_scheduler_type', e.target.value)} placeholder="None" tooltip="Optional custom scheduler module override. Blank means no custom scheduler type." />
+								{#if research}
 								<FormField fieldPath="training.lr_scheduler_args" value={t.lr_scheduler_args || ''} oninput={(e) => update('lr_scheduler_args', e.target.value)} placeholder="key=value ..." tooltip="Extra scheduler arguments passed through to the trainer." />
+								{/if}
 							</div>
+							{#if t.model_type !== 'minimax_h3'}
 							<FormField type="number" fieldPath="training.audio_lr" value={t.audio_lr ?? ''} oninput={(e) => update('audio_lr', e.target.value ? Number(e.target.value) : null)} placeholder="Same as LR" step="any" tooltip="Separate LR for audio LoRA modules" />
 							<FormField fieldPath="training.lr_args" value={t.lr_args || ''} oninput={(e) => update('lr_args', e.target.value)} placeholder="pattern=lr ..." tooltip="Per-module LR overrides (e.g. audio_attn=1e-6)" />
 							<FormField fieldPath="training.lr_group_warmup_args" value={t.lr_group_warmup_args || ''} oninput={(e) => update('lr_group_warmup_args', e.target.value)} placeholder="audio=500 video=1500" tooltip="Per-module learning-rate warmup args passed as --lr_group_warmup_args." />
@@ -999,6 +1071,7 @@
 								<FormField type="number" fieldPath="training.audio_weight_decay" value={t.audio_weight_decay ?? ''} oninput={(e) => update('audio_weight_decay', e.target.value ? Number(e.target.value) : null)} placeholder="Optimizer" min={0} step="0.001" tooltip="Audio adapter weight-decay override." />
 								<FormField type="number" fieldPath="training.cross_modal_weight_decay" value={t.cross_modal_weight_decay ?? ''} oninput={(e) => update('cross_modal_weight_decay', e.target.value ? Number(e.target.value) : null)} placeholder="Optimizer" min={0} step="0.001" tooltip="Cross-modal adapter weight-decay override." />
 							</div>
+							{/if}
 						{/if}
 					</div>
 				</FormGroup>
@@ -1019,13 +1092,17 @@
 						</div>
 						{#if $advancedMode}
 							<div class="grid grid-cols-3 gap-2">
+								{#if t.model_type !== 'minimax_h3'}
 								<FormField type="number" fieldPath="training.discrete_flow_shift" value={t.discrete_flow_shift ?? 1.0} oninput={(e) => update('discrete_flow_shift', Number(e.target.value))} step="0.1" tooltip="Flow matching shift" />
+								{/if}
 								<FormSelect fieldPath="training.weighting_scheme" value={t.weighting_scheme || 'none'} options={['none', 'logit_normal', 'mode', 'cosmap', 'sigma_sqrt']} onchange={(e) => update('weighting_scheme', e.target.value)} tooltip="Loss weighting" />
 								<FormField type="number" fieldPath="training.validate_every_n_epochs" value={t.validate_every_n_epochs ?? ''} oninput={(e) => update('validate_every_n_epochs', e.target.value ? Number(e.target.value) : null)} placeholder="Off" tooltip="Run validation every N epochs" />
 							</div>
 							<div class="grid grid-cols-2 gap-2">
 								<FormField type="number" fieldPath="training.seed" value={t.seed ?? ''} oninput={(e) => update('seed', e.target.value ? Number(e.target.value) : null)} placeholder="Optional" tooltip="Random seed" />
+								{#if t.model_type !== 'minimax_h3'}
 								<FormField type="number" fieldPath="training.guidance_scale" value={t.guidance_scale ?? ''} oninput={(e) => update('guidance_scale', e.target.value ? Number(e.target.value) : null)} placeholder="None" step="0.1" tooltip="Training guidance scale" />
+								{/if}
 							</div>
 							<div class="grid grid-cols-3 gap-2">
 								<FormField type="number" fieldPath="training.sigmoid_scale" value={t.sigmoid_scale ?? ''} oninput={(e) => update('sigmoid_scale', e.target.value ? Number(e.target.value) : null)} placeholder="None" step="0.1" tooltip="Sigmoid scale for timestep sampling" />
@@ -1034,20 +1111,25 @@
 							</div>
 							<div class="grid grid-cols-3 gap-2">
 								<FormSelect fieldPath="training.show_timesteps" value={t.show_timesteps || ''} options={[{value:'',label:'Off'},{value:'image',label:'Image'},{value:'console',label:'Console'}]} onchange={(e) => update('show_timesteps', e.target.value || null)} tooltip="Debug output for sampled timesteps." />
+								{#if t.model_type !== 'minimax_h3'}
 								<FormField type="number" fieldPath="training.log_timestep_distribution_interval" value={t.log_timestep_distribution_interval ?? 100} oninput={(e) => update('log_timestep_distribution_interval', Number(e.target.value))} min={1} tooltip="Optimizer-step interval for TensorBoard timestep distribution logging." />
 								<div class="flex items-end pb-0.5">
 									<FormToggle fieldPath="training.log_timestep_distribution_tensorboard" checked={t.log_timestep_distribution_tensorboard ?? true} onchange={(e) => update('log_timestep_distribution_tensorboard', e.target.checked)} tooltip="Enable TensorBoard histogram logging for timestep distribution." />
 								</div>
+								{/if}
 							</div>
 						{/if}
 						<div class="grid grid-cols-2 gap-2">
 							<FormField type="number" fieldPath="training.mode_scale" value={t.mode_scale ?? 1.29} oninput={(e) => update('mode_scale', e.target.value ? Number(e.target.value) : null)} step="0.01" tooltip="Mode weighting scale." />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormField type="number" fieldPath="training.shifted_logit_shift" value={t.shifted_logit_shift ?? ''} oninput={(e) => update('shifted_logit_shift', e.target.value ? Number(e.target.value) : null)} placeholder="Auto" step="0.1" tooltip="Optional shifted-logit shift override." />
+							{/if}
 						</div>
 						<div class="grid grid-cols-2 gap-2">
 							<FormField type="number" fieldPath="training.min_timestep" value={t.min_timestep ?? ''} oninput={(e) => update('min_timestep', e.target.value ? Number(e.target.value) : null)} placeholder="None" step={1} min={0} max={999} tooltip="Minimum CLI timestep value, 0-999" />
 							<FormField type="number" fieldPath="training.max_timestep" value={t.max_timestep ?? ''} oninput={(e) => update('max_timestep', e.target.value ? Number(e.target.value) : null)} placeholder="None" step={1} min={1} max={1000} tooltip="Maximum CLI timestep value, 1-1000" />
 						</div>
+						{#if t.model_type !== 'minimax_h3'}
 						{#if $advancedMode}
 							<div class="grid grid-cols-3 gap-2">
 								<div class="flex items-end pb-0.5">
@@ -1056,6 +1138,7 @@
 								<FormField type="number" fieldPath="training.shifted_logit_min_shift" value={t.shifted_logit_min_shift ?? 0.95} oninput={(e) => update('shifted_logit_min_shift', Number(e.target.value))} step="0.01" tooltip="Lower clamp bound for auto-computed shifted-logit shifts." />
 								<FormField type="number" fieldPath="training.shifted_logit_max_shift" value={t.shifted_logit_max_shift ?? 2.05} oninput={(e) => update('shifted_logit_max_shift', Number(e.target.value))} step="0.01" tooltip="Upper clamp bound for auto-computed shifted-logit shifts." />
 							</div>
+						{/if}
 						{/if}
 					</div>
 				</FormGroup>
@@ -1069,15 +1152,19 @@
 						</div>
 						<div class="grid grid-cols-3 gap-x-4 gap-y-1">
 							<FormToggle fieldPath="training.gradient_checkpointing" checked={t.gradient_checkpointing ?? false} onchange={(e) => update('gradient_checkpointing', e.target.checked)} tooltip="Gradient checkpointing" />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormToggle fieldPath="training.separate_audio_buckets" checked={t.separate_audio_buckets ?? false} onchange={(e) => update('separate_audio_buckets', e.target.checked)} tooltip="Separate audio/video buckets" />
+							{/if}
 							<FormToggle fieldPath="training.persistent_data_loader_workers" checked={t.persistent_data_loader_workers ?? false} onchange={(e) => update('persistent_data_loader_workers', e.target.checked)} tooltip="Keep workers between epochs" />
 							<FormToggle fieldPath="training.dataloader_pin_memory" checked={t.dataloader_pin_memory ?? false} onchange={(e) => update('dataloader_pin_memory', e.target.checked)} tooltip="Use pinned DataLoader buffers and non-blocking host-to-device copies." />
 						</div>
+						{#if t.model_type !== 'minimax_h3'}
 						<div class="grid grid-cols-2 gap-2">
 							{#if t.ltx2_mode === 'audio'}
 								<FormField type="number" fieldPath="training.audio_only_sequence_resolution" value={t.audio_only_sequence_resolution ?? 64} oninput={(e) => update('audio_only_sequence_resolution', Number(e.target.value))} min={0} tooltip="Virtual pixel resolution for shifted_logit_normal in audio-only mode (0 = use cached geometry)" />
 							{/if}
 						</div>
+						{/if}
 
 						{#if $advancedMode}
 							{#if t.model_type !== 'minimax_h3'}
@@ -1147,6 +1234,7 @@
 								{/if}
 							</div>
 							{/if}
+							{#if t.model_type !== 'minimax_h3'}
 							<div class="grid grid-cols-2 gap-2">
 								<FormSelect fieldPath="training.split_attn_target" value={t.split_attn_target || ''} options={[{value:'',label:'None'},{value:'all',label:'All'},{value:'self',label:'Self'},{value:'cross',label:'Cross'}]} onchange={(e) => update('split_attn_target', e.target.value || null)} tooltip="Split attention target" />
 								<FormSelect fieldPath="training.split_attn_mode" value={t.split_attn_mode || ''} options={[{value:'',label:'None'},{value:'batch',label:'Batch'},{value:'query',label:'Query'}]} onchange={(e) => update('split_attn_mode', e.target.value || null)} disabled={!t.split_attn_target} tooltip="Split mode" />
@@ -1155,19 +1243,26 @@
 								<FormSelect fieldPath="training.ffn_chunk_target" value={t.ffn_chunk_target || ''} options={[{value:'',label:'None'},{value:'all',label:'All'},{value:'video',label:'Video'},{value:'audio',label:'Audio'}]} onchange={(e) => update('ffn_chunk_target', e.target.value || null)} tooltip="FFN chunking" />
 								<FormField type="number" fieldPath="training.ffn_chunk_size" value={t.ffn_chunk_size ?? 0} oninput={(e) => update('ffn_chunk_size', Number(e.target.value))} disabled={!t.ffn_chunk_target} tooltip="Tokens per chunk" />
 							</div>
+							{/if}
 							<div class="grid grid-cols-3 gap-x-4 gap-y-1">
 								<FormToggle fieldPath="training.gradient_checkpointing_cpu_offload" checked={t.gradient_checkpointing_cpu_offload ?? false} onchange={(e) => update('gradient_checkpointing_cpu_offload', e.target.checked)} tooltip="Offload checkpointed activations to CPU" />
+								{#if t.model_type !== 'minimax_h3'}
 								<FormToggle fieldPath="training.split_attn" checked={t.split_attn ?? false} onchange={(e) => update('split_attn', e.target.checked)} tooltip="Legacy --split_attn flag. LTX-2-specific split controls are above." />
+								{/if}
 								<FormToggle fieldPath="training.blockwise_checkpointing" checked={t.blockwise_checkpointing ?? false} onchange={(e) => update('blockwise_checkpointing', e.target.checked)} disabled={t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="Checkpoint transformer blocks individually and reload/offload block weights during backward. Reduces VRAM as blocks_to_checkpoint increases; slower and not available with model parallel or remote stage." />
 								<FormToggle fieldPath="training.use_pinned_memory_for_block_swap" checked={t.use_pinned_memory_for_block_swap ?? false} onchange={(e) => update('use_pinned_memory_for_block_swap', e.target.checked)} tooltip="Pinned memory for block swap" />
 								<FormToggle label="H2D-only block swap" fieldPath="training.block_swap_h2d_only" checked={t.block_swap_h2d_only ?? false} onchange={(e) => update('block_swap_h2d_only', e.target.checked)} disabled={!t.blocks_to_swap || t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="Frozen-base LoRA block swap: keep CPU masters and stream host-to-device only. Requires gradient checkpointing." />
+								{#if t.model_type !== 'minimax_h3'}
 								<FormToggle fieldPath="training.img_in_txt_in_offloading" checked={t.img_in_txt_in_offloading ?? false} onchange={(e) => update('img_in_txt_in_offloading', e.target.checked)} tooltip="Offload img_in/txt_in to CPU" />
+								{/if}
 							</div>
 							{#if t.model_type === 'minimax_h3'}
 								<FormField label="Blocks per pinned allocation" type="number" fieldPath="training.block_swap_pin_pool_blocks" min={1} value={t.block_swap_pin_pool_blocks ?? 1} oninput={(e) => update('block_swap_pin_pool_blocks', Number(e.target.value || 1))} tooltip="1 uses automatic splitting when useful. Larger pools require pinned block-level H2D-only swap." />
 							{/if}
 							<FormField label="Block swap ring size" type="number" fieldPath="training.block_swap_ring_size" value={t.block_swap_ring_size ?? 2} oninput={(e) => update('block_swap_ring_size', Number(e.target.value || 2))} min={1} disabled={!t.block_swap_h2d_only} tooltip="GPU ring buffers for H2D-only block swap. 2 is double buffering; 1 uses less VRAM with less overlap." />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormField type="number" fieldPath="training.split_attn_chunk_size" value={t.split_attn_chunk_size ?? ''} oninput={(e) => update('split_attn_chunk_size', e.target.value ? Number(e.target.value) : null)} placeholder="Auto" disabled={!t.split_attn_target} tooltip="Split attention chunk size" />
+							{/if}
 						{/if}
 					</div>
 				</FormGroup>
@@ -1176,6 +1271,7 @@
 					<div class="space-y-2 pt-2">
 						{#if t.model_type === 'minimax_h3'}
 							<div class="grid grid-cols-2 gap-x-4 gap-y-1">
+								{#if research}
 								<FormSelect label="Fused QK norm + RoPE" fieldPath="training.h3_fused_qk_norm_rope" value={t.h3_fused_qk_norm_rope == null ? 'auto' : String(t.h3_fused_qk_norm_rope)} options={['auto', { value: 'true', label: 'On' }, { value: 'false', label: 'Off' }]} onchange={(e) => update('h3_fused_qk_norm_rope', e.target.value === 'auto' ? null : e.target.value === 'true')} tooltip="Auto uses the Triton kernel when available; compiled or unsupported cases fall back. Off emits the explicit opt-out." />
 								<FormSelect label="Fused indexed AdaLN" fieldPath="training.h3_fused_indexed_adaln" value={t.h3_fused_indexed_adaln == null ? 'auto' : String(t.h3_fused_indexed_adaln)} options={['auto', { value: 'true', label: 'On' }, { value: 'false', label: 'Off' }]} onchange={(e) => update('h3_fused_indexed_adaln', e.target.value === 'auto' ? null : e.target.value === 'true')} tooltip="Auto fuses eligible frozen-base eager CUDA calls; unsupported cases fall back. Off emits the explicit opt-out." />
 								<FormToggle label="H3 fused backward" fieldPath="training.h3_fused_backward_pass" checked={t.h3_fused_backward_pass ?? false} onchange={(e) => update('h3_fused_backward_pass', e.target.checked)} tooltip="Step and release parameter gradients during backward; requires Adafactor and max grad norm 0." />
@@ -1183,7 +1279,9 @@
 								<FormSelect label="Fused SwiGLU" fieldPath="training.h3_fused_swiglu" value={t.h3_fused_swiglu == null ? 'auto' : String(t.h3_fused_swiglu)} options={['auto', { value: 'true', label: 'On' }, { value: 'false', label: 'Off' }]} onchange={(e) => update('h3_fused_swiglu', e.target.value === 'auto' ? null : e.target.value === 'true')} tooltip="Auto uses the Triton kernel when available; compiled or unsupported cases fall back. Off emits the explicit opt-out." />
 								<FormToggle label="Attention auto-dispatch" fieldPath="training.h3_attn_auto_dispatch" checked={t.h3_attn_auto_dispatch ?? false} onchange={(e) => update('h3_attn_auto_dispatch', e.target.checked)} tooltip="Prioritize cuDNN SDPA for eligible large CUDA BF16/FP16 attention shapes." />
 								<FormToggle label="Attention autotune" fieldPath="training.h3_attn_autotune" checked={t.h3_attn_autotune ?? false} onchange={(e) => update('h3_attn_autotune', e.target.checked)} disabled={!t.sdpa || (t.h3_attn_auto_dispatch ?? false)} tooltip="Probe every runnable unmasked attention backend (SDPA, cuDNN-priority SDPA, installed FlashAttention builds) on the real packed shape once per sequence bucket and use the measured winner. Requires SDPA; replaces auto-dispatch." />
+								{/if}
 								<FormSelect label="INT8 attention" fieldPath="training.h3_int8_attention" value={t.h3_int8_attention || 'off'} options={[{value:'off',label:'Off'},{value:'aux',label:'Auxiliary forwards'},{value:'train',label:'Training + auxiliary'}]} onchange={(e) => update('h3_int8_attention', e.target.value)} disabled={t.compile} tooltip="Use the native INT8-QK forward. Auxiliary forwards accelerates guidance/preservation teachers only; Training + auxiliary also uses it for the trainable path. Masked batches fall back to the regular attention backend." />
+								{#if research}
 								<FormToggle label="Train text token refiner" fieldPath="training.h3_lora_token_refiner" checked={t.h3_lora_token_refiner ?? false} onchange={(e) => update('h3_lora_token_refiner', e.target.checked)} tooltip="Also place LoRA adapters on H3's two text token-refiner blocks. Experimental option for stronger trigger and identity binding; existing behavior is unchanged when off." />
 								<FormField label="Token refiner LR scale" type="number" fieldPath="training.h3_token_refiner_lr_scale" value={t.h3_token_refiner_lr_scale ?? 1} oninput={(e) => update('h3_token_refiner_lr_scale', Number(e.target.value))} error={fieldError('training.h3_token_refiner_lr_scale')} min={Number.MIN_VALUE} step="any" tooltip="A finite positive scale other than 1 requires token refiner training and excludes LoRA LR rules." />
 								<FormField label="LoRA LR multipliers" fieldPath="training.h3_lora_lr_multipliers" value={t.h3_lora_lr_multipliers ?? ''} oninput={(e) => update('h3_lora_lr_multipliers', e.target.value)} error={fieldError('training.h3_lora_lr_multipliers')} placeholder="attn=0.5,ffn=1.2" tooltip="Comma-separated regex=multiplier rules. Set token refiner LR scale to 1." />
@@ -1193,17 +1291,22 @@
 								<FormToggle label="Owned 2-D LoRA" fieldPath="training.h3_lora_owned_2d" checked={t.h3_lora_owned_2d ?? false} onchange={(e) => update('h3_lora_owned_2d', e.target.checked)} disabled={t.h3_training_type === 'learned_context' && !t.h3_lora_owned_2d} tooltip="Use a 2-D up-projection output for eligible unit-scale standard LoRA calls. Unsupported calls fall back; incompatible with SDS-LoRA." />
 								<FormToggle label="Triton LoRA up + add" fieldPath="training.h3_lora_triton_up_add" checked={t.h3_lora_triton_up_add ?? false} onchange={(e) => update('h3_lora_triton_up_add', e.target.checked)} error={fieldError('training.h3_lora_triton_up_add')} tooltip="Ordinary LoRA only. Incompatible with SDS, LoKr and LoHa." />
 								<FormToggle label="Varlen padding" fieldPath="training.h3_varlen_padding" checked={t.h3_varlen_padding ?? false} onchange={(e) => update('h3_varlen_padding', e.target.checked)} tooltip="Use FlashAttention variable-length packing for key-validity padding masks. Falls back to masked SDPA when unavailable or for pairwise masks." />
+								{/if}
 								<FormToggle label="Keep DiT resident for samples" fieldPath="training.h3_sample_keep_dit_resident" checked={t.h3_sample_keep_dit_resident ?? false} onchange={(e) => update('h3_sample_keep_dit_resident', e.target.checked)} tooltip="Keep H3 weights on the GPU while sample decoders run. Requires enough VRAM for decoding; an OOM automatically retries after evacuation." />
 								<FormToggle label="Pinned checkpoint offload" fieldPath="training.h3_gradient_checkpointing_cpu_offload_pin_memory" checked={t.h3_gradient_checkpointing_cpu_offload_pin_memory ?? false} onchange={(e) => update('h3_gradient_checkpointing_cpu_offload_pin_memory', e.target.checked)} disabled={!t.gradient_checkpointing || !t.gradient_checkpointing_cpu_offload} tooltip="Pin CPU-offloaded H3 checkpoint activations for faster transfers. Uses substantial non-pageable host RAM." />
 								<FormToggle label="Reusable activation offload" fieldPath="training.h3_reusable_activation_offload" checked={t.h3_reusable_activation_offload ?? false} onchange={(e) => update('h3_reusable_activation_offload', e.target.checked)} disabled={!t.gradient_checkpointing || !t.gradient_checkpointing_cpu_offload} tooltip="Reuse pinned CPU checkpoint buffers and prefetch activations in reverse block order. Saves allocation overhead but requires sufficient free system RAM." />
 							</div>
 							<div class="grid grid-cols-3 gap-2">
+								{#if research}
 								<FormField label="AdaLN rank" type="number" fieldPath="training.h3_adaln_rank" value={t.int8_convrot_base ? '' : (t.h3_adaln_rank ?? '')} oninput={(e) => update('h3_adaln_rank', e.target.value ? Number(e.target.value) : null)} placeholder={t.int8_convrot_base ? 'Baked into checkpoint' : 'Full rank'} min={1} disabled={t.int8_convrot_base} tooltip={t.int8_convrot_base ? 'The released pruned INT8 checkpoint already contains its compact AdaLN table, so no --h3_adaln_rank argument is needed.' : 'Factor the frozen AdaLN timestep projections to this rank while loading. Rank 16 is the usual compact setting for a BF16 base.'} invalid={fieldInvalid('training.h3_adaln_rank')} error={fieldError('training.h3_adaln_rank')} />
+								{/if}
 								<FormSelect label="FP8 scale granularity" fieldPath="training.h3_fp8_quantization_mode" value={t.h3_fp8_quantization_mode || 'block'} options={['block', 'channel', 'tensor']} onchange={(e) => update('h3_fp8_quantization_mode', e.target.value)} disabled={!(t.fp8_base || t.fp8_scaled)} tooltip="Scale granularity for H3 FP8 weights. Block is the finest-grained default." />
 								<FormField label="Checkpointed H3 blocks" type="number" fieldPath="training.h3_gradient_checkpointing_blocks" value={t.h3_gradient_checkpointing_blocks ?? ''} oninput={(e) => update('h3_gradient_checkpointing_blocks', e.target.value === '' ? null : Number(e.target.value))} placeholder="All 50" min={0} max={50} disabled={!t.gradient_checkpointing} tooltip="Checkpoint only the last N of H3's 50 main blocks. Values below 50 require resident eager blocks and cannot use block swap or torch.compile." invalid={fieldInvalid('training.h3_gradient_checkpointing_blocks')} error={fieldError('training.h3_gradient_checkpointing_blocks')} />
 								<FormToggle label="Checkpoint swapped blocks" fieldPath="training.h3_gradient_checkpointing_swapped" checked={t.h3_gradient_checkpointing_swapped ?? false} onchange={(e) => update('h3_gradient_checkpointing_swapped', e.target.checked)} disabled={!t.gradient_checkpointing || !(t.blocks_to_swap > 0) || t.h3_gradient_checkpointing_blocks != null} tooltip="Checkpoint exactly the streamed blocks and leave resident blocks eager. Requires gradient checkpointing and block swap; uses more VRAM to reduce recomputation." invalid={fieldInvalid('training.h3_gradient_checkpointing_swapped')} error={fieldError('training.h3_gradient_checkpointing_swapped')} />
+								{#if research}
 								<FormSelect label="ConvRot forward" fieldPath="training.h3_convrot_int8_fwd" value={t.h3_convrot_int8_fwd || 'int8'} options={['int8', 'bf16']} onchange={(e) => update('h3_convrot_int8_fwd', e.target.value)} disabled={!(t.h3_convrot_int8 || t.int8_convrot_base)} tooltip="INT8 uses the fused quantized kernel; BF16 uses the vendor GEMM with the same stored online or pre-quantized ConvRot weights." />
 								<FormSelect label="ConvRot backward" fieldPath="training.h3_convrot_int8_bwd" value={t.h3_convrot_int8_bwd || 'bf16'} options={['bf16', 'int8']} onchange={(e) => update('h3_convrot_int8_bwd', e.target.value)} disabled={!(t.h3_convrot_int8 || t.int8_convrot_base) || t.h3_convrot_int8_fwd === 'bf16'} tooltip="BF16 is the more accurate default; INT8 is faster and enables the fused LoRA epilogue for online and pre-quantized ConvRot weights." />
+								{/if}
 								<FormSelect label="Checkpoint offload dtype" fieldPath="training.gradient_checkpointing_cpu_offload_dtype" value={t.gradient_checkpointing_cpu_offload_dtype || 'none'} options={[{value:'none',label:'Native precision'},{value:'fp8_e4m3',label:'FP8 E4M3'}]} onchange={(e) => update('gradient_checkpointing_cpu_offload_dtype', e.target.value)} disabled={!t.gradient_checkpointing || !t.gradient_checkpointing_cpu_offload || !t.h3_reusable_activation_offload} tooltip="Wire dtype for CPU-offloaded checkpoint activations. FP8 E4M3 halves PCIe traffic and pinned host memory for BF16/FP16 activations at the cost of a slightly lossy recomputation. Requires reusable activation offload." invalid={fieldInvalid('training.gradient_checkpointing_cpu_offload_dtype')} error={fieldError('training.gradient_checkpointing_cpu_offload_dtype')} />
 								<FormSelect label="Block swap granularity" fieldPath="training.block_swap_granularity" value={t.block_swap_granularity || 'block'} options={['block', 'layer']} onchange={(e) => update('block_swap_granularity', e.target.value)} disabled={!t.block_swap_h2d_only} tooltip="Stream packed transformer blocks for speed or individual frozen layers for lower VRAM." />
 							</div>
@@ -1243,14 +1346,16 @@
 				<FormGroup title="Output">
 					<div class="space-y-2 pt-2">
 						<PathInput fieldPath="training.output_dir" value={t.output_dir || ''} oninput={(e) => update('output_dir', e.target.value)} tooltip="Checkpoint save directory" invalid={fieldInvalid('training.output_dir')} error={fieldError('training.output_dir')} />
-						<FormField fieldPath="training.output_name" value={t.output_name || 'minimax_h3_lora'} oninput={(e) => update('output_name', e.target.value)} tooltip="Checkpoint filename" />
+						<FormField fieldPath="training.output_name" value={t.output_name ?? 'minimax_h3_lora'} oninput={(e) => update('output_name', e.target.value)} tooltip="Checkpoint filename" />
 						<div class="grid grid-cols-2 gap-2">
 							<FormField type="number" fieldPath="training.save_every_n_epochs" value={t.save_every_n_epochs ?? ''} oninput={(e) => update('save_every_n_epochs', e.target.value ? Number(e.target.value) : null)} placeholder="Optional" tooltip="Save every N epochs" />
 							<FormField type="number" fieldPath="training.save_every_n_steps" value={t.save_every_n_steps ?? ''} oninput={(e) => update('save_every_n_steps', e.target.value ? Number(e.target.value) : null)} placeholder="Optional" tooltip="Save every N steps" />
 						</div>
 						<div class="grid grid-cols-2 gap-2">
 							<FormToggle fieldPath="training.save_state" checked={t.save_state ?? false} onchange={(e) => update('save_state', e.target.checked)} tooltip="Save optimizer state" />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormSelect fieldPath="training.save_state_mode" value={t.save_state_mode || 'full'} options={saveStateModeOptions} onchange={(e) => update('save_state_mode', e.target.value)} disabled={!(t.save_state || t.save_state_on_train_end)} tooltip="Full can resume optimizer state. Minimal skips optimizer, scheduler, and dataloader state." />
+							{/if}
 						</div>
 						<div class="grid grid-cols-2 gap-2">
 							<FormSelect fieldPath="training.log_with" value={t.log_with || ''} options={[{value:'',label:'None'},{value:'tensorboard',label:'TensorBoard'},{value:'wandb',label:'W&B'}]} onchange={(e) => update('log_with', e.target.value || null)} tooltip="Logging integration" />
@@ -1263,25 +1368,35 @@
 						<div class="grid grid-cols-3 gap-x-4 gap-y-1">
 							<FormToggle label="Async checkpoint save" fieldPath="training.async_checkpoint_save" checked={t.async_checkpoint_save ?? false} onchange={(e) => update('async_checkpoint_save', e.target.checked)} tooltip="Snapshot periodic checkpoints to CPU and write them on a background thread. Reduces save pauses at the cost of roughly one checkpoint of additional system RAM; the final checkpoint and saved state stay synchronous." />
 							<FormToggle fieldPath="training.save_state_on_train_end" checked={t.save_state_on_train_end ?? false} onchange={(e) => update('save_state_on_train_end', e.target.checked)} tooltip="Save state at training end" />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormToggle fieldPath="training.save_checkpoint_metadata" checked={t.save_checkpoint_metadata ?? false} onchange={(e) => update('save_checkpoint_metadata', e.target.checked)} tooltip="Save JSON metadata alongside each checkpoint" />
+							{/if}
 							<FormToggle fieldPath="training.no_metadata" checked={t.no_metadata ?? false} onchange={(e) => update('no_metadata', e.target.checked)} tooltip="Skip metadata in checkpoint" />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormToggle fieldPath="training.no_convert_to_comfy" checked={t.no_convert_to_comfy ?? false} onchange={(e) => update('no_convert_to_comfy', e.target.checked)} tooltip="Skip ComfyUI format conversion" />
 							<FormToggle fieldPath="training.full_fp16" checked={t.full_fp16 ?? false} onchange={(e) => update('full_fp16', e.target.checked)} tooltip="FP16 gradients (stochastic rounding)" />
 							<FormToggle fieldPath="training.full_bf16" checked={t.full_bf16 ?? false} onchange={(e) => update('full_bf16', e.target.checked)} tooltip="BF16 gradients (stochastic rounding)" />
+							{/if}
 						</div>
+						{#if t.model_type !== 'minimax_h3'}
 						<div class="grid grid-cols-2 gap-2">
 							<FormSelect fieldPath="training.loss_type" value={t.loss_type || 'mse'} options={['mse', 'mae', 'l1', 'huber', 'smooth_l1']} onchange={(e) => update('loss_type', e.target.value)} tooltip="Loss function type" />
 							<FormField type="number" fieldPath="training.huber_delta" value={t.huber_delta ?? 1.0} oninput={(e) => update('huber_delta', Number(e.target.value))} step="0.1" disabled={!['huber','smooth_l1'].includes(t.loss_type)} tooltip="Delta for Huber/smooth_l1 loss" />
 						</div>
+						{/if}
 						<PathInput fieldPath="training.resume" value={t.resume || ''} oninput={(e) => update('resume', e.target.value)} showFiles tooltip="Resume training from saved state" />
 						<div class="grid grid-cols-2 gap-2">
 							<FormToggle fieldPath="training.autoresume" checked={t.autoresume ?? false} onchange={(e) => update('autoresume', e.target.checked)} tooltip="Auto-resume from latest state in output_dir" />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormToggle fieldPath="training.reset_dataloader" checked={t.reset_dataloader ?? false} onchange={(e) => update('reset_dataloader', e.target.checked)} tooltip="Skip mid-epoch resume, restart epoch from beginning" />
+							{/if}
 						</div>
+						{#if t.model_type !== 'minimax_h3'}
 						<div class="grid grid-cols-2 gap-2">
 							<FormToggle fieldPath="training.reset_optimizer" checked={t.reset_optimizer ?? false} onchange={(e) => update('reset_optimizer', e.target.checked)} tooltip="Clear optimizer momentum/variance on resume" />
 							<FormToggle fieldPath="training.reset_optimizer_params" checked={t.reset_optimizer_params ?? false} onchange={(e) => update('reset_optimizer_params', e.target.checked)} tooltip="Reset lr/weight_decay to CLI values on resume" />
 						</div>
+						{/if}
 						<FormField fieldPath="training.wandb_run_name" value={t.wandb_run_name || ''} oninput={(e) => update('wandb_run_name', e.target.value)} disabled={t.log_with !== 'wandb'} placeholder="Auto" tooltip="Weights & Biases run name" />
 						<p class="text-xs" style="color: var(--text-muted);">To authenticate with W&amp;B, set <code>WANDB_API_KEY</code> or run <code>wandb login</code>.</p>
 						<div class="grid grid-cols-2 gap-2">
@@ -1302,11 +1417,17 @@
 						<div class="grid grid-cols-3 gap-x-4 gap-y-1">
 							<FormToggle fieldPath="training.compile" checked={t.compile ?? false} onchange={(e) => update('compile', e.target.checked)} disabled={t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="Enable torch.compile" />
 							<FormToggle fieldPath="training.compile_fullgraph" checked={t.compile_fullgraph ?? false} onchange={(e) => update('compile_fullgraph', e.target.checked)} disabled={t.ltx2_model_parallel || t.ltx2_remote_stage || !t.compile} tooltip="Pass --compile_fullgraph." />
+							{#if research}
 							<FormToggle fieldPath="training.compile_auto_cache_size_limit" checked={t.compile_auto_cache_size_limit ?? false} onchange={(e) => update('compile_auto_cache_size_limit', e.target.checked)} disabled={!t.compile || t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="Raise Dynamo cache limit based on compiled block count." />
+							{/if}
 							<FormToggle fieldPath="training.compile_fallback_to_eager" checked={t.compile_fallback_to_eager ?? false} onchange={(e) => update('compile_fallback_to_eager', e.target.checked)} disabled={!t.compile || t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="Continue in eager mode if compile setup fails." />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormToggle fieldPath="training.compile_cudagraph_mark_step" checked={t.compile_cudagraph_mark_step ?? false} onchange={(e) => update('compile_cudagraph_mark_step', e.target.checked)} disabled={!t.compile || t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="Call the PyTorch CUDAGraph step marker each training step." />
+							{/if}
+							{#if research}
 							<FormToggle fieldPath="training.cuda_allow_tf32" checked={t.cuda_allow_tf32 ?? false} onchange={(e) => update('cuda_allow_tf32', e.target.checked)} tooltip="Allow TF32 on Ampere+" />
 							<FormToggle fieldPath="training.cuda_cudnn_benchmark" checked={t.cuda_cudnn_benchmark ?? false} onchange={(e) => update('cuda_cudnn_benchmark', e.target.checked)} tooltip="cuDNN benchmark mode" />
+							{/if}
 							<FormToggle fieldPath="training.disable_numpy_memmap" checked={t.disable_numpy_memmap ?? false} onchange={(e) => update('disable_numpy_memmap', e.target.checked)} tooltip="Disable numpy memmap model loading." />
 						</div>
 						<div class="grid grid-cols-3 gap-2">
@@ -1314,11 +1435,18 @@
 							<FormField fieldPath="training.compile_mode" value={t.compile_mode || ''} oninput={(e) => update('compile_mode', e.target.value)} placeholder="default" disabled={!t.compile || t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="Compile mode (default, reduce-overhead, max-autotune)" />
 							<FormSelect fieldPath="training.compile_dynamic" value={t.compile_dynamic === true ? 'true' : t.compile_dynamic === false ? '' : t.compile_dynamic || ''} options={[{value:'',label:'Default'},{value:'true',label:'true'},{value:'false',label:'false'},{value:'auto',label:'auto'}]} onchange={(e) => update('compile_dynamic', e.target.value || false)} disabled={!t.compile || t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="Value for --compile_dynamic." />
 						</div>
+						{#if research}
 						<FormField fieldPath="training.inductor_config" value={t.inductor_config || ''} oninput={(e) => update('inductor_config', e.target.value)} placeholder="triton.cudagraphs=true ..." disabled={!t.compile || t.compile_backend !== 'inductor'} tooltip="Space- or comma-separated TorchInductor key=value overrides." />
+						{/if}
 						<div class="grid grid-cols-2 gap-2">
+							{#if t.model_type !== 'minimax_h3'}
 							<FormField type="number" fieldPath="training.cuda_memory_fraction" value={t.cuda_memory_fraction ?? ''} oninput={(e) => update('cuda_memory_fraction', e.target.value ? Number(e.target.value) : null)} placeholder="None" step="0.05" min={0} max={1} tooltip="Limit CUDA memory fraction" />
+							{/if}
+							{#if research}
 							<FormField type="number" fieldPath="training.compile_cache_size_limit" value={t.compile_cache_size_limit ?? ''} oninput={(e) => update('compile_cache_size_limit', e.target.value ? Number(e.target.value) : null)} placeholder="Default" disabled={!t.compile || t.ltx2_model_parallel || t.ltx2_remote_stage} tooltip="torch.compile cache size limit" />
+							{/if}
 						</div>
+						{#if research}
 						<div class="grid grid-cols-2 gap-2">
 							<FormField fieldPath="training.dynamo_backend" value={t.dynamo_backend || 'NO'} oninput={(e) => update('dynamo_backend', e.target.value || 'NO')} tooltip="Accelerate TorchDynamo backend. Default NO disables it." />
 							<FormSelect fieldPath="training.dynamo_mode" value={t.dynamo_mode || ''} options={[{value:'',label:'Default'}, 'default', 'reduce-overhead', 'max-autotune']} onchange={(e) => update('dynamo_mode', e.target.value || null)} disabled={(t.dynamo_backend || 'NO').toUpperCase() === 'NO'} tooltip="TorchDynamo mode." />
@@ -1334,6 +1462,7 @@
 							<FormToggle fieldPath="training.ddp_static_graph" checked={t.ddp_static_graph ?? false} onchange={(e) => update('ddp_static_graph', e.target.checked)} tooltip="Enable DDP static_graph." />
 							<FormToggle label="DDP Find Unused" fieldPath="training.ddp_find_unused_parameters" checked={t.ddp_find_unused_parameters ?? false} onchange={(e) => update('ddp_find_unused_parameters', e.target.checked)} tooltip="Enable DDP find_unused_parameters for branchy training graphs." />
 						</div>
+						{/if}
 					</div>
 				</FormGroup>
 				{/if}
@@ -1460,6 +1589,7 @@
 				</FormGroup>
 
 				{#if $advancedMode}
+				{#if t.model_type !== 'minimax_h3'}
 				<FormGroup title="Loss & Misc">
 					<div class="space-y-2 pt-2">
 						<div class="grid grid-cols-2 gap-2">
@@ -1473,21 +1603,28 @@
 						<FormToggle fieldPath="training.preserve_audio_timing" checked={t.preserve_audio_timing ?? false} onchange={(e) => update('preserve_audio_timing', e.target.checked)} tooltip="Preserve original audio duration by skipping audio time-stretching and duration alignment." />
 					</div>
 				</FormGroup>
+				{/if}
 
-				<FormGroup title="Diagnostics, Saving & EMA">
+				<FormGroup title={t.model_type === 'minimax_h3' ? 'Diagnostics and saving' : 'Diagnostics, Saving & EMA'}>
 					<div class="space-y-2 pt-2">
 						<div class="grid grid-cols-3 gap-2">
 							<FormSelect label="Save Precision" fieldPath="training.save_precision" value={t.save_precision || ''} options={[{value:'',label:'Trainer default'}, 'float', 'fp32', 'fp16', 'bf16']} onchange={(e) => update('save_precision', e.target.value || null)} tooltip="Precision used when saving network weights." />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormField type="number" label="EMA Decay" fieldPath="training.ema_decay" value={t.ema_decay ?? 0.9999} oninput={(e) => update('ema_decay', Number(e.target.value))} min={0} max={1} step="0.0001" disabled={!t.use_ema} />
 							<FormField type="number" label="EMA Start Step" fieldPath="training.ema_update_after_step" value={t.ema_update_after_step ?? 100} oninput={(e) => update('ema_update_after_step', Number(e.target.value))} min={0} disabled={!t.use_ema} />
 							<FormField type="number" label="EMA Update Every" fieldPath="training.ema_update_every" value={t.ema_update_every ?? 1} oninput={(e) => update('ema_update_every', Number(e.target.value))} min={1} disabled={!t.use_ema} />
+							{/if}
 						</div>
 						<div class="grid grid-cols-3 gap-x-4 gap-y-1">
+							{#if t.model_type !== 'minimax_h3'}
 							<FormToggle label="EMA" fieldPath="training.use_ema" checked={t.use_ema ?? false} onchange={(e) => update('use_ema', e.target.checked)} tooltip="Maintain EMA adapter weights for validation and saving." />
 							<FormToggle label="Save EMA Only" fieldPath="training.save_ema_only" checked={t.save_ema_only ?? false} onchange={(e) => update('save_ema_only', e.target.checked)} disabled={!t.use_ema} />
 							<FormToggle label="EMA CPU Offload" fieldPath="training.ema_cpu_offload" checked={t.ema_cpu_offload ?? false} onchange={(e) => update('ema_cpu_offload', e.target.checked)} disabled={!t.use_ema} />
+							{/if}
 							<FormToggle label="Log Gradient Metrics" fieldPath="training.log_grad_metrics" checked={t.log_grad_metrics ?? false} onchange={(e) => update('log_grad_metrics', e.target.checked)} tooltip="Log pre-clipping gradient norm metrics; adds a small synchronization cost." />
+							{#if t.model_type !== 'minimax_h3'}
 							<FormToggle label="Debug Dataset" fieldPath="training.debug_dataset" checked={t.debug_dataset ?? false} onchange={(e) => update('debug_dataset', e.target.checked)} tooltip="Run the trainer's dataset debug path." />
+							{/if}
 						</div>
 					</div>
 				</FormGroup>
@@ -1532,6 +1669,7 @@
 			{#if t.model_type === 'minimax_h3' && (t.h3_training_type || 'lora') === 'lora'}
 			<FormGroup title="MiniMax H3 · Advanced options">
 				<div class="space-y-3 pt-2">
+					{#if research}
 					<div class="grid grid-cols-2 gap-2">
 						<FormField label="CFG consistency weight" fieldPath="training.h3_cfg_consistency_weight" type="number" min={0} step="any" value={t.h3_cfg_consistency_weight ?? 0} oninput={(e) => update('h3_cfg_consistency_weight', Number(e.target.value))} tooltip="Zero disables this loss. Cache empty guidance before enabling." />
 						<FormField label="CFG consistency probability" fieldPath="training.h3_cfg_consistency_probability" type="number" min={0} max={1} step="any" value={t.h3_cfg_consistency_probability ?? 1} oninput={(e) => update('h3_cfg_consistency_probability', Number(e.target.value))} />
@@ -1552,28 +1690,38 @@
 						<FormField label="Empty text isolation weight" fieldPath="training.h3_attn_vid_iso_empty_text_weight" type="number" min={0} step="any" value={t.h3_attn_vid_iso_empty_text_weight ?? 0} oninput={(e) => update('h3_attn_vid_iso_empty_text_weight', Number(e.target.value))} />
 					</div>
 					<FormField label="Extra network args" fieldPath="training.network_args" value={t.network_args || ''} oninput={(e) => update('network_args', e.target.value)} placeholder="loraplus_lr_ratio=2" tooltip="Space-separated key=value settings. For stock H3 LoRA, loraplus_lr_ratio sets the up/down learning-rate ratio." />
+					{/if}
 					<div class="grid grid-cols-2 xl:grid-cols-4 gap-2">
+						{#if research}
 						<FormField fieldPath="training.h3_lora_targets" value={t.h3_lora_targets || ''} oninput={(e) => update('h3_lora_targets', e.target.value || null)} placeholder="Target patterns" />
+						{/if}
 						<FormSelect fieldPath="training.h3_loss_mask_normalization" value={t.h3_loss_mask_normalization || 'weighted'} options={['weighted', 'full']} onchange={(e) => update('h3_loss_mask_normalization', e.target.value)} />
+						{#if research}
 						<FormField type="number" fieldPath="training.h3_guidance_audio_scale" value={t.h3_guidance_audio_scale ?? ''} oninput={(e) => update('h3_guidance_audio_scale', e.target.value ? Number(e.target.value) : null)} placeholder="Auto" step="0.1" />
+						{/if}
 						<FormField type="number" fieldPath="training.reference_video_fps" value={t.reference_video_fps ?? 0} oninput={(e) => updateH3ReferenceVideoSizing('fps', Number(e.target.value))} min={0} step="0.1" />
 						<FormToggle label="Reference source-time RoPE" fieldPath="training.h3_reference_video_stride_rope" checked={t.h3_reference_video_stride_rope ?? false} onchange={(e) => updateH3ReferenceVideoStride(e.target.checked)} tooltip="Use source-time positions for subsampled video references; match inference." />
 						<FormField type="number" fieldPath="training.h3_max_caption_tokens" value={t.h3_max_caption_tokens ?? 0} oninput={(e) => update('h3_max_caption_tokens', Number(e.target.value))} min={0} />
 						<FormField type="number" fieldPath="training.h3_qwen_control_dropout_rate" value={t.h3_qwen_control_dropout_rate ?? 0} oninput={(e) => update('h3_qwen_control_dropout_rate', Number(e.target.value))} min={0} max={1} step="0.05" />
+						{#if research}
 						<FormField type="number" fieldPath="training.h3_profile_steps" value={t.h3_profile_steps ?? 0} oninput={(e) => update('h3_profile_steps', Number(e.target.value))} min={0} />
 						<FormField type="number" fieldPath="training.h3_term_grad_every" value={t.h3_term_grad_every ?? 0} oninput={(e) => update('h3_term_grad_every', Number(e.target.value))} min={0} />
 						<FormField type="number" fieldPath="training.h3_adapter_stats_every" value={t.h3_adapter_stats_every ?? 0} oninput={(e) => update('h3_adapter_stats_every', Number(e.target.value))} min={0} />
 						<FormField type="number" fieldPath="training.h3_adapter_ema_decay" value={t.h3_adapter_ema_decay ?? 0} oninput={(e) => update('h3_adapter_ema_decay', Number(e.target.value))} min={0} max={1} step="0.001" />
+						{/if}
 					</div>
 					<div class="grid grid-cols-2 xl:grid-cols-5 gap-x-4 gap-y-1">
 						<FormToggle fieldPath="training.h3_audio_only_spatial_tokens" checked={t.h3_audio_only_spatial_tokens ?? false} onchange={(e) => update('h3_audio_only_spatial_tokens', e.target.checked)} />
+						{#if research}
 						<FormToggle fieldPath="training.h3_adapter_prompt_only" checked={t.h3_adapter_prompt_only ?? false} onchange={(e) => update('h3_adapter_prompt_only', e.target.checked)} />
 						<FormToggle fieldPath="training.h3_fused_elementwise" checked={t.h3_fused_elementwise ?? false} onchange={(e) => update('h3_fused_elementwise', e.target.checked)} />
 						<FormToggle fieldPath="training.h3_train_sigma_bins" checked={t.h3_train_sigma_bins ?? false} onchange={(e) => update('h3_train_sigma_bins', e.target.checked)} />
+						{/if}
 						<FormToggle label="Log step telemetry" fieldPath="training.h3_log_step_telemetry" checked={t.h3_log_step_telemetry ?? false} onchange={(e) => update('h3_log_step_telemetry', e.target.checked)} error={fieldError('training.h3_log_step_telemetry')} />
 						<FormSelect label="NaN guard" fieldPath="training.h3_nan_guard" value={t.h3_nan_guard === false ? 'disabled' : 'auto'} onchange={(e) => update('h3_nan_guard', e.target.value === 'disabled' ? false : null)} error={fieldError('training.h3_nan_guard')} options={[{value:'auto', label:'Automatic'}, {value:'disabled', label:'Disabled'}]} />
 						<FormToggle fieldPath="training.h3_validation_std" checked={t.h3_validation_std ?? false} onchange={(e) => update('h3_validation_std', e.target.checked)} />
 					</div>
+					{#if research}
 					<FormGroup title="Rollout supervision" collapsed={true}>
 						<div class="grid grid-cols-2 xl:grid-cols-4 gap-2 pt-2">
 							<FormToggle fieldPath="training.h3_rollout_supervision" checked={t.h3_rollout_supervision ?? false} onchange={(e) => update('h3_rollout_supervision', e.target.checked)} />
@@ -1608,6 +1756,7 @@
 							<FormField type="number" fieldPath="training.h3_measured_variance_weight_max" value={t.h3_measured_variance_weight_max ?? 4} oninput={(e) => update('h3_measured_variance_weight_max', Number(e.target.value))} min={0} step="0.1" />
 						</div>
 					</FormGroup>
+					{/if}
 					<FormGroup title="Validation probes" collapsed={true}>
 						<div class="grid grid-cols-2 xl:grid-cols-4 gap-2 pt-2">
 							<PathInput label="Validation dataset config" fieldPath="training.validation_dataset_config" value={t.validation_dataset_config ?? ''} oninput={(e) => update('validation_dataset_config', e.target.value)} error={fieldError('training.validation_dataset_config')} showFiles placeholder="Shared validation dataset" />
@@ -1629,11 +1778,13 @@
 						<div class="grid grid-cols-2 xl:grid-cols-4 gap-2 pt-2">
 							<FormSelect fieldPath="training.h3_compile_attention" value={t.h3_compile_attention || 'inline'} options={['inline', 'auto', 'opaque']} onchange={(e) => update('h3_compile_attention', e.target.value)} />
 							<FormSelect fieldPath="training.h3_checkpoint_keep" value={t.h3_checkpoint_keep || 'none'} options={['none', 'attention', 'qkv', 'adaln', 'mlp']} onchange={(e) => update('h3_checkpoint_keep', e.target.value)} />
+							{#if research}
 							<FormField type="number" fieldPath="training.h3_swiglu_chunk_rows" value={t.h3_swiglu_chunk_rows ?? 0} oninput={(e) => update('h3_swiglu_chunk_rows', Number(e.target.value))} min={0} />
 							<FormField type="number" fieldPath="training.h3_block_sparse_kv_fraction" value={t.h3_block_sparse_kv_fraction ?? 0} oninput={(e) => update('h3_block_sparse_kv_fraction', Number(e.target.value))} min={0} max={1} step="0.05" />
 							<FormField type="number" fieldPath="training.h3_block_sparse_threshold" value={t.h3_block_sparse_threshold ?? 0} oninput={(e) => update('h3_block_sparse_threshold', Number(e.target.value))} min={0} max={1} step="0.05" />
 							<FormField type="number" fieldPath="training.h3_block_sparse_start_block" value={t.h3_block_sparse_start_block ?? 0} oninput={(e) => update('h3_block_sparse_start_block', Number(e.target.value))} min={0} />
 							<FormField fieldPath="training.h3_block_sparse_block_shape" value={t.h3_block_sparse_block_shape || ''} oninput={(e) => update('h3_block_sparse_block_shape', e.target.value || null)} placeholder="1,8,16" />
+							{/if}
 						</div>
 					</FormGroup>
 				</div>
@@ -1656,6 +1807,7 @@
 						<FormField label="Reference image max pixels" type="number" fieldPath="training.reference_image_max_pixels" value={t.reference_image_max_pixels ?? 0} oninput={(e) => update('reference_image_max_pixels', Number(e.target.value))} min={0} tooltip="Target-area cap; 0 uses the target canvas area." />
 						<FormField label="Sigma sqrt max weight" type="number" fieldPath="training.h3_sigma_sqrt_max_weight" value={t.h3_sigma_sqrt_max_weight ?? 10} oninput={(e) => update('h3_sigma_sqrt_max_weight', Number(e.target.value))} min={0} step="0.1" />
 					</div>
+					{#if research}
 					<div class="grid grid-cols-2 xl:grid-cols-4 gap-2">
 						<FormToggle label="Teacher matching" fieldPath="training.h3_teacher_matching" checked={t.h3_teacher_matching ?? false} onchange={(e) => update('h3_teacher_matching', e.target.checked)} tooltip="Distill a privileged frozen teacher into an unconditioned FL2VA student." />
 						<FormSelect label="Teacher conditions" fieldPath="training.h3_teacher_conditions" value={t.h3_teacher_conditions || 'first,last'} options={['first,last', 'ref', 'subject_ref']} onchange={(e) => update('h3_teacher_conditions', e.target.value)} />
@@ -1675,17 +1827,21 @@
 						<FormField label="SOAR auxiliary points" type="number" fieldPath="training.h3_soar_aux_points" value={t.h3_soar_aux_points ?? 1} oninput={(e) => update('h3_soar_aux_points', Number(e.target.value))} min={1} />
 						<FormField label="SOAR rollout steps" type="number" fieldPath="training.h3_soar_rollout_steps" value={t.h3_soar_rollout_steps ?? 20} oninput={(e) => update('h3_soar_rollout_steps', Number(e.target.value))} min={1} />
 					</div>
+					{/if}
 					<div class="grid grid-cols-2 xl:grid-cols-4 gap-2">
 						<FormToggle label="Frozen NVFP4 base" fieldPath="training.h3_frozen_nvfp4" checked={t.h3_frozen_nvfp4 ?? false} onchange={(e) => update('h3_frozen_nvfp4', e.target.checked)} tooltip="Requires H2D-only whole-block swap and no FP8 or ConvRot base." />
 						<FormToggle label="FP8 scaled GEMM" fieldPath="training.h3_fp8_scaled_mm" checked={t.h3_fp8_scaled_mm ?? false} onchange={(e) => update('h3_fp8_scaled_mm', e.target.checked)} tooltip="Requires FP8 base and tensor-scale quantization." />
+						{#if research}
 						<FormToggle label="Fused ConvRot BF16 dequant" fieldPath="training.h3_convrot_int8_fused_bf16_dequant" checked={t.h3_convrot_int8_fused_bf16_dequant ?? false} onchange={(e) => update('h3_convrot_int8_fused_bf16_dequant', e.target.checked)} tooltip="Requires online ConvRot INT8 with INT8 forward and BF16 backward." />
 						<FormSelect label="Activation-offload growth MiB" fieldPath="training.h3_activation_offload_growth_mib" value={String(t.h3_activation_offload_growth_mib ?? 0)} options={['0', '4', '8']} onchange={(e) => update('h3_activation_offload_growth_mib', Number(e.target.value))} tooltip="Requires reusable activation offload." />
 						<FormField label="Attention cache blocks" type="number" fieldPath="training.h3_attention_cache_blocks" value={t.h3_attention_cache_blocks ?? 0} oninput={(e) => update('h3_attention_cache_blocks', Number(e.target.value))} error={fieldError('training.h3_attention_cache_blocks')} min={0} max={50} tooltip="SDPA only. Disable --flash4 before enabling this cache." />
 						<PathInput label="Miowtion predictor" fieldPath="training.h3_miowtion_predictor" value={t.h3_miowtion_predictor || ''} oninput={(e) => update('h3_miowtion_predictor', e.target.value || null)} showFiles tooltip="Predictor bundle for sparse KV attention; requires positive sparse KV fraction." />
+						{/if}
 					</div>
 				</div>
 			</FormGroup>
 			{/if}
+			{#if research}
 			<FormGroup title="CLI Passthrough">
 				<div class="space-y-2 pt-2">
 					<div class="grid grid-cols-2 gap-2">
@@ -1696,6 +1852,7 @@
 					<FormField fieldPath="training.extra_args" value={t.extra_args || ''} oninput={(e) => update('extra_args', e.target.value)} placeholder="--flag value --other_flag" tooltip="Extra arguments appended to the MiniMax H3 training command." />
 				</div>
 			</FormGroup>
+			{/if}
 		{/if}
 
 		{#if $advancedMode}
@@ -1825,7 +1982,8 @@
 			</FormGroup>
 				{/if}
 		{/if}
-
+		{/if}
+		<div id="validation"></div>
 		<!-- Controls -->
 		{#if hasValidationIssues}
 			<div class="space-y-1.5">
@@ -1858,7 +2016,10 @@
 		</div>
 
 		{#if $advancedMode}
-			<CommandPanel processType={activeTrainingProcessType} defaultFilename={sliderTrainingSelected ? 'slider_train.bat' : 'train.bat'} />
+			<details>
+				<summary class="cursor-pointer">Preview command</summary>
+				<CommandPanel processType={activeTrainingProcessType} defaultFilename={sliderTrainingSelected ? 'slider_train.bat' : 'train.bat'} />
+			</details>
 		{/if}
 	</div>
 {/if}

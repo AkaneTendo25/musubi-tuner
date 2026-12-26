@@ -17,7 +17,7 @@
 	--border-subtle: #2e2820;
 	--text-primary: #e8ddd0;
 	--text-secondary: #b0a090;
-	--text-muted: #787060;
+	--text-muted: #b5a997;
 	--accent: #f0a030;
 	--accent-hover: #fbb040;
 	--accent-muted: rgba(240,160,48,.15);
@@ -70,7 +70,7 @@
 	--border-subtle: #161e38;
 	--text-primary: #e0e8f0;
 	--text-secondary: #8090b0;
-	--text-muted: #4a5878;
+	--text-muted: #98aacc;
 	--accent: #64ffb4;
 	--accent-hover: #80ffc4;
 	--accent-muted: rgba(100,255,180,.08);
@@ -122,9 +122,9 @@
 	--border: #e0dbd0;
 	--border-subtle: #e8e2d8;
 	--text-primary: #2c2420;
-	--text-secondary: #6b6058;
-	--text-muted: #9c9488;
-	--accent: #5b8c5a;
+	--text-secondary: #50463e;
+	--text-muted: #62594f;
+	--accent: #396b3b;
 	--accent-hover: #4a7a49;
 	--accent-muted: rgba(91,140,90,.08);
 	--accent-subtle-bg: rgba(91,140,90,.04);
@@ -132,7 +132,7 @@
 	--secondary: #8c7a5b;
 	--success: #5b8c5a;
 	--success-muted: rgba(91,140,90,.1);
-	--warning: #c08820;
+	--warning: #875600;
 	--warning-muted: rgba(192,136,32,.08);
 	--danger: #c45040;
 	--danger-muted: rgba(196,80,64,.08);
@@ -176,7 +176,7 @@
 	--border-subtle: #222222;
 	--text-primary: #e0e0e0;
 	--text-secondary: #999999;
-	--text-muted: #555555;
+	--text-muted: #a3a3a3;
 	--accent: #c8ff00;
 	--accent-hover: #d8ff40;
 	--accent-muted: rgba(200,255,0,.06);
@@ -229,7 +229,7 @@
 	--border-subtle: #241a30;
 	--text-primary: #e8e0f0;
 	--text-secondary: #a898b8;
-	--text-muted: #685878;
+	--text-muted: #b1a0c4;
 	--accent: #ffb088;
 	--accent-hover: #ffc0a0;
 	--accent-muted: rgba(255,176,136,.08);
@@ -283,7 +283,7 @@
 	--border-subtle: #261040;
 	--text-primary: #f0e0ff;
 	--text-secondary: #b890d8;
-	--text-muted: #7060a0;
+	--text-muted: #b3a5db;
 	--accent: #ff2dca;
 	--accent-hover: #ff5ad8;
 	--accent-muted: rgba(255,45,202,.12);
@@ -389,7 +389,7 @@
 	--border-subtle: #142c40;
 	--text-primary: #d8eef8;
 	--text-secondary: #80a0b8;
-	--text-muted: #486878;
+	--text-muted: #93b6c8;
 	--accent: #00d4d4;
 	--accent-hover: #20e8e8;
 	--accent-muted: rgba(0,212,212,.1);
@@ -442,7 +442,7 @@
 	--border-subtle: #1f1f22;
 	--text-primary: #f0f0f2;
 	--text-secondary: #a0a0a4;
-	--text-muted: #606064;
+	--text-muted: #acacb3;
 	--accent: #4a90ff;
 	--accent-hover: #68a4ff;
 	--accent-muted: rgba(74,144,255,.1);
@@ -739,4 +739,37 @@ button, a { transition: all 0.12s ease; }
 ::selection {
 	background: var(--accent-muted);
 	color: var(--text-primary);
+}
+
+main label > span:first-child,
+.form-group-card > button,
+.h3-control-cluster-title {
+	font-family: system-ui, sans-serif !important;
+	font-size: 13px;
+	text-transform: none;
+	letter-spacing: normal !important;
+	overflow-wrap: anywhere;
+}
+
+main .grid:has(> .form-toggle) {
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.form-toggle label:focus-within { outline: 2px solid var(--accent); }
+main .grid > * { min-width: 0; }
+@media (max-width: 639px) {
+	main .grid:has(> .form-toggle),
+	main .grid:has(> label.block) {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	main .grid:has(> label.block, > .form-toggle) > [class*="col-span"] {
+		grid-column: 1 / -1;
+	}
+}
+
+.cache-badge {
+	display: inline-block;
+	background: var(--accent-muted);
+	color: var(--accent);
+	border-radius: var(--radius-sm);
+	padding: 2px 6px;
 }

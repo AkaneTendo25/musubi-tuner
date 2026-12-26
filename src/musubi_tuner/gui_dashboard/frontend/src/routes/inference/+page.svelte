@@ -294,18 +294,25 @@
 			<div class="space-y-3">
 				<FormGroup title="Model">
 					<div class="space-y-2 pt-2">
-						<div class="text-[12px] font-semibold" style="color: var(--text-primary);">MiniMax H3</div>
+
 						{#if s.model_type === 'minimax_h3'}
 							<PathInput fieldPath="inference.h3_model" value={s.h3_model || ''} oninput={(e) => update('h3_model', e.target.value)} showFiles tooltip="MiniMax H3 model checkpoint" />
-							<PathInput fieldPath="inference.h3_text_encoder" value={s.h3_text_encoder || ''} oninput={(e) => update('h3_text_encoder', e.target.value)} showFiles placeholder="Uses Caching value when blank" tooltip="H3 Qwen3-VL text encoder; blank reuses the Caching page value" />
-							<PathInput fieldPath="inference.h3_tokenizer" value={s.h3_tokenizer || ''} oninput={(e) => update('h3_tokenizer', e.target.value)} showFiles placeholder="Caching or bundled tokenizer" tooltip="Optional H3 tokenizer/processor directory; blank uses the Caching value or bundled metadata." />
+							<PathInput fieldPath="inference.h3_text_encoder" value={s.h3_text_encoder || ''} oninput={(e) => update('h3_text_encoder', e.target.value)} showFiles inheritFromCache={$projectConfig.caching?.h3_text_encoder || 'Not configured'} tooltip="H3 Qwen3-VL text encoder; blank reuses the Caching page value" />
+							<PathInput fieldPath="inference.h3_tokenizer" value={s.h3_tokenizer || ''} oninput={(e) => update('h3_tokenizer', e.target.value)} showFiles inheritFromCache={$projectConfig.caching?.h3_tokenizer || 'Bundled tokenizer'} tooltip="Optional H3 tokenizer/processor directory; blank uses the Caching value or bundled metadata." />
 							<div class="grid grid-cols-2 gap-2">
-								<PathInput fieldPath="inference.h3_video_vae" value={s.h3_video_vae || ''} oninput={(e) => update('h3_video_vae', e.target.value)} showFiles placeholder="Uses Caching value when blank" tooltip="H3 video VAE; blank reuses the Caching page value" />
-								<PathInput fieldPath="inference.h3_audio_vae" value={s.h3_audio_vae || ''} oninput={(e) => update('h3_audio_vae', e.target.value)} showFiles placeholder="Uses Caching value when blank" tooltip="H3 audio VAE; blank reuses the Caching page value" />
+								<PathInput fieldPath="inference.h3_video_vae" value={s.h3_video_vae || ''} oninput={(e) => update('h3_video_vae', e.target.value)} showFiles inheritFromCache={$projectConfig.caching?.h3_video_vae || 'Not configured'} tooltip="H3 video VAE; blank reuses the Caching page value" />
+								<PathInput fieldPath="inference.h3_audio_vae" value={s.h3_audio_vae || ''} oninput={(e) => update('h3_audio_vae', e.target.value)} showFiles inheritFromCache={$projectConfig.caching?.h3_audio_vae || 'Not configured'} tooltip="H3 audio VAE; blank reuses the Caching page value" />
 							</div>
-							<FormSelect label="Text encoder quantization" value={textQuantInherit ? 'inherit' : s.h3_text_encoder_quantization} options={[{ value: 'inherit', label: 'Use Caching setting' }, { value: 'none', label: 'Qwen3-VL BF16' }, { value: 'int8', label: 'Qwen3-VL INT8' }, { value: 'nf4', label: 'Qwen3-VL NF4' }, { value: 'nvfp4', label: 'Qwen3-VL NVFP4 W4A16 · on the fly' }, { value: 'nvfp4_awq', label: 'Qwen3-VL NVFP4/AWQ · pre-quantized' }]} onchange={(e) => updateTextQuantization(e.target.value)} tooltip="Choose whether to reuse the Caching setting or override it for inference." />
+							<FormSelect label="Text encoder quantization" value={textQuantInherit ? 'inherit' : s.h3_text_encoder_quantization} options={[{ value: 'inherit', label: 'From Caching' }, { value: 'none', label: 'Qwen3-VL BF16' }, { value: 'int8', label: 'Qwen3-VL INT8' }, { value: 'nf4', label: 'Qwen3-VL NF4' }, { value: 'nvfp4', label: 'Qwen3-VL NVFP4 W4A16 · on the fly' }, { value: 'nvfp4_awq', label: 'Qwen3-VL NVFP4/AWQ · pre-quantized' }]} onchange={(e) => updateTextQuantization(e.target.value)} tooltip="Choose whether to reuse the Caching setting or override it for inference." />
+							{#if textQuantInherit || textStreamInherit}
+								<p class="text-sm break-words">
+									<span class="cache-badge">From Caching</span>
+									{#if textQuantInherit}Quantization · {effectiveTextQuant}{/if}
+									{#if textStreamInherit} · Stream {$projectConfig.caching?.h3_text_encoder_blocks_to_stream ?? 0} blocks{/if}
+								</p>
+							{/if}
 							<div class="grid grid-cols-2 gap-2">
-								<FormSelect label="Text block streaming" value={textStreamInherit ? 'inherit' : 'override'} options={[{ value: 'inherit', label: 'Use Caching setting' }, { value: 'override', label: 'Set for inference' }]} onchange={(e) => update('h3_text_encoder_blocks_to_stream_inherit', e.target.value === 'inherit')} tooltip="Reuse the Caching setting or set a separate stream count for inference." />
+								<FormSelect label="Text block streaming" value={textStreamInherit ? 'inherit' : 'override'} options={[{ value: 'inherit', label: 'From Caching' }, { value: 'override', label: 'Set for inference' }]} onchange={(e) => update('h3_text_encoder_blocks_to_stream_inherit', e.target.value === 'inherit')} tooltip="Reuse the Caching setting or set a separate stream count for inference." />
 								<FormField label="Text blocks to stream" type="number" fieldPath="inference.h3_text_encoder_blocks_to_stream" value={s.h3_text_encoder_blocks_to_stream ?? 0} oninput={(e) => update('h3_text_encoder_blocks_to_stream', Number(e.target.value))} min={0} max={50} disabled={textStreamInherit} tooltip="Stream this many Qwen3-VL blocks from CPU during prompt encoding. 0 keeps them resident." />
 								<FormToggle label="NVFP4 scaled GEMM" fieldPath="inference.h3_nvfp4_scaled_mm" checked={Boolean(s.h3_nvfp4_scaled_mm || inheritedScaledMm)} onchange={(e) => update('h3_nvfp4_scaled_mm', e.target.checked)} disabled={!s.h3_nvfp4_scaled_mm && (inheritedScaledMm || effectiveTextQuant !== 'nvfp4_awq')} tooltip={inheritedScaledMm ? 'Enabled by the Caching setting; change it there.' : 'Use scaled NVFP4 matrix multiplication for a compatible NVFP4/AWQ text encoder.'} />
 								<FormField label="Visual max pixels" type="number" fieldPath="inference.h3_text_visual_max_pixels" value={s.h3_text_visual_max_pixels ?? ''} oninput={(e) => update('h3_text_visual_max_pixels', pixelBudget(e.target.value))} min={0} step={1} placeholder="Inherit from caching" tooltip="Blank inherits the caching budget. Enter 0 for uncapped or a positive pixel limit." />
@@ -321,7 +328,7 @@
 									<p class="col-span-full text-xs" style="color: var(--text-muted);">One-frame mode sets frame_count=1. Use condition images or first/last images, never both. Supply one control index per condition image. Timed FL2VA controls cannot be combined with Ref2VA references. Non-default reference routes require image conditions. Remove keyframes and guides.</p>
 									<FormField label="Frame positions" fieldPath="inference.h3_one_frame_options" value={s.h3_one_frame_options || ''} oninput={(e) => update('h3_one_frame_options', e.target.value)} placeholder="target_index=24,control_index=0;48;96" tooltip="Positions in 24 fps pixel frames. Supply one control index per image, in list order." />
 									<label class="block text-xs">Condition images, one path per line
-										<textarea class="w-full mt-1 p-2 rounded" rows="3" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle);" value={s.h3_condition_images || ''} oninput={(e) => update('h3_condition_images', e.target.value)} placeholder="/images/first.png&#10;/images/middle.png&#10;/images/last.png"></textarea>
+										<textarea aria-label="Condition images" class="w-full mt-1 p-2 rounded" rows="3" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle);" value={s.h3_condition_images || ''} oninput={(e) => update('h3_condition_images', e.target.value)} placeholder="/images/first.png&#10;/images/middle.png&#10;/images/last.png"></textarea>
 									</label>
 								{/if}
 								<FormSelect fieldPath="inference.h3_ratio" value={s.h3_ratio || '16:9'} options={['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16']} onchange={(e) => update('h3_ratio', e.target.value)} tooltip="Output aspect ratio" />
@@ -490,14 +497,14 @@
 							<!-- svelte-ignore a11y_label_has_associated_control -->
 							<label class="block">
 								<span class="block text-[11px] font-medium mb-1" style="color: var(--text-muted);">Prompt</span>
-								<textarea class="w-full text-[12px] px-3 py-2 resize-y" rows="4" value={s.prompt || ''} oninput={(e) => update('prompt', e.target.value)} placeholder="Describe the MiniMax H3 video..." style="background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-primary); outline: none;"></textarea>
+								<textarea aria-label="Prompt" class="w-full text-[12px] px-3 py-2 resize-y" rows="4" value={s.prompt || ''} oninput={(e) => update('prompt', e.target.value)} placeholder="Describe the MiniMax H3 video..." style="background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-primary); outline: none;"></textarea>
 							</label>
 							<PathInput fieldPath="inference.from_file" label="Prompt file" value={s.from_file || ''} oninput={(e) => update('from_file', e.target.value)} showFiles tooltip="Generate each non-empty prompt line into the output directory. Clear the prompt field when using a file." />
 						{:else}
 						<!-- svelte-ignore a11y_label_has_associated_control -->
 						<label class="block">
 							<span class="block text-[11px] font-medium mb-1" style="color: var(--text-muted);">Prompt</span>
-							<textarea
+							<textarea aria-label="Prompt"
 								class="w-full text-[12px] px-3 py-2 resize-y"
 								rows="3"
 								value={s.prompt || ''}
@@ -511,7 +518,7 @@
 						<!-- svelte-ignore a11y_label_has_associated_control -->
 						<label class="block">
 							<span class="block text-[11px] font-medium mb-1" style="color: var(--text-muted);">Negative Prompt</span>
-							<textarea
+							<textarea aria-label="Negative prompt"
 								class="w-full text-[12px] px-3 py-2 resize-y"
 								rows="2"
 								value={s.negative_prompt || ''}
@@ -543,16 +550,25 @@
 							<div class="grid grid-cols-2 gap-2">
 								<FormSelect label="Sampler" fieldPath="inference.h3_sampler" value={s.h3_sampler || ''} options={[{value:'',label:'Default (euler)'}, 'euler', 'sde', 'res_2s', 'res_2m']} onchange={(e) => updateSampler(e.target.value)} tooltip="Ref2VA reference generation currently requires Euler with the released schedule and shifts." />
 								<FormSelect label="Base schedule" fieldPath="inference.h3_base_schedule" value={s.h3_base_schedule || ''} options={[{value:'',label:'Default (linear)'}, 'linear', 'beta', 'beta57']} onchange={(e) => update('h3_base_schedule', e.target.value || null)} />
-								<FormField label="SDE eta" type="number" fieldPath="inference.h3_sde_eta" value={s.h3_sde_eta ?? ''} oninput={(e) => update('h3_sde_eta', e.target.value === '' ? null : Number(e.target.value))} min={0} max={1} step="0.01" placeholder="0" tooltip="Fresh-noise share for the SDE sampler." disabled={s.h3_sampler !== 'sde'} />
-								<FormField label="RES node c2" type="number" fieldPath="inference.h3_res_c2" value={s.h3_res_c2 ?? ''} oninput={(e) => update('h3_res_c2', e.target.value === '' ? null : Number(e.target.value))} min={0.001} max={1} step="any" placeholder="0.5" tooltip="Interior node for res_2s; must be greater than 0 and at most 1." disabled={s.h3_sampler !== 'res_2s'} />
+
+
 								<FormField label="Video flow shift" type="number" fieldPath="inference.h3_video_shift" value={s.h3_video_shift ?? ''} oninput={(e) => update('h3_video_shift', e.target.value === '' ? null : Number(e.target.value))} min={0.001} step="any" placeholder="12" />
 								<FormField label="Audio flow shift" type="number" fieldPath="inference.h3_audio_shift" value={s.h3_audio_shift ?? ''} oninput={(e) => update('h3_audio_shift', e.target.value === '' ? null : Number(e.target.value))} min={0.001} step="any" placeholder="3" />
+
+
+
+
+							</div>
+						<details>
+							<summary class="cursor-pointer py-2">Advanced generation</summary>
+							<div class="grid grid-cols-2 gap-2">
+								<FormField label="SDE eta" type="number" fieldPath="inference.h3_sde_eta" value={s.h3_sde_eta ?? ''} oninput={(e) => update('h3_sde_eta', e.target.value === '' ? null : Number(e.target.value))} min={0} max={1} step="0.01" placeholder="0" tooltip="Fresh-noise share for the SDE sampler." disabled={s.h3_sampler !== 'sde'} />
+								<FormField label="RES node c2" type="number" fieldPath="inference.h3_res_c2" value={s.h3_res_c2 ?? ''} oninput={(e) => update('h3_res_c2', e.target.value === '' ? null : Number(e.target.value))} min={0.001} max={1} step="any" placeholder="0.5" tooltip="Interior node for res_2s; must be greater than 0 and at most 1." disabled={s.h3_sampler !== 'res_2s'} />
 								<p class="col-span-full text-xs" style="color: var(--text-muted);">Eta applies only to SDE and c2 only to res_2s. Switching samplers clears unused overrides.</p>
 								{#if (s.h3_sampler !== 'sde' && s.h3_sde_eta) || (s.h3_sampler !== 'res_2s' && s.h3_res_c2 != null && s.h3_res_c2 !== 0.5)}
 									<button type="button" class="text-xs underline" onclick={() => updateSampler(s.h3_sampler)}>Clear incompatible sampler overrides</button>
 								{/if}
 							</div>
-							{#if $advancedMode}
 								<div class="grid grid-cols-2 gap-2">
 									<FormField label="First-pass scale" type="number" fieldPath="inference.h3_first_pass_scale" value={s.h3_first_pass_scale ?? 0} oninput={(e) => update('h3_first_pass_scale', Number(e.target.value))} min={0} step="0.05" tooltip="0 disables the smaller first pass." />
 									<FormField label="First-pass steps" type="number" fieldPath="inference.h3_first_pass_steps" value={s.h3_first_pass_steps ?? 0} oninput={(e) => update('h3_first_pass_steps', Number(e.target.value))} min={0} tooltip="0 uses the main step count." />
@@ -564,7 +580,7 @@
 										<p class="col-span-full text-xs" style="color: var(--warning);">Latent upscaler inactive. Set the upscale factor above 1 to enable it.</p>
 									{/if}
 								</div>
-							{/if}
+						</details>
 						</div>
 					</FormGroup>
 				{:else}

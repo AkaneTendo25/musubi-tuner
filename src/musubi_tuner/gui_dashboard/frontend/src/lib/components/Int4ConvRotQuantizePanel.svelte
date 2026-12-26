@@ -131,7 +131,7 @@
 	<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Group size</span>
-			<input
+			<input aria-label="Groupsize"
 				bind:value={groupsize}
 				disabled={active}
 				placeholder="auto"
@@ -141,7 +141,7 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Compute device</span>
-			<select
+			<select aria-label="Calc device"
 				bind:value={calcDevice}
 				disabled={active}
 				class="w-full h-8 px-2 text-[12px]"
@@ -155,7 +155,7 @@
 
 	<label class="space-y-1.5">
 		<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Stabilizer rank</span>
-		<input
+		<input aria-label="Stabilizer rank"
 			type="number"
 			min="0"
 			step="1"
@@ -172,7 +172,7 @@
 	<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Scale refine steps</span>
-			<input
+			<input aria-label="Scale refine steps"
 				type="number"
 				min="0"
 				step="1"
@@ -186,7 +186,7 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Weight group scales</span>
-			<input
+			<input aria-label="Group scales"
 				type="number"
 				min="0"
 				step="16"
@@ -211,7 +211,7 @@
 
 	<label class="space-y-1.5">
 		<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Compare group scales</span>
-		<input
+		<input aria-label="Compare group scales"
 			bind:value={compareGroupScales}
 			disabled={active || !qualityReport}
 			placeholder="e.g. 0,128,64"
@@ -224,15 +224,15 @@
 
 	<div class="flex flex-wrap items-center gap-4">
 		<label class="flex items-center gap-2 text-[12px]" style="color: var(--text-secondary);">
-			<input type="checkbox" bind:checked={mseClip} disabled={active} />
+			<input aria-label="Mse clip" type="checkbox" bind:checked={mseClip} disabled={active} />
 			MSE-selected scale clipping
 		</label>
 		<label class="flex items-center gap-2 text-[12px]" style="color: var(--text-secondary);">
-			<input type="checkbox" bind:checked={qualityReport} disabled={active} />
+			<input aria-label="Quality report" type="checkbox" bind:checked={qualityReport} disabled={active} />
 			Write quality report
 		</label>
 		<label class="flex items-center gap-2 text-[12px]" style="color: var(--text-secondary);">
-			<input type="checkbox" bind:checked={groupRatioQ8} disabled={active || Number(groupScales) <= 0} />
+			<input aria-label="Group ratio q8" type="checkbox" bind:checked={groupRatioQ8} disabled={active || Number(groupScales) <= 0} />
 			Exact Q8.8 group ratios
 		</label>
 	</div>

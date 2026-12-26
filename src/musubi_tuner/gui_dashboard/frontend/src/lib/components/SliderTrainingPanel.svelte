@@ -206,7 +206,7 @@
 													<span>Positive (+)</span>
 													<FieldResetButton fieldPath={`slider.targets.${i}.positive`} />
 												</span>
-												<textarea
+												<textarea aria-label="Positive target"
 													class="w-full text-[11px] px-2 py-1.5 resize-y"
 													rows="2"
 													value={target.positive || ''}
@@ -223,7 +223,7 @@
 													<span>Negative (-)</span>
 													<FieldResetButton fieldPath={`slider.targets.${i}.negative`} />
 												</span>
-												<textarea
+												<textarea aria-label="Negative target"
 													class="w-full text-[11px] px-2 py-1.5 resize-y"
 													rows="2"
 													value={target.negative || ''}
@@ -277,7 +277,7 @@
 														<span>Preserve Prompt</span>
 														<FieldResetButton fieldPath={`slider.anchors.${i}.prompt`} />
 													</span>
-													<textarea
+													<textarea aria-label="Anchor prompt"
 														class="w-full text-[11px] px-2 py-1.5 resize-y"
 														rows="2"
 														value={anchor.prompt || ''}

@@ -75,7 +75,7 @@
 	</span>
 
 	<div class="relative">
-		<input
+		<input aria-label={displayLabel} data-field={fieldPath}
 			bind:this={inputRef}
 			type="text"
 			value={isOpen && searchQuery !== '' ? searchQuery : value}

@@ -148,7 +148,7 @@
 	<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Target</span>
-			<select bind:value={targetPreset} disabled={active} class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
+			<select aria-label="Target preset" bind:value={targetPreset} disabled={active} class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
 				<option value="full">Full</option>
 				<option value="t2v">T2V</option>
 				<option value="v2v">V2V</option>
@@ -163,14 +163,14 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Mode</span>
-			<select bind:value={extractMode} disabled={active} class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
+			<select aria-label="Extract mode" bind:value={extractMode} disabled={active} class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
 				<option value="lora">LoRA</option>
 				<option value="dora">DoRA</option>
 			</select>
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Rank mode</span>
-			<select bind:value={rankMode} disabled={active} class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
+			<select aria-label="Rank mode" bind:value={rankMode} disabled={active} class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
 				<option value="fro">Frobenius energy</option>
 				<option value="fixed">Fixed</option>
 				<option value="quantile">Quantile</option>
@@ -180,7 +180,7 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Unsupported</span>
-			<select bind:value={unsupportedTensors} disabled={active} class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
+			<select aria-label="Unsupported tensors" bind:value={unsupportedTensors} disabled={active} class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
 				<option value="report">Report</option>
 				<option value="error">Error</option>
 				<option value="skip">Skip</option>
@@ -189,16 +189,16 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Rank / max rank</span>
-			<input bind:value={maxRank} disabled={active} type="number" min="1" step="1" class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);" />
+			<input aria-label="Max rank" bind:value={maxRank} disabled={active} type="number" min="1" step="1" class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);" />
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Fro target</span>
-			<input bind:value={froTarget} disabled={active || rankMode !== 'fro'} type="number" min="0.5" max="0.999" step="0.001" class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);" />
+			<input aria-label="Fro target" bind:value={froTarget} disabled={active || rankMode !== 'fro'} type="number" min="0.5" max="0.999" step="0.001" class="w-full h-8 px-2 text-[12px]" style="background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);" />
 		</label>
 	</div>
 
 	<label class="inline-flex items-center gap-2 text-[12px]" style="color: var(--text-secondary);">
-		<input type="checkbox" bind:checked={connectorLora} disabled={active} />
+		<input aria-label="Connector lora" type="checkbox" bind:checked={connectorLora} disabled={active} />
 		<span>Include connector linears</span>
 	</label>
 

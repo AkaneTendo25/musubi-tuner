@@ -14,6 +14,7 @@
 		error = '',
 		onselect,
 		oninput,
+		inheritFromCache = '',
 		actionLabel = '',
 		actionBusyLabel = '',
 		actionDisabled = false,
@@ -97,7 +98,7 @@
 		<FieldResetButton {fieldPath} {disabled} />
 	</span>
     <div class="mt-1 flex min-w-0 gap-1.5">
-		<input
+		<input aria-label={displayLabel} data-field={fieldPath}
 			type="text"
 			bind:value
 			{placeholder}
@@ -126,6 +127,7 @@
 		<!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events -->
 		<button
 			type="button"
+			aria-label={`Browse ${displayLabel}`}
 			onclick={openBrowser}
 			{disabled}
 			class="px-3 py-2 text-sm font-medium disabled:opacity-40 flex-shrink-0"
@@ -136,6 +138,11 @@
 	</div>
 	{#if error}
 		<div class="app-field-error">{error}</div>
+	{/if}
+	{#if !value && inheritFromCache}
+		<span class="block mt-1 text-[13px] break-all">
+			<span class="cache-badge">From Caching</span> {inheritFromCache}
+		</span>
 	{/if}
 </label>
 

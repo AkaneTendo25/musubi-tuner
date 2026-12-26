@@ -81,7 +81,7 @@
 </script>
 
 <div class="p-3.5 space-y-3" style="background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); box-shadow: var(--shadow-sm);">
-	<input bind:this={fileInput} type="file" accept="application/json,.json" class="hidden" onchange={importConfig} />
+	<input aria-label="Import project file" bind:this={fileInput} type="file" accept="application/json,.json" class="hidden" onchange={importConfig} />
 
 	<div class="flex items-center justify-between gap-3">
 		<div>
@@ -120,7 +120,7 @@
 	</div>
 
 	<label class="flex items-center gap-2 text-[11px]" style="color: var(--text-secondary);">
-		<input type="checkbox" bind:checked={keepProjectDir} class="w-3.5 h-3.5" />
+		<input aria-label="Keep project directory" type="checkbox" bind:checked={keepProjectDir} class="w-3.5 h-3.5" />
 		<span data-tooltip="Keep the active project's project_dir when importing">Keep project folder</span>
 	</label>
 

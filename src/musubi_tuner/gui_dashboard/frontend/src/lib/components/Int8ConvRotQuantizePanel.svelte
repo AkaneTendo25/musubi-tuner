@@ -121,7 +121,7 @@
 	<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Group size</span>
-			<input
+			<input aria-label="Groupsize"
 				bind:value={groupsize}
 				disabled={active}
 				placeholder="auto"
@@ -131,7 +131,7 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Compute device</span>
-			<select
+			<select aria-label="Calc device"
 				bind:value={calcDevice}
 				disabled={active}
 				class="w-full h-8 px-2 text-[12px]"
@@ -145,11 +145,11 @@
 
 	<div class="flex flex-wrap items-center gap-4">
 		<label class="flex items-center gap-2 text-[12px]" style="color: var(--text-secondary);">
-			<input type="checkbox" bind:checked={mseClip} disabled={active} />
+			<input aria-label="Mse clip" type="checkbox" bind:checked={mseClip} disabled={active} />
 			MSE-optimal scale clipping
 		</label>
 		<label class="flex items-center gap-2 text-[12px]" style="color: var(--text-secondary);">
-			<input type="checkbox" bind:checked={qualityReport} disabled={active} />
+			<input aria-label="Quality report" type="checkbox" bind:checked={qualityReport} disabled={active} />
 			Write quality report
 		</label>
 	</div>

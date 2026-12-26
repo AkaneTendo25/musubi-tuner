@@ -415,7 +415,6 @@
 		<!-- Shared Settings -->
 		<div class="p-4 space-y-3" style="background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md);">
 			<div class="grid grid-cols-2 xl:grid-cols-3 gap-3">
-				<div class="text-[12px] font-semibold" style="color: var(--text-primary);">MiniMax H3</div>
 				{#if caching.model_type === 'minimax_h3'}
 					<PathInput fieldPath="caching.h3_video_vae" value={caching.h3_video_vae || ''} oninput={(e) => updateCaching('h3_video_vae', e.target.value)} showFiles tooltip="MiniMax H3 video VAE checkpoint" />
 					<PathInput fieldPath="caching.h3_audio_vae" value={caching.h3_audio_vae || ''} oninput={(e) => updateCaching('h3_audio_vae', e.target.value)} showFiles tooltip="MiniMax H3 audio VAE checkpoint; optional for image-only datasets" />

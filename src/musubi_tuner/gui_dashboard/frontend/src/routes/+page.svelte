@@ -1,4 +1,5 @@
 <script>
+	import { hasDataset } from '$lib/utils/h3Training.js';
 	import FormField from '$lib/components/FormField.svelte';
 	import PathInput from '$lib/components/PathInput.svelte';
 	import StatsPanel from '$lib/components/StatsPanel.svelte';
@@ -62,7 +63,14 @@
 	let selectedBranchLabel = $derived('minimax-h3');
 	let repoRoot = $derived(systemInfo?.repo?.root || cwd);
 	let newProjectSlug = $derived(slugProjectName(newProjectName));
-	let newProjectDir = $derived(repoRoot && newProjectSlug ? `${repoRoot}/projects/${newProjectSlug}` : '');
+	let suggestedDir = $derived(repoRoot && newProjectSlug ? `${repoRoot}/projects/${newProjectSlug}` : '');
+	let customDir = $state(null);
+	let newProjectDir = $derived(customDir ?? suggestedDir);
+	let nextStep = $derived(!hasDataset($projectConfig)
+		? { href: '/dataset', label: 'Add dataset' }
+		: $processStatuses.cache_latents?.state === 'finished' || $projectConfig?.training?.dataset_config
+			? { href: '/training', label: 'Review training settings' }
+			: { href: '/caching', label: 'Cache latents' });
 
 	let projectDirCheckSeq = 0;
 
@@ -578,19 +586,27 @@
 	});
 </script>
 
+{#if $projectLoaded || $recentProjects.length}
+	<section class="workflow-panel mb-4 p-5 flex flex-wrap items-center justify-between gap-4">
+		<div class="min-w-0">
+			<h2 class="font-semibold text-lg">Continue working</h2>
+			<p class="break-all">{$projectLoaded ? cfg?.name : $recentProjects[0].name}</p>
+			<p class="text-sm" style="color:var(--text-secondary)">Next step · {$projectLoaded ? nextStep.label : 'Open recent project'}</p>
+		</div>
+		{#if $projectLoaded}
+			<a href={nextStep.href} class="continue-action">Continue →</a>
+		{:else}
+			<button class="continue-action" onclick={() => { loadPath = $recentProjects[0].path; handleLoad(); }}>Open →</button>
+		{/if}
+	</section>
+{/if}
+
 {#if !$projectLoaded}
-	<div class="h-full max-w-7xl mx-auto px-4 sm:px-6 flex flex-col gap-3 min-h-0">
+	<div class="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col gap-3 min-h-0">
 		<!-- Header -->
 		<div class="flex flex-wrap items-center justify-between gap-3">
-			<div class="flex items-center gap-2.5 min-w-0">
-				<div class="w-7 h-7 flex items-center justify-center flex-shrink-0" style="background: var(--logo-bg); box-shadow: var(--logo-shadow); border-radius: var(--logo-radius); clip-path: var(--logo-clip);">
-					<span class="text-[11px] font-bold" style="color: var(--bg-base);">M</span>
-				</div>
-				<div class="flex flex-wrap items-baseline gap-x-2 min-w-0">
-					<h2 class="text-base font-semibold" style="color: var(--text-primary);">Musubi Tuner</h2>
-					<span class="text-[12px]" style="color: var(--text-muted);">MiniMax H3 training management</span>
-				</div>
-			</div>
+			<h2 class="text-base font-semibold">Projects</h2>
+
 			<div class="flex flex-wrap items-center gap-2 text-[11px]">
 				<a
 					href={selectedDocsUrl}
@@ -621,17 +637,18 @@
 					<FormField label="Project Name" bind:value={newProjectName} placeholder="My MiniMax H3 LoRA" tooltip="Display name for your project" invalid={projectDirExists} />
 						<div class="project-name-status">
 							{#if projectDirExists}
-								<span style="color: var(--danger);">Name exists</span>
+								<span style="color: var(--danger);">Folder exists</span>
 							{:else if projectDirCheckPending}
 								<span style="color: var(--text-muted);">Checking...</span>
 							{/if}
 						</div>
 					</div>
-					<div class="project-path-preview" data-tooltip={newProjectDir || undefined}>
-						<span>Folder</span>
-						<strong>{newProjectDir || 'Waiting for repository path...'}</strong>
-					</div>
-
+					<PathInput label="Project directory" value={newProjectDir} oninput={e => customDir = e.target.value}
+						onselect={parent => customDir = parent.replace(/[\\/]+$/, '') + '/' + newProjectSlug}
+						tooltip="Enter a new folder path or browse for its parent."  />
+					{#if customDir !== null}
+						<button class="text-sm underline" onclick={() => customDir = null}>Use suggested folder</button>
+					{/if}
 
 					<div class="space-y-2">
 						<div class="flex items-center justify-between gap-3">
@@ -755,7 +772,7 @@
 				{/if}
 
 				<div class="space-y-2" style="{$recentProjects.length > 0 ? 'padding-top: 0.5rem; border-top: 1px solid var(--border-subtle);' : ''}">
-					<p class="text-[11px] font-medium" style="color: var(--text-muted);">Load from file</p>
+					<p class="text-[11px] font-medium" style="color: var(--text-muted);">Open from file</p>
 					<PathInput label="Project File" bind:value={loadPath} placeholder="path/to/project.json" showFiles tooltip="Path to an existing project.json file or project directory" />
 					<button
 						onclick={handleLoad}
@@ -1050,6 +1067,13 @@
 {/if}
 
 <style>
+	.continue-action {
+		background: var(--text-primary);
+		color: var(--bg-base);
+		padding: 12px 24px;
+		border-radius: var(--radius-sm);
+		font-weight: 600;
+	}
 	.workflow-panel {
 		background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
 		border: 1px solid var(--border-subtle);
@@ -1389,7 +1413,6 @@
 		transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 	}
 
-
 	.choice-pill:hover {
 		border-color: color-mix(in srgb, var(--accent) 22%, var(--border));
 		color: var(--text-primary);
@@ -1425,33 +1448,6 @@
 	.project-name-status span {
 		display: block;
 		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-	}
-
-	.project-path-preview {
-		display: grid;
-		grid-template-columns: auto minmax(0, 1fr);
-		gap: 0.55rem;
-		align-items: baseline;
-		font-size: 11px;
-		line-height: 1.35;
-	}
-
-	.project-path-preview span {
-		color: var(--text-muted);
-		font-family: var(--font-label);
-		font-size: 10px;
-		font-weight: 600;
-		text-transform: uppercase;
-	}
-
-	.project-path-preview strong {
-		min-width: 0;
-		overflow: hidden;
-		color: var(--text-secondary);
-		font-family: var(--font-mono, monospace);
-		font-weight: 500;
 		text-overflow: ellipsis;
 		white-space: nowrap;
 	}

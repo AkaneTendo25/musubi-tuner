@@ -18,7 +18,7 @@
 		<span data-tooltip={tooltip || undefined}>{displayLabel}</span>
 		<FieldResetButton {fieldPath} {disabled} />
 	</span>
-	<select
+	<select aria-label={displayLabel} data-field={fieldPath}
 		{value}
 		onchange={handleChange}
 		{disabled}

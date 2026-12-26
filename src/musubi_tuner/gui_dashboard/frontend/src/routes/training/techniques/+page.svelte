@@ -93,6 +93,7 @@
 						<div class="text-[11px] font-semibold" style="color: var(--text-primary);">Marginal repair</div>
 						<FormSelect label="Reference" fieldPath="training.h3_repair_reference" value={$projectConfig?.training?.h3_repair_reference ?? ''} onchange={(e) => updateTraining('h3_repair_reference', e.target.value || null)} options={[{value:'',label:'Off'}, {value:'empty',label:'Empty caption'}, {value:'caption',label:'Caption marginal'}]} tooltip="Choose the reconstruction reference. Caption mode samples cached captions." />
 						<button type="button" class="text-[11px] underline" style="color: var(--text-muted);" onclick={() => resetTraining({ h3_repair_reference: null, h3_repair_scale: null, h3_repair_reference_weight: 0, h3_repair_null_anchor_weight: 0, h3_repair_preservation_probability: 0, h3_repair_caption_anchors: 4, h3_repair_caption_probability: 1, h3_repair_sigma_weight: null, h3_repair_target_multiplier: null })}>Reset repair controls</button>
+						{#if $projectConfig?.training?.h3_repair_reference}
 						<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
 								<FormField label="Scale schedule" fieldPath="training.h3_repair_scale" value={$projectConfig?.training?.h3_repair_scale ?? ''} oninput={(e) => updateTraining('h3_repair_scale', e.target.value || null)} placeholder="1.5 or 1,2" disabled={!$projectConfig?.training?.h3_repair_reference} tooltip="Reconstruction scale or two-value sigma schedule." />
 								<FormField label="Reference weight" type="number" fieldPath="training.h3_repair_reference_weight" value={$projectConfig?.training?.h3_repair_reference_weight ?? 0} oninput={(e) => updateTraining('h3_repair_reference_weight', Number(e.target.value))} min={0} step="0.01" disabled={$projectConfig?.training?.h3_repair_reference !== 'caption'} tooltip="Auxiliary caption-reference weight. Empty-reference repair requires zero." />
@@ -103,14 +104,21 @@
 								<FormField label="Sigma weights" fieldPath="training.h3_repair_sigma_weight" value={$projectConfig?.training?.h3_repair_sigma_weight ?? ''} oninput={(e) => updateTraining('h3_repair_sigma_weight', e.target.value || null)} placeholder="1,1 or 1,1,1" disabled={!$projectConfig?.training?.h3_repair_reference} tooltip="Positive weights interpolated at sigma 0.40/0.95, or 0.40/0.80/0.95." />
 								<FormField label="Target multipliers" fieldPath="training.h3_repair_target_multiplier" value={$projectConfig?.training?.h3_repair_target_multiplier ?? ''} oninput={(e) => updateTraining('h3_repair_target_multiplier', e.target.value || null)} placeholder="1,1,1" disabled={!$projectConfig?.training?.h3_repair_reference} tooltip="Three positive target multipliers for low, middle, and high sigma." />
 						</div>
+						{:else}
+							<p class="text-sm" style="color: var(--text-secondary)">Choose a reference to configure reconstruction and preservation.</p>
+						{/if}
 					</div>
 
 					<div class="mt-3 p-3 space-y-2" style="background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
 						<div class="text-[11px] font-semibold" style="color: var(--text-primary);">Re-amplification</div>
 						<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
 							<FormField label="Scale bins" fieldPath="training.h3_reamplify_scale" value={$projectConfig?.training?.h3_reamplify_scale ?? ''} oninput={(e) => updateTraining('h3_reamplify_scale', e.target.value || null)} placeholder="Off, auto, or 2,3" tooltip="Explicit FP32 scale bins greater than one, or auto from validation field ratios." />
+						{#if $projectConfig?.training?.h3_reamplify_scale}
 							<FormField label="Snapshot after" type="number" fieldPath="training.h3_reamplify_after" value={$projectConfig?.training?.h3_reamplify_after ?? 0} oninput={(e) => updateTraining('h3_reamplify_after', Number(e.target.value))} min={0} step="1" disabled={!$projectConfig?.training?.h3_reamplify_scale} tooltip="Global training step where the warmup adapter is captured. Zero uses an attached collapsed adapter." />
 							<FormField label="Probability" type="number" fieldPath="training.h3_reamplify_probability" value={$projectConfig?.training?.h3_reamplify_probability ?? 1} oninput={(e) => updateTraining('h3_reamplify_probability', Number(e.target.value))} min={0.0001} max={1} step="0.01" disabled={!$projectConfig?.training?.h3_reamplify_scale} tooltip="Probability of selecting the re-amplified target after the boundary." />
+						{:else}
+							<p class="text-sm" style="color: var(--text-secondary)">Set scale bins to schedule re-amplification.</p>
+						{/if}
 						</div>
 						<button type="button" class="text-[11px] underline" style="color: var(--text-muted);" onclick={() => resetTraining({ h3_reamplify_scale: null, h3_reamplify_after: 0, h3_reamplify_probability: 1 })}>Reset re-amplification</button>
 					</div>
@@ -119,6 +127,7 @@
 						<div class="text-[11px] font-semibold" style="color: var(--text-primary);">Inactive rollout teacher</div>
 						<FormSelect label="Inactive supervision" fieldPath="training.h3_rollout_inactive_supervision" value={$projectConfig?.training?.h3_rollout_inactive_supervision || 'off'} onchange={(e) => updateTraining('h3_rollout_inactive_supervision', e.target.value)} options={[{value:'off',label:'Off'}, {value:'teacher_velocity',label:'Teacher velocity'}, {value:'teacher_gap',label:'Teacher guidance gap'}, {value:'teacher_match',label:'Teacher match'}]} disabled={!$projectConfig?.training?.h3_rollout_supervision} tooltip="Supervise logical steps where rollout itself is inactive. Requires rollout supervision." />
 						<button type="button" class="text-[11px] underline" style="color: var(--text-muted);" onclick={() => resetTraining({ h3_rollout_inactive_supervision: 'off', h3_rollout_inactive_weight: 1, h3_rollout_inactive_probability: 1, h3_teacher_ema_decay: 0, h3_rollout_teacher_match_sigma_max: 0.75, h3_rollout_teacher_match_dc_weight: 1, h3_rollout_teacher_match_mag_weight: 1, h3_rollout_teacher_match_preservation_weight: 1 })}>Reset inactive teacher controls</button>
+						{#if $projectConfig?.training?.h3_rollout_supervision && ($projectConfig.training.h3_rollout_inactive_supervision || 'off') !== 'off'}
 						<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
 								<FormField label="Inactive weight" type="number" fieldPath="training.h3_rollout_inactive_weight" value={$projectConfig?.training?.h3_rollout_inactive_weight ?? 1} oninput={(e) => updateTraining('h3_rollout_inactive_weight', Number(e.target.value))} min={0.0001} step="0.1" disabled={($projectConfig?.training?.h3_rollout_inactive_supervision || 'off') === 'off'} tooltip="Whole inactive-objective weight." />
 								<FormField label="Inactive probability" type="number" fieldPath="training.h3_rollout_inactive_probability" value={$projectConfig?.training?.h3_rollout_inactive_probability ?? 1} oninput={(e) => updateTraining('h3_rollout_inactive_probability', Number(e.target.value))} min={0.0001} max={1} step="0.01" disabled={($projectConfig?.training?.h3_rollout_inactive_supervision || 'off') === 'off'} tooltip="Independent synchronized activation probability." />
@@ -130,6 +139,9 @@
 								<FormField label="Magnitude weight" type="number" fieldPath="training.h3_rollout_teacher_match_mag_weight" value={$projectConfig?.training?.h3_rollout_teacher_match_mag_weight ?? 1} oninput={(e) => updateTraining('h3_rollout_teacher_match_mag_weight', Number(e.target.value))} min={0} step="0.1" tooltip="Teacher residual-magnitude weight." />
 								<FormField label="Preservation weight" type="number" fieldPath="training.h3_rollout_teacher_match_preservation_weight" value={$projectConfig?.training?.h3_rollout_teacher_match_preservation_weight ?? 1} oninput={(e) => updateTraining('h3_rollout_teacher_match_preservation_weight', Number(e.target.value))} min={0.0001} step="0.1" tooltip="High-sigma unprivileged preservation weight." />
 						</div>
+						{:else}
+							<p class="text-sm" style="color: var(--text-secondary)">Enable rollout supervision and choose an inactive teacher to configure matching.</p>
+						{/if}
 					</div>
 
 					<div class="mt-3 p-3 space-y-2" style="background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm);">
@@ -143,6 +155,7 @@
 						<div class="text-[11px] font-semibold" style="color: var(--text-primary);">Learned reference router</div>
 						<PathInput label="Router checkpoint" fieldPath="training.h3_sparse_router" value={$projectConfig?.training?.h3_sparse_router ?? ''} oninput={(e) => updateTraining('h3_sparse_router', e.target.value || null)} showFiles tooltip="Learned Ref2VA sparse-router checkpoint. This is separate from fixed block-sparse attention." />
 						<button type="button" class="text-[11px] underline" style="color: var(--text-muted);" onclick={() => resetTraining({ h3_sparse_router: null, h3_sparse_exact_blocks: 64, h3_sparse_temporal_radius: 2, h3_sparse_data_path: 'packed', h3_sparse_teacher_loss_weight: 0, h3_sparse_teacher_only: false, h3_sparse_teacher_eval_only: false, h3_sparse_teacher_budgets: '', h3_sparse_teacher_budget_offset: 0 })}>Reset router controls</button>
+						{#if $projectConfig?.training?.h3_sparse_router}
 						<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
 								<FormField label="Exact blocks" type="number" fieldPath="training.h3_sparse_exact_blocks" value={$projectConfig?.training?.h3_sparse_exact_blocks ?? 64} oninput={(e) => updateTraining('h3_sparse_exact_blocks', Number(e.target.value))} min={1} step="1" tooltip="Highest-scoring exact attention blocks." />
 								<FormField label="Temporal radius" type="number" fieldPath="training.h3_sparse_temporal_radius" value={$projectConfig?.training?.h3_sparse_temporal_radius ?? 2} oninput={(e) => updateTraining('h3_sparse_temporal_radius', Number(e.target.value))} min={0} step="1" tooltip="Adjacent temporal blocks retained around sparse selections." />
@@ -155,6 +168,9 @@
 								<FormToggle label="Teacher only" fieldPath="training.h3_sparse_teacher_only" checked={$projectConfig?.training?.h3_sparse_teacher_only ?? false} onchange={(e) => updateTraining('h3_sparse_teacher_only', e.target.checked)} disabled={($projectConfig?.training?.h3_sparse_teacher_loss_weight ?? 0) <= 0} tooltip="Replace the data objective with sparse-teacher compensation." />
 								<FormToggle label="Evaluation only" fieldPath="training.h3_sparse_teacher_eval_only" checked={$projectConfig?.training?.h3_sparse_teacher_eval_only ?? false} onchange={(e) => updateTraining('h3_sparse_teacher_eval_only', e.target.checked)} disabled={!$projectConfig?.training?.h3_sparse_teacher_only} tooltip="Measure compensation without updating the adapter." />
 						</div>
+						{:else}
+							<p class="text-sm" style="color: var(--text-secondary)">Supply a router checkpoint to tune sparse reference attention.</p>
+						{/if}
 					</div>
 				</div>
 			</div>

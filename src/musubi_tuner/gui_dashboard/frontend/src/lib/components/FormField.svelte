@@ -35,7 +35,7 @@
 		<span data-tooltip={tooltip || undefined}>{displayLabel}</span>
 		<FieldResetButton {fieldPath} {disabled} />
 	</span>
-	<input
+	<input aria-label={displayLabel} data-field={fieldPath}
 		{type}
 		{value}
 		oninput={handleInput}

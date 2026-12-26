@@ -87,7 +87,7 @@
 		<div class="space-y-2 pt-2">
 			<FormField label="Frozen blocks" fieldPath="h3_full_finetune.h3_freeze_blocks" value={t.h3_freeze_blocks ?? ''} oninput={(e) => update('h3_freeze_blocks', e.target.value)} error={fieldError('h3_full_finetune.h3_freeze_blocks')} placeholder="0-19,45" />
 			<label class="block text-xs">Frozen parameter patterns
-				<textarea class="w-full mt-1 p-2 rounded" rows="4" style="background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border);" value={t.h3_freeze_params ?? ''} oninput={(e) => update('h3_freeze_params', e.target.value)} placeholder="One regex per line"></textarea>
+				<textarea aria-label="Freeze parameters" class="w-full mt-1 p-2 rounded" rows="4" style="background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border);" value={t.h3_freeze_params ?? ''} oninput={(e) => update('h3_freeze_params', e.target.value)} placeholder="One regex per line"></textarea>
 			</label>
 			{#if fieldError('h3_full_finetune.h3_freeze_params')}
 				<div class="app-field-error">{fieldError('h3_full_finetune.h3_freeze_params')}</div>

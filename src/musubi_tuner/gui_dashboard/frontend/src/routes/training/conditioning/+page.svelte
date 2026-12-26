@@ -406,7 +406,7 @@
 			<div class="toolbar-controls">
 				<div class="preset-control">
 					<label for="conditioning-preset">Preset</label>
-					<select id="conditioning-preset" value={selectedPresetId} onchange={(e) => { pendingPresetId = e.target.value; }}>
+					<select aria-label="Conditioning preset" id="conditioning-preset" value={selectedPresetId} onchange={(e) => { pendingPresetId = e.target.value; }}>
 						<option value="" disabled>Choose preset...</option>
 						{#each PRESETS as preset}
 							<option value={preset.id}>{preset.label}</option>
@@ -416,7 +416,7 @@
 				</div>
 				<div class="mode-control">
 					<label for="conditioning-mode">Mode</label>
-					<select id="conditioning-mode" value={t.ltx2_mode || 'video'} onchange={(e) => setMode(e.target.value)}>
+					<select aria-label="Conditioning mode" id="conditioning-mode" value={t.ltx2_mode || 'video'} onchange={(e) => setMode(e.target.value)}>
 						<option value="video">Video</option>
 						<option value="av">AV</option>
 						<option value="audio">Audio</option>

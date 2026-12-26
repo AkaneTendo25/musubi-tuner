@@ -121,7 +121,7 @@
 	<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Targets</span>
-			<input
+			<input aria-label="Targets"
 				bind:value={targets}
 				disabled={active}
 				placeholder="video"
@@ -131,7 +131,7 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Group size</span>
-			<input
+			<input aria-label="Group size"
 				bind:value={groupSize}
 				disabled={active}
 				placeholder="0"
@@ -141,7 +141,7 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">ConvRot</span>
-			<input
+			<input aria-label="Convrot"
 				bind:value={convrot}
 				disabled={active}
 				placeholder="auto"
@@ -151,7 +151,7 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Weight dtype</span>
-			<select
+			<select aria-label="Dtype"
 				bind:value={dtype}
 				disabled={active}
 				class="w-full h-8 px-2 text-[12px]"
@@ -164,7 +164,7 @@
 		</label>
 		<label class="space-y-1.5">
 			<span class="block text-[11px] font-medium" style="color: var(--text-secondary); font-family: var(--font-label);">Compute device</span>
-			<select
+			<select aria-label="Calc device"
 				bind:value={calcDevice}
 				disabled={active}
 				class="w-full h-8 px-2 text-[12px]"

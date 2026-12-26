@@ -383,7 +383,7 @@
 
 						<label class="block mb-3">
 							<span class="block text-[10px] font-medium mb-1" style="color: var(--text-muted);">Prompt</span>
-							<textarea
+							<textarea aria-label="Sample prompt"
 								class="w-full text-[12px] px-3 py-2 resize-y"
 								rows="2"
 								value={entry.prompt}
@@ -429,7 +429,7 @@
 									<div class="grid grid-cols-12 gap-2 items-end">
 										<div class="col-span-2">
 											<label for={`guide-type-${i}-${gi}`} class="block text-[10px] font-medium mb-1" style="color: var(--text-muted);">Type</label>
-											<select
+											<select aria-label="Guide type"
 												id={`guide-type-${i}-${gi}`}
 												value={guide.type}
 												onchange={(e) => updateGuide(i, gi, 'type', e.target.value)}

@@ -4,7 +4,7 @@
 
 <div class="flex items-center gap-2 text-xs text-gray-500">
 	<span>{label}</span>
-	<input
+	<input aria-label="Chart smoothing"
 		type="range"
 		min="0"
 		max="0.99"

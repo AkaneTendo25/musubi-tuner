@@ -97,16 +97,24 @@ export function formatDefaultValue(value) {
 	return JSON.stringify(value);
 }
 
+export const h3Metadata = writable(null);
+
 export async function loadProjectDefaults() {
 	try {
 		const res = await fetch('/api/project/defaults');
 		if (res.ok) {
 			const data = await res.json();
 			projectDefaults.set(data.config || {});
+			if (data.h3_metadata?.flags && data.h3_metadata?.presets) {
+				h3Metadata.set(data.h3_metadata);
+				return;
+			}
 		}
-	} catch {
-		// ignore
-	}
+	} catch { /* Older servers may expose metadata separately. */ }
+	try {
+		const res = await fetch('/api/project/h3-metadata');
+		if (res.ok) h3Metadata.set(await res.json());
+	} catch { /* The editor remains usable offline. */ }
 }
 
 export function resetConfigField(path) {

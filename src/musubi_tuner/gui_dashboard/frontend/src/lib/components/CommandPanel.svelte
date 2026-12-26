@@ -199,7 +199,7 @@
 
 	<!-- Footer with save/copy -->
 	<div class="px-3 py-2 flex items-center gap-2" style="border-top: 1px solid var(--border-subtle);">
-		<input
+		<input aria-label="Command filename"
 			type="text"
 			bind:value={filename}
 			placeholder={effectiveFilename}

@@ -3,30 +3,39 @@
 	import { projectConfig, projectLoaded, closeProject } from '$lib/stores/project.js';
 	import { processStatuses, processValidation } from '$lib/stores/processes.js';
 	import { theme, setTheme, THEMES } from '$lib/stores/theme.js';
-	import { uiMode, setUiMode } from '$lib/stores/uiMode.js';
+	import { isH3Project } from '$lib/utils/h3Training.js';
+	import { uiMode, setUiMode, UI_MODES } from '$lib/stores/uiMode.js';
 	import { getConditioningIssues } from '$lib/utils/conditioningStatus.js';
 
+	let themeButton;
+	function closeTheme(event) {
+		if (event.key === 'Escape' && showThemePicker) {
+			event.preventDefault();
+			showThemePicker = false;
+			themeButton.focus();
+		}
+	}
 	let showThemePicker = $state(false);
 
 	const navItems = [
 		{ href: '/', label: 'Overview', group: 'Workflow', icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-4 0h4', always: true, statusTypes: ['cache_latents', 'cache_text', 'training', 'full_finetune'] },
 		{ href: '/dataset', label: 'Dataset', group: 'Workflow', icon: 'M4 7v10c0 2 1 3 3 3h10c2 0 3-1 3-3V7M4 7c0-2 1-3 3-3h10c2 0 3 1 3 3M4 7h16M9 11h6' },
 		{ href: '/caching', label: 'Caching', group: 'Workflow', icon: 'M4 7v10c0 2 1 3 3 3h10c2 0 3-1 3-3V7M9 3v4M15 3v4M4 11h16', processTypes: ['cache_latents', 'cache_text'] },
-		{ href: '/samples', label: 'Samples', group: 'Tools', icon: 'M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z', ltxOnly: true },
+		{ href: '/samples', label: 'Samples', group: 'Tools', icon: 'M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z' },
 		{ href: '/training/conditioning', label: 'Conditioning', group: 'Workflow', icon: 'M12 2l9 5-9 5-9-5 9-5zM3 12l9 5 9-5M3 17l9 5 9-5', ltxOnly: true },
 		{ href: '/training', label: 'Training', group: 'Workflow', icon: 'M13 10V3L4 14h7v7l9-11h-7z', processTypes: ['training', 'remote_stage_launcher', 'remote_stage_server'] },
 		{ href: '/training/techniques', label: 'Methods', group: 'Advanced', icon: 'M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z', advancedOnly: true },
-		{ href: '/training/full-finetune', label: 'Fine-tuning', group: 'Advanced', icon: 'M4 4h16v16H4z M8 8h8 M8 12h8 M8 16h5', processTypes: ['full_finetune'], advancedOnly: true, ltxOnly: true },
-		{ href: '/training/rl', label: 'RL Post-Training', group: 'Advanced', icon: 'M12 21a9 9 0 100-18 9 9 0 000 18z M12 15a3 3 0 100-6 3 3 0 000 6z', processTypes: ['rl_cache_rollouts', 'rl_train'], advancedOnly: true, ltxOnly: true },
+		{ href: '/training/full-finetune', label: 'Fine-tuning', group: 'Advanced', icon: 'M4 4h16v16H4z M8 8h8 M8 12h8 M8 16h5', processTypes: ['full_finetune'], advancedOnly: true },
+		{ href: '/training/rl', label: 'RL Post-Training', group: 'Advanced', icon: 'M12 21a9 9 0 100-18 9 9 0 000 18z M12 15a3 3 0 100-6 3 3 0 000 6z', processTypes: ['rl_cache_rollouts', 'rl_train'], advancedOnly: true },
 		{ href: '/training/dashboard', label: 'Monitor', group: 'Workflow', icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z', statusTypes: ['training', 'full_finetune'] },
 		{ href: '/inference', label: 'Inference', group: 'Tools', icon: 'M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z', processTypes: ['inference'] },
 		{ href: '/tools', label: 'Tools', group: 'Tools', icon: 'M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.8-3.8a6 6 0 01-7.9 7.9l-6.9 6.9a2.1 2.1 0 01-3-3l6.9-6.9a6 6 0 017.9-7.9l-3.8 3.8z', ltxOnly: true },
-		{ href: '/settings', label: 'Manage', icon: 'M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 011.37.49l1.296 2.247a1.125 1.125 0 01-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7 7 0 010 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.248a1.125 1.125 0 01-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a7 7 0 01-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.941-1.11.941h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.282a1.125 1.125 0 00-.645-.869 7 7 0 01-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 01-1.369-.49l-1.297-2.248a1.125 1.125 0 01.26-1.431l1.004-.827c.292-.24.437-.613.43-.991a7 7 0 010-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 01-.26-1.43l1.297-2.248a1.125 1.125 0 011.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28z M15 12a3 3 0 11-6 0 3 3 0 016 0z', always: true, ltxOnly: true },
+		{ href: '/settings', label: 'Manage', icon: 'M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 011.37.49l1.296 2.247a1.125 1.125 0 01-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7 7 0 010 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.248a1.125 1.125 0 01-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a7 7 0 01-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.941-1.11.941h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.282a1.125 1.125 0 00-.645-.869 7 7 0 01-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 01-1.369-.49l-1.297-2.248a1.125 1.125 0 01.26-1.431l1.004-.827c.292-.24.437-.613.43-.991a7 7 0 010-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 01-.26-1.43l1.297-2.248a1.125 1.125 0 011.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28z M15 12a3 3 0 11-6 0 3 3 0 016 0z', always: true },
 	];
 	const navGroups = ['Workflow', 'Advanced', 'Tools', 'System'];
 
 	let currentTheme = $derived(THEMES.find((t) => t.id === $theme) || THEMES[0]);
-	let isH3 = $derived($projectConfig?.training?.model_type === 'minimax_h3' || $projectConfig?.caching?.model_type === 'minimax_h3');
+	let isH3 = $derived(isH3Project($projectConfig));
 	let remoteStageEnabled = $derived(Boolean($projectConfig?.training?.ltx2_remote_stage));
 	let conditioningIssues = $derived(getConditioningIssues($projectConfig));
 
@@ -112,6 +121,8 @@
 
 </script>
 
+<svelte:window onkeydown={closeTheme} />
+
 <nav class="h3-sidebar w-52 flex-shrink-0 flex flex-col h-screen sticky top-0" style="background: var(--sidebar-bg); border-right: 1px solid var(--border-subtle);">
 	<!-- Logo -->
 	<div class="h-12 px-3 flex items-center" style="border-bottom: 1px solid var(--border-subtle);">
@@ -139,7 +150,7 @@
 	<!-- Nav -->
 	<div class="flex-1 py-2 px-2 space-y-3 overflow-y-auto">
 		{#each navGroups as group}
-			{@const visibleItems = navItems.filter((item) => navGroup(item) === group && (item.always || $projectLoaded) && (!item.advancedOnly || $uiMode === 'advanced') && !(isH3 && item.ltxOnly))}
+			{@const visibleItems = navItems.filter((item) => navGroup(item) === group && (item.always || $projectLoaded) && (!item.advancedOnly || $uiMode !== 'basic') && !(isH3 && item.ltxOnly))}
 			{#if visibleItems.length > 0}
 				<div class="space-y-0.5">
 					<div class="px-3 pb-1 text-[9px] font-semibold uppercase tracking-wider" style="color: var(--text-muted); font-family: var(--font-label);">
@@ -202,42 +213,19 @@
 		<div class="px-3 text-[10px] font-semibold uppercase tracking-wider" style="color: var(--text-muted); font-family: var(--font-label);">
 			UI Mode
 		</div>
-		<div class="grid grid-cols-2 gap-1">
-			<button
-				type="button"
-				onclick={() => setUiMode('basic')}
-				class="px-3 py-[7px] text-[11px] font-medium"
-				style="
-					border-radius: var(--radius-sm);
-					{$uiMode === 'basic'
-						? `background: var(--sidebar-active); color: var(--accent); box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border-subtle);`
-						: `background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border-subtle);`
-					}
-				"
-			>
-				Basic
-			</button>
-			<button
-				type="button"
-				onclick={() => setUiMode('advanced')}
-				class="px-3 py-[7px] text-[11px] font-medium"
-				style="
-					border-radius: var(--radius-sm);
-					{$uiMode === 'advanced'
-						? `background: var(--sidebar-active); color: var(--accent); box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border-subtle);`
-						: `background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border-subtle);`
-					}
-				"
-			>
-				Advanced
-			</button>
+		<div class="flex flex-wrap gap-1">
+			{#each UI_MODES as mode}
+				<button type="button" class="mode" aria-pressed={$uiMode === mode} onclick={() => setUiMode(mode)}>
+					{mode[0].toUpperCase() + mode.slice(1)}
+				</button>
+			{/each}
 		</div>
 	</div>
 
 	<div class="flex-shrink-0 px-2 py-2 relative" style="border-top: 1px solid var(--border-subtle);">
 		<button
 			type="button"
-			aria-label="Choose dashboard theme"
+			bind:this={themeButton} aria-expanded={showThemePicker} aria-label="Choose dashboard theme"
 			onclick={() => showThemePicker = !showThemePicker}
 			class="w-full flex items-center gap-2 px-3 py-[7px] text-[12px] font-medium"
 			style="color: var(--text-muted); border-radius: var(--radius-sm);"
@@ -278,3 +266,19 @@
 		{/if}
 	</div>
 </nav>
+
+<style>
+	.mode {
+		flex: 1;
+		font-size: 12px;
+		padding: 7px 3px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		color: var(--text-secondary);
+	}
+	.mode[aria-pressed=true] {
+		background: var(--text-primary);
+		color: var(--bg-base);
+		font-weight: 600;
+	}
+</style>
