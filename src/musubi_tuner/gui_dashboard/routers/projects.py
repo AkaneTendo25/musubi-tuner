@@ -6,6 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 
+from musubi_tuner.gui_dashboard.h3_flag_registry import get_h3_metadata
 from musubi_tuner.gui_dashboard.project_schema import ProjectConfig
 
 router = APIRouter(prefix="/api/project", tags=["project"])
@@ -77,7 +78,12 @@ async def get_project(request: Request):
 
 @router.get("/defaults")
 async def get_project_defaults():
-    return {"config": ProjectConfig().model_dump()}
+    return {"config": ProjectConfig().model_dump(), "h3_metadata": get_h3_metadata()}
+
+
+@router.get("/h3-metadata")
+async def h3_metadata():
+    return get_h3_metadata()
 
 
 @router.post("/summary")
