@@ -590,7 +590,7 @@ class MiniMaxH3Attention(nn.Module):
     ) -> torch.Tensor:
         query, key, value = self.project_qkv(hidden_states, rotary_emb)
         if self.attention_cache_enabled:
-            hidden_states = cached_attention(self, query, key, value, attention_mask)
+            hidden_states = cached_attention(self, query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata)
         else:
             core = self._attention_core_opaque if self.opaque_attention else self._attention_core
             hidden_states = core(query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata)

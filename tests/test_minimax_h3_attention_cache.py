@@ -98,6 +98,103 @@ def test_backend_rejection_is_explicit(monkeypatch):
         ac._CachedAttention.apply(*(torch.randn(1, 2, 7, 8) for _ in range(3)), ac.AttentionCache())
 
 
+def test_masked_and_varlen_batches_fall_back_to_attention_core():
+    """Masked or varlen-packed steps bypass the dense side-cache cleanly instead of raising."""
+    from types import SimpleNamespace
+
+    calls = []
+
+    def _fake_core(q, k, v, mask, is_padding=False, varlen=None):
+        calls.append((mask, is_padding, varlen))
+        return v.flatten(2, 3)
+
+    attention = SimpleNamespace(
+        attention_mode="torch",
+        int8_attention=False,
+        attn_autotune=False,
+        block_sparse_config=None,
+        miowtion_bundle=None,
+        reference_sparse_layout=None,
+        auto_dispatch=False,
+        _attention_core=_fake_core,
+    )
+    q = torch.randn(2, 7, 2, 8, requires_grad=True)
+    k = torch.randn(2, 7, 2, 8, requires_grad=True)
+    v = torch.randn(2, 7, 2, 8, requires_grad=True)
+    mask = torch.ones(2, 7, dtype=torch.bool)
+    cache = ac.AttentionCache()
+
+    with ac.attention_cache_context(cache):
+        out_mask = ac.cached_attention(attention, q, k, v, mask, True, None)
+        out_varlen = ac.cached_attention(attention, q, k, v, None, False, "varlen_meta")
+
+    torch.testing.assert_close(out_mask, v.flatten(2, 3), rtol=0, atol=0)
+    torch.testing.assert_close(out_varlen, v.flatten(2, 3), rtol=0, atol=0)
+    assert cache.state is None
+    assert len(calls) == 2
+    assert calls[0][0] is mask and calls[0][1] is True and calls[0][2] is None
+    assert calls[1] == (None, False, "varlen_meta")
+
+
+def test_masked_full_model_parity_with_attention_cache():
+    """Full checkpointed H3 forward+backward with an active attention_mask matches uncached."""
+    torch.manual_seed(17)
+    base = MiniMaxH3Transformer(_tiny_config())
+    base.enable_gradient_checkpointing()
+    cached = MiniMaxH3Transformer(_tiny_config())
+    cached.load_state_dict(base.state_dict())
+    cached.enable_gradient_checkpointing()
+    cached.set_attention_cache_blocks(2)
+
+    inputs = _tiny_inputs()
+    total_tokens = int(inputs["token_tags"].shape[0])
+    mask = torch.ones(total_tokens, total_tokens, dtype=torch.bool)
+    mask[:, -1] = False
+    inputs["attention_mask"] = mask
+
+    out_b = base(**inputs)
+    loss_b = out_b.video.square().mean() + out_b.audio.square().mean()
+    loss_b.backward()
+
+    out_c = cached(**inputs)
+    loss_c = out_c.video.square().mean() + out_c.audio.square().mean()
+    loss_c.backward()
+
+    torch.testing.assert_close(loss_c, loss_b, rtol=0, atol=0)
+    for (nb, pb), (nc, pc) in zip(base.named_parameters(), cached.named_parameters()):
+        assert nb == nc
+        if pb.grad is not None or pc.grad is not None:
+            torch.testing.assert_close(pc.grad, pb.grad, rtol=0, atol=0, msg=nb)
+
+
+def test_auto_dispatch_does_not_force_cudnn_inside_cached_attention(monkeypatch):
+    """--h3_attn_auto_dispatch must not switch cached attention onto cuDNN (which flash side-cache rejects)."""
+    from types import SimpleNamespace
+    import musubi_tuner.minimax_h3.model as h3_model
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("cached_attention must not force _CUDNN_SDPA_ORDER")
+
+    monkeypatch.setattr(h3_model, "sdpa_kernel", _boom)
+    attention = SimpleNamespace(
+        attention_mode="torch",
+        int8_attention=False,
+        attn_autotune=False,
+        block_sparse_config=None,
+        miowtion_bundle=None,
+        reference_sparse_layout=None,
+        auto_dispatch=True,
+    )
+    q = torch.randn(1, 7, 2, 8, requires_grad=True)
+    k = torch.randn(1, 7, 2, 8, requires_grad=True)
+    v = torch.randn(1, 7, 2, 8, requires_grad=True)
+    cache = ac.AttentionCache()
+    with ac.attention_cache_context(cache):
+        out = ac.cached_attention(attention, q, k, v, None)
+    assert out.shape == (1, 7, 16)
+    assert cache.state is not None
+
+
 def test_new_cache_owners_do_not_recompile_block_fragments():
     # Earlier parity tests run with a dispatcher mode; force a fresh ordinary
     # Dynamo capture rather than reusing its mode-specific skip decisions.

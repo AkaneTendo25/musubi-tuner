@@ -73,12 +73,18 @@ class _CachedAttention(torch.autograd.Function):
 
 
 @torch.compiler.disable
-def cached_attention(attention, query, key, value, attention_mask):
+def cached_attention(
+    attention,
+    query,
+    key,
+    value,
+    attention_mask,
+    attention_mask_is_padding: bool = False,
+    varlen_metadata=None,
+):
     cache = _active_cache.get()
-    if cache is None:
-        return attention._attention_core(query, key, value, attention_mask)
-    if attention_mask is not None:
-        raise ValueError("H3 attention side-cache does not support attention masks")
+    if cache is None or attention_mask is not None or varlen_metadata is not None:
+        return attention._attention_core(query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata)
     if (
         attention.attention_mode != "torch"
         or attention.int8_attention
@@ -88,12 +94,6 @@ def cached_attention(attention, query, key, value, attention_mask):
         or attention.reference_sparse_layout is not None
     ):
         raise ValueError("H3 attention side-cache requires dense native SDPA without autotune")
-    from musubi_tuner.minimax_h3.model import _use_cudnn_auto_dispatch, _CUDNN_SDPA_ORDER, sdpa_kernel
-
     q, k, v = (tensor.transpose(1, 2) for tensor in (query, key, value))
-    if attention.auto_dispatch and _use_cudnn_auto_dispatch(q, k, v, None):
-        with sdpa_kernel(_CUDNN_SDPA_ORDER, set_priority=True):
-            output = _CachedAttention.apply(q, k, v, cache)
-    else:
-        output = _CachedAttention.apply(q, k, v, cache)
+    output = _CachedAttention.apply(q, k, v, cache)
     return output.transpose(1, 2).flatten(2, 3)
