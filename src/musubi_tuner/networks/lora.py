@@ -233,6 +233,8 @@ class LoRAModule(torch.nn.Module):
         self.lora_fused_bf16_hits = 0
         # H3-only opt-in: make the unit-scale up projection an owned 2-D output.
         self.lora_owned_2d = False
+        # H3-only opt-in: Triton fused BF16 up-projection + residual add (--h3_lora_triton_up_add).
+        self.lora_triton_up_add = False
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
@@ -471,16 +473,8 @@ class LoRAModule(torch.nn.Module):
             # Hooks must still observe the original 3-D Linear call and output.
             up = self.lora_up
             module_hooks = torch.nn.modules.module
-            if (
-                self.lora_owned_2d
-                and not torch.compiler.is_compiling()
-                and self.multiplier == 1.0
-                and scale == 1.0
-                and self.dropout is None
-                and self.rank_dropout is None
-                and self.module_dropout is None
-                and self.nora == "off"
-                and type(up) is torch.nn.Linear
+            no_up_hooks = (
+                type(up) is torch.nn.Linear
                 and getattr(up.forward, "__func__", None) is torch.nn.Linear.forward
                 and up.bias is None
                 and not up._forward_pre_hooks
@@ -491,6 +485,26 @@ class LoRAModule(torch.nn.Module):
                 and not module_hooks._global_forward_hooks
                 and not module_hooks._global_backward_pre_hooks
                 and not module_hooks._global_backward_hooks
+            )
+            if self.lora_triton_up_add and no_up_hooks:
+                from musubi_tuner.minimax_h3.lora_triton_up_add import can_triton_up_add, triton_lora_up_add
+
+                eff_scale = float(self.multiplier * scale)
+                autocast_bf16 = self._autocast_enabled_for(lx) and torch.get_autocast_dtype(lx.device.type) == torch.bfloat16
+                if can_triton_up_add(org_forwarded, lx, up.weight, autocast_bf16=autocast_bf16, scale=eff_scale):
+                    with _profile_scope("h3.lora.triton_up_add"):
+                        return triton_lora_up_add(org_forwarded, lx, up.weight, eff_scale)
+
+            if (
+                self.lora_owned_2d
+                and not torch.compiler.is_compiling()
+                and self.multiplier == 1.0
+                and scale == 1.0
+                and self.dropout is None
+                and self.rank_dropout is None
+                and self.module_dropout is None
+                and self.nora == "off"
+                and no_up_hooks
                 and x.ndim == 3
                 and x.is_contiguous()
                 and lx.ndim == 3

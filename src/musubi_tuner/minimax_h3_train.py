@@ -247,6 +247,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             self._validate_adaln_rank_source(args)
         if args.h3_convrot_int8_lora_fused:
             raise ValueError("--h3_convrot_int8_lora_fused is a LoRA-only option")
+        if getattr(args, "h3_lora_triton_up_add", False):
+            raise ValueError("--h3_lora_triton_up_add is a LoRA-only option")
         if args.h3_lora_token_refiner:
             raise ValueError("--h3_lora_token_refiner is a LoRA-only option")
         if args.block_swap_h2d_only:

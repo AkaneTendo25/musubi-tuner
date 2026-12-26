@@ -1867,6 +1867,7 @@ class NetworkTrainer:
             ("fused_backward_pass", "SDS-LoRA requires complete optimizer updates before refreshing its bases"),
             ("h3_adapter_ema_decay", "parameter EMA does not preserve SDS-LoRA's changing bases"),
             ("h3_lora_fused_bf16", "the fused LoRA path supports the ordinary BA parameterization"),
+            ("h3_lora_triton_up_add", "the Triton fused LoRA up+add path supports the ordinary BA parameterization"),
             ("h3_convrot_int8_lora_fused", "the fused LoRA path supports the ordinary BA parameterization"),
         )
         for option, reason in incompatible:
