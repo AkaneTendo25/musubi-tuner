@@ -49,7 +49,7 @@
 	</FormGroup>
 	<FormGroup title="Attention and FFN">
 		<div class="space-y-2 pt-2">
-			<FormSelect label="MXFP8 attention projections" fieldPath="h3_full_finetune.h3_attention_mxfp8" value={t.h3_attention_mxfp8 || 'off'} options={['off', 'forward', 'forward_dx', 'forward_dx_tma_qkv_dw']} onchange={(e) => update('h3_attention_mxfp8', e.target.value)} tooltip="Experimental; requires a supported SM120 GPU and Triton runtime." />
+			<FormSelect label="MXFP8 attention projections" fieldPath="h3_full_finetune.h3_attention_mxfp8" value={t.h3_attention_mxfp8 || 'off'} options={['off', 'forward', 'forward_dx', 'forward_dx_tma_qkv_dw', 'forward_dx_dw']} onchange={(e) => update('h3_attention_mxfp8', e.target.value)} tooltip="Experimental; requires a supported SM120 GPU and Triton runtime." />
 			<FormSelect label="Checkpoint intermediates to keep" fieldPath="h3_full_finetune.h3_checkpoint_keep" value={t.h3_checkpoint_keep || 'none'} options={['none', 'attention', 'qkv', 'adaln', 'mlp']} onchange={(e) => update('h3_checkpoint_keep', e.target.value)} />
 			<FormToggle label="Quartet-II NVFP4 FFN" fieldPath="h3_full_finetune.h3_quartet2_ffn" checked={t.h3_quartet2_ffn ?? false} onchange={(e) => update('h3_quartet2_ffn', e.target.checked)} tooltip="Experimental BF16 full training; requires a compatible native Quartet-II backend already supplied by the user." />
 			<div class="grid grid-cols-2 gap-2">
