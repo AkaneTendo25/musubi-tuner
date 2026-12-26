@@ -82,7 +82,7 @@ Kandinsky5はLoHa/LoKrに **対応していません**（自動アーキテク�
 
 ## Training / 学習
 
-Choose `--network_module networks.loha` or `--network_module networks.lokr`. For [H3](minimax_h3.md#lokr-and-loha), omit dropout, NoRA, LoRA+, SDS and LoRA-specific fusion options.
+Choose `--network_module networks.loha` or `--network_module networks.lokr`. For [H3](minimax_h3.md#lokr-and-loha), omit dropout, NoRA, LoRA+, SDS and LoRA-specific fusion options, including `--h3_lora_triton_up_add` and `--h3_lora_owned_2d`.
 
 <details>
 <summary>日本語</summary>
