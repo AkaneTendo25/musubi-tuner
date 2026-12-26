@@ -18,6 +18,8 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
 from pathlib import Path
 from typing import Literal, Optional
@@ -381,7 +383,7 @@ class ManagedProcess:
         self._force_kill_delay_seconds = _STOP_GRACE_SECONDS
         self._stop_process_refs: list[ProcessRef] = []
 
-    def start(self):
+    def start(self, before_spawn: Callable[[], None] | None = None):
         with self._lock:
             if self.state in (ProcessState.RUNNING, ProcessState.STOPPING):
                 raise RuntimeError("Process already running")
@@ -405,6 +407,8 @@ class ManagedProcess:
             self._stop_process_refs = []
 
             try:
+                if before_spawn is not None:
+                    before_spawn()
                 self._proc = subprocess.Popen(
                     self.cmd,
                     stdout=subprocess.PIPE,
@@ -416,7 +420,7 @@ class ManagedProcess:
                     bufsize=0,
                 )
 
-            except OSError as exc:
+            except Exception as exc:
                 self._proc = None
                 self.state = ProcessState.ERROR
                 self.logs.append(f"\n[Failed to start process: {exc}]\n")
@@ -507,10 +511,12 @@ class ManagedProcess:
             self.logs.append(f"{clean}\n")
             return True
 
-    def terminate(self):
+    def terminate(self, *, schedule_kill: bool = True):
         force_stop = False
         with self._lock:
             if self.state == ProcessState.STOPPING:
+                if not schedule_kill:
+                    return
                 self._stop_requested = True
                 self._force_stop_requested = True
                 force_stop = True
@@ -542,6 +548,9 @@ class ManagedProcess:
         else:
             graceful_stop_requested = False
 
+        if not schedule_kill and (force_stop or graceful_stop_requested):
+            return
+
         if force_stop:
             process_refs = _dedupe_process_refs(process_refs + _collect_process_tree_refs(self._proc.pid))
             self._force_kill_delay_seconds = 0
@@ -570,8 +579,25 @@ class ManagedProcess:
             except Exception:
                 self._proc.terminate()
 
-        t = threading.Thread(target=self._force_kill, args=(process_refs, self._force_kill_delay_seconds), daemon=True)
-        t.start()
+        if schedule_kill:
+            t = threading.Thread(target=self._force_kill, args=(process_refs, self._force_kill_delay_seconds), daemon=True)
+            t.start()
+
+    def shutdown(self, deadline: float) -> None:
+        try:
+            self.terminate(schedule_kill=False)
+        except OSError:
+            logger.exception("Could not signal %s during shutdown", self.proc_type)
+        if self._proc is None:
+            self._finalize_process_state()
+            return
+        with self._lock:
+            refs = list(self._stop_process_refs)
+        self._force_kill(refs, max(0.0, deadline - time.monotonic()))
+        if self._proc.poll() is None:
+            self._proc.kill()
+            self._proc.wait(timeout=2)
+        self._finalize_process_state()
 
     def _force_kill(self, process_refs: list[ProcessRef], delay_seconds: float):
         if self._proc:
@@ -606,8 +632,10 @@ class ManagedProcess:
                 status["log_progress"] = self._last_tqdm_progress.copy()
         if self.progress_file and self.progress_file.is_file():
             try:
-                status["progress"] = json.loads(self.progress_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                data = json.loads(self.progress_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    status["progress"] = data
+            except (OSError, ValueError):
                 pass
         return status
 
@@ -626,7 +654,9 @@ class ProcessManager:
         self._lock = threading.Lock()
         self._last_training_proc_type: str | None = None
 
-    def start(self, proc_type: ProcessType, cmd: list[str], cwd: Optional[str] = None):
+    def start(
+        self, proc_type: ProcessType, cmd: list[str], cwd: Optional[str] = None, before_spawn: Callable[[], None] | None = None
+    ):
         with self._lock:
             existing = self._processes.get(proc_type)
             if existing and existing.state in (ProcessState.RUNNING, ProcessState.STOPPING):
@@ -672,8 +702,20 @@ class ProcessManager:
                 self._last_training_proc_type = proc_type
             self._processes[proc_type] = mp
 
-            mp.start()
+            mp.start(before_spawn=before_spawn)
         logger.info("Started %s", proc_type)
+
+    def shutdown(self, grace_seconds: float = 5.0) -> None:
+        """Give all active processes one shared grace period, then reap their trees."""
+        with self._lock:
+            active = [mp for mp in self._processes.values() if mp.state in (ProcessState.RUNNING, ProcessState.STOPPING)]
+            if not active:
+                return
+            deadline = time.monotonic() + grace_seconds
+            with ThreadPoolExecutor(max_workers=len(active)) as pool:
+                tasks = [pool.submit(mp.shutdown, deadline) for mp in active]
+                for task in tasks:
+                    task.result()
 
     def stop(self, proc_type: ProcessType):
         with self._lock:

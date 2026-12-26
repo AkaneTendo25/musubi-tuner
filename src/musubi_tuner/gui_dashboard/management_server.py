@@ -20,7 +20,7 @@ mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 
 import pyarrow.parquet as pq
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from musubi_tuner.gui_dashboard.process_manager import ProcessManager
@@ -42,13 +42,10 @@ def create_management_app(project_path: Optional[str] = None, dev_frontend_url: 
         try:
             yield
         finally:
-            manager = app.state.process_manager
-            for key, status in manager.get_all_statuses().items():
-                if status["state"] == "running":
-                    try:
-                        await asyncio.to_thread(manager.stop, key)
-                    except Exception:
-                        logger.exception("Could not stop %s during shutdown", key)
+            try:
+                await asyncio.to_thread(app.state.process_manager.shutdown)
+            except Exception:
+                logger.exception("Could not shut down dashboard processes")
 
     app = FastAPI(title="Musubi Training Manager", lifespan=lifespan)
 
@@ -144,16 +141,16 @@ def create_management_app(project_path: Optional[str] = None, dev_frontend_url: 
     async def get_sample(file_path: str):
         run_dir = _get_run_dir(app)
         if not run_dir:
-            return HTMLResponse("no training output configured", status_code=404)
-        sample_dir = (Path(run_dir) / "sample").resolve()
-        full_path = (sample_dir / file_path).resolve()
+            return Response(status_code=404, headers=NO_CACHE_HEADERS)
         try:
-            full_path.relative_to(sample_dir)
-        except ValueError:
-            return HTMLResponse("not found", status_code=404)
-        if not full_path.is_file():
-            return HTMLResponse("not found", status_code=404)
-        return FileResponse(full_path)
+            target = checked_path(os.path.join(run_dir, "sample"), file_path)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            return Response(status_code=404, headers=NO_CACHE_HEADERS)
+        if not target.is_file():
+            return Response(status_code=404, headers=NO_CACHE_HEADERS)
+        return FileResponse(target, headers=NO_CACHE_HEADERS)
 
     # SSE for metrics updates
 

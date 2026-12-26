@@ -143,10 +143,6 @@ async def start_process(proc_type: str, request: Request):
     config = _get_config(request)
     _validate_process_or_raise(proc_type, config)
 
-    if proc_type in {"training", "full_finetune"}:
-        clear_training_dashboard_files(config, keep_history=training_is_resume(config, proc_type), process_type=proc_type)
-        write_training_launch_status(config, process_type=proc_type)
-
     try:
         cmd = _build_cmd(proc_type, config)
     except FileNotFoundError as e:
@@ -154,8 +150,15 @@ async def start_process(proc_type: str, request: Request):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to build command: {e}")
 
+    def prepare_dashboard():
+        clear_training_dashboard_files(config, keep_history=training_is_resume(config, proc_type), process_type=proc_type)
+        write_training_launch_status(config, process_type=proc_type)
+
     try:
-        pm.start(proc_type, cmd, cwd=config.project_dir or None)
+        before_spawn = prepare_dashboard if proc_type in {"training", "full_finetune"} else None
+        pm.start(proc_type, cmd, cwd=config.project_dir or None, before_spawn=before_spawn)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"Failed to start process: {e}") from e
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"Failed to start process: {e}") from e
     except RuntimeError as e:

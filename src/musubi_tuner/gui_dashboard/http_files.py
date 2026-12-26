@@ -72,7 +72,7 @@ def samples_index(sample_dir: str) -> dict:
         entries = os.listdir(sample_dir)
     except OSError:
         return {"samples": []}
-    for name in entries:
+    for name in sorted(entries):
         full = os.path.join(sample_dir, name)
         if not os.path.isfile(full):
             continue
@@ -111,7 +111,7 @@ def samples_index(sample_dir: str) -> dict:
             continue
         prompt_idx = int(m.group("prompt"))
         ts = m.group("ts")
-        key = (step, prompt_idx, ts)
+        key = (m.group("prefix") or "", step_kind.startswith("e"), step, prompt_idx, ts, m.group("seed") or "")
         entry = groups.setdefault(
             key,
             {

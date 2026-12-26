@@ -136,6 +136,103 @@ def test_stopping_prevents_restart(tmp_path, monkeypatch):
     assert flag.exists() and manager._processes["training"] is proc
 
 
+def test_stopping_preserves_training_dashboard(tmp_path, monkeypatch):
+    app = management.create_management_app()
+    cfg = ProjectConfig(project_dir=str(tmp_path))
+    cfg.training.output_dir = "run"
+    app.state.project_config = cfg
+    dashboard = tmp_path / "run" / "dashboard"
+    dashboard.mkdir(parents=True)
+    files = [dashboard / name for name in ("metrics.parquet", "events.json", "status.json")]
+    for path in files:
+        path.write_bytes(b"active")
+    proc = ManagedProcess(["unused"])
+    proc.state = ProcessState.STOPPING
+    app.state.process_manager._processes["training"] = proc
+    monkeypatch.setattr(processes, "_validate_process_or_raise", Mock())
+    monkeypatch.setattr(processes, "_build_cmd", Mock(return_value=["unused"]))
+    with TestClient(app) as client:
+        assert client.post("/api/processes/training/start").status_code == 409
+        assert [path.read_bytes() for path in files] == [b"active"] * 3
+
+
+@pytest.mark.parametrize(("error", "status"), [(ValueError("embedded null byte"), 400), (OSError("unavailable"), 500)])
+def test_spawn_failure_allows_retry(tmp_path, monkeypatch, error, status):
+    app = management.create_management_app()
+    app.state.project_config = ProjectConfig(project_dir=str(tmp_path))
+    pm = app.state.process_manager
+    monkeypatch.setattr(processes, "_validate_process_or_raise", Mock())
+    monkeypatch.setattr(processes, "_build_cmd", Mock(return_value=[sys.executable, "-c", "pass"]))
+    with TestClient(app) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", Mock(side_effect=error))
+            assert client.post("/api/processes/inference/start").status_code == status
+        proc = pm._processes["inference"]
+        assert proc.state == ProcessState.ERROR and proc._proc is None
+        assert str(error) in "".join(proc.get_logs())
+        assert client.post("/api/processes/inference/start").status_code == 200
+        pm._processes["inference"]._proc.wait(timeout=5)
+
+
+def test_failed_before_spawn(monkeypatch):
+    popen = Mock()
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    pm = ProcessManager()
+    with pytest.raises(ValueError, match="prepare"):
+        pm.start("inference", ["unused"], before_spawn=Mock(side_effect=ValueError("prepare")))
+    proc = pm._processes["inference"]
+    assert proc.state == ProcessState.ERROR and proc._proc is None
+    popen.assert_not_called()
+
+
+def test_shutdown_reaps_running_and_stopping(tmp_path, monkeypatch):
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    pm = ProcessManager()
+    cmd = [sys.executable, "-c", "import time; time.sleep(60)"]
+    try:
+        pm.start("training", cmd)
+        pm.start("rl_train", cmd)
+        pm.stop("rl_train")
+        slots = list(pm._processes.values())
+        assert [p.state for p in slots] == [ProcessState.RUNNING, ProcessState.STOPPING]
+        pm.shutdown(grace_seconds=0.2)
+        for proc in slots:
+            assert proc._stop_file.is_file()
+            assert proc._proc.poll() is not None
+            assert proc.state == ProcessState.FINISHED and proc.exit_code == proc._proc.returncode
+    finally:
+        for proc in pm._processes.values():
+            if proc._proc and proc._proc.poll() is None:
+                proc._proc.kill()
+                proc._proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("data", [b"\xff\xfe", b"[]", b"null"])
+def test_invalid_progress_ignored(tmp_path, data):
+    path = tmp_path / "cache_latents_status.json"
+    path.write_bytes(data)
+    pm = ProcessManager()
+    pm._processes["cache_latents"] = ManagedProcess(["unused"], progress_file=path)
+    assert "progress" not in pm.get_status("cache_latents")
+    assert "progress" not in pm.get_all_statuses()["cache_latents"]
+
+
+def test_sample_identity(tmp_path):
+    stem = "a_000032_01_20250102030405_1"
+    others = [stem[:-1] + "2", "b" + stem[1:], stem.replace("_000032", "_e000032")]
+    for name in [stem, *others]:
+        (tmp_path / (name + ".mp4")).touch()
+    (tmp_path / (stem + "_av.mp4")).touch()
+    (tmp_path / (stem + ".wav")).touch()
+    samples = management.samples_index(str(tmp_path))["samples"]
+    assert len(samples) == 4
+    by_name = {Path(item["url"]).name: item for item in samples}
+    assert by_name[stem + "_av.mp4"]["audio_url"] == f"/data/samples/{stem}.wav"
+    for name in others:
+        item = by_name[name + ".mp4"]
+        assert item["audio_url"] is None and item["is_epoch"] == ("_e" in name)
+
+
 def test_concurrent_logs():
     proc = ManagedProcess(["unused"])
     barrier = threading.Barrier(3)
@@ -187,8 +284,8 @@ def test_metrics_samples_and_shutdown(tmp_path, monkeypatch):
     proc = ManagedProcess(["unused"])
     proc.state = ProcessState.RUNNING
     pm._processes["rl_train"] = proc
-    stop = Mock()
-    monkeypatch.setattr(proc, "terminate", stop)
+    shutdown = Mock(wraps=pm.shutdown)
+    monkeypatch.setattr(pm, "shutdown", shutdown)
     run = tmp_path / "rl"
     assert Path(management._get_run_dir(app)) == run
     (run / "dashboard").mkdir(parents=True)
@@ -209,8 +306,17 @@ def test_metrics_samples_and_shutdown(tmp_path, monkeypatch):
         assert threads[0] != client.portal.call(threading.get_ident)
         sample = client.get("/data/samples-index").json()["samples"][0]
         assert sample["step"] == 32
-        assert client.get(sample["url"]).content == b"sample"
-    stop.assert_called_once_with()
+        response = client.get(sample["url"])
+        assert response.content == b"sample"
+        for key, value in management.NO_CACHE_HEADERS.items():
+            assert response.headers[key] == value
+        (run / "secret.txt").write_text("private", encoding="utf-8")
+        for path in ("%00", "..%2fsecret.txt", "missing.mp4"):
+            missing = client.get("/data/samples/" + path)
+            assert missing.status_code == 404
+            for key, value in management.NO_CACHE_HEADERS.items():
+                assert missing.headers[key] == value
+    shutdown.assert_called_once_with()
 
 
 def test_read_only_server(tmp_path):
