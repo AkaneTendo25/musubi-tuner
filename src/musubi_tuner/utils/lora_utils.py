@@ -78,6 +78,7 @@ def load_safetensors_with_lora_and_fp8(
     quantization_mode: str = "block",
     quantizer=None,
     placement_fn: Optional[Callable[[str, torch.device], torch.device]] = None,
+    expand_split_files: bool = True,
 ) -> dict[str, torch.Tensor]:
     """
     Merge LoRA weights into the state dict of a model with fp8 optimization if needed.
@@ -104,7 +105,7 @@ def load_safetensors_with_lora_and_fp8(
 
     extended_model_files = []
     for model_file in model_files:
-        split_filenames = get_split_weight_filenames(model_file)
+        split_filenames = get_split_weight_filenames(model_file) if expand_split_files else None
         if split_filenames is not None:
             extended_model_files.extend(split_filenames)
         else:

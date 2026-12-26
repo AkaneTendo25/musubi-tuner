@@ -77,6 +77,13 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         help="CPU masters per pinned allocation for block-level H2D-only swap or the trainable ring (default: 1)",
     )
     parser.add_argument(
+        "--resume_lr_policy",
+        choices=("exact", "override_lr", "new_phase"),
+        default="exact",
+        help="On resume, restore saved rates and scheduler (exact), change rates at the saved schedule position "
+        "(override_lr), or start the configured scheduler from scratch (new_phase).",
+    )
+    parser.add_argument(
         "--resume_as_new_shard",
         action="store_true",
         help="load --resume training state but start this new dataset at local step zero, preserving optimizer, scheduler and RNG",
@@ -1924,6 +1931,12 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
             "reuse pinned CPU buffers for checkpoint activations and prefetch them in reverse block order; "
             "requires --gradient_checkpointing --gradient_checkpointing_cpu_offload"
         ),
+    )
+    parser.add_argument(
+        "--h3_activation_offload_max_pinned_mb",
+        type=float,
+        default=None,
+        help="Limit the reusable pinned activation pool in MiB. Excess saves use temporary pageable memory.",
     )
     parser.add_argument(
         "--h3_activation_offload_growth_mib",

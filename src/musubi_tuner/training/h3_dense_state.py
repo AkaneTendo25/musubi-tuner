@@ -66,9 +66,26 @@ def install_adafactor_state_restore(optimizer):
     """
     from transformers import Adafactor
 
+    optimizer = getattr(optimizer, "optimizer", optimizer)
     if not isinstance(optimizer, Adafactor) or getattr(optimizer, "_h3_state_restore", False):
         return
+    from musubi_tuner.modules.adafactor_fused import canonical_counter
+
     pending = {}
+
+    def before_save(_optimizer):
+        for state in _optimizer.state.values():
+            for key in ("step", "triton_sr_seed"):
+                if f"_h3_{key}_device" in state:
+                    canonical_counter(state, key, live=True)
+
+    device_keys = ("_h3_step_device", "_h3_triton_sr_seed_device")
+
+    def after_save(_optimizer, state_dict):
+        # PyTorch shares each per-parameter dict with the live optimizer.
+        for key, state in state_dict["state"].items():
+            if isinstance(state, dict) and any(name in state for name in device_keys):
+                state_dict["state"][key] = {k: v for k, v in state.items() if k not in device_keys}
 
     def before_load(_optimizer, state_dict):
         saved_groups = state_dict["param_groups"]
@@ -96,14 +113,31 @@ def install_adafactor_state_restore(optimizer):
                 state = state_dict["state"].get(key, {})
                 if apollo_enabled:
                     validate_apollo_state(parameter, state)
-                pending[parameter] = {name: value for name, value in state.items() if isinstance(value, torch.Tensor)}
+                restored = state.copy()
+                for counter in ("step", "triton_sr_seed"):
+                    if counter in restored or f"_h3_{counter}_device" in restored:
+                        canonical_counter(restored, counter)
+                        restored.pop(f"_h3_{counter}_device", None)
+                pending[parameter] = {
+                    name: value
+                    for name, value in restored.items()
+                    if isinstance(value, torch.Tensor) or name in ("step", "triton_sr_seed")
+                }
 
     def after_load(_optimizer):
         for parameter, tensors in pending.items():
+            state = _optimizer.state.get(parameter)
+            if state is not None:
+                for key in device_keys:
+                    state.pop(key, None)
             for name, value in tensors.items():
-                _optimizer.state[parameter][name] = value.to(device=parameter.device, copy=True)
+                _optimizer.state[parameter][name] = (
+                    value.to(device=parameter.device, copy=True) if isinstance(value, torch.Tensor) else value
+                )
         pending.clear()
 
+    optimizer.register_state_dict_pre_hook(before_save)
+    optimizer.register_state_dict_post_hook(after_save)
     optimizer.register_load_state_dict_pre_hook(before_load)
     optimizer.register_load_state_dict_post_hook(after_load)
     optimizer._h3_state_restore = True

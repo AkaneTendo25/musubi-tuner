@@ -308,6 +308,19 @@ def _project_fake(x: Tensor, weight: Tensor, mx_dx: bool, tma_dw: bool = False, 
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
 
+def _qkv_dw_rejection_reason(g: Tensor, activation: Tensor) -> str | None:
+    from musubi_tuner.minimax_h3 import tma_qkv_dw as tma
+
+    if g.size(0) < tma.MIN_TMA_DW_TOKENS:
+        return "below_min_tokens"
+    if g.size(1) != 21504 or activation.size(1) != 5376:
+        return "shape_mismatch"
+    reason = tma._tma_dw_rejection_reason(g, activation, require_contiguous=False)
+    if reason is None and (g.data_ptr() & 15 or activation.data_ptr() & 15):
+        return "unaligned_ptr"
+    return reason
+
+
 @torch.library.custom_op("h3_mxfp8_attention::backward", mutates_args=())
 def _backward(
     grad: Tensor, x: Tensor, weight: Tensor, mx_dx: bool, tma_dw: bool = False, mx_dw: bool = False
@@ -322,19 +335,17 @@ def _backward(
         if mx_dw:
             seed_g, seed_x = _dw_sr_seeds.next_pair()
             dw = _native_mx_dw(g, activation.contiguous(), seed_g=seed_g, seed_x=seed_x).contiguous()
-        elif (
-            tma_dw
-            and rows >= 1808
-            and (g.shape[1], activation.shape[1]) == (21504, 5376)
-            and g.is_cuda
-            and g.data_ptr() % 16 == 0
-            and activation.data_ptr() % 16 == 0
-        ):
-            from musubi_tuner.minimax_h3.tma_qkv_dw import weight_grad
+            return dx, dw
+        if tma_dw:
+            from musubi_tuner.minimax_h3 import tma_qkv_dw as tma
 
-            dw = weight_grad(g, activation.contiguous())
-        else:
-            dw = g.t().mm(activation).contiguous()
+            reason = _qkv_dw_rejection_reason(g, activation)
+            if reason is None:
+                dw = tma.weight_grad(g, activation.contiguous())
+                tma.record_tma_dw_hit("mxfp8_attention")
+                return dx, dw
+            tma.record_tma_dw_fallback(reason, "mxfp8_attention")
+        dw = g.t().mm(activation).contiguous()
     return dx, dw
 
 

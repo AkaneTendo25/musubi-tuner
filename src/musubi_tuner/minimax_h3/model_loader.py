@@ -24,7 +24,7 @@ from musubi_tuner.minimax_h3.int8_convrot import (
 )
 from musubi_tuner.minimax_h3.model import MiniMaxH3TimeEmbedder, MiniMaxH3Transformer, MiniMaxH3TransformerConfig
 from musubi_tuner.minimax_h3.training import H3TrainingMode
-from musubi_tuner.minimax_h3.weights import CheckpointInspectionError, tensor_metadata
+from musubi_tuner.minimax_h3.weights import CheckpointInspectionError, tensor_metadata, transformer_shards
 from musubi_tuner.modules.convrot_int8_kernels import dequantize_int8_convrot_weight, quantize_int8_convrot_weight
 from musubi_tuner.modules.convrot_int8_utils import ConvRotInt8Quantizer, apply_convrot_int8_monkey_patch
 from musubi_tuner.modules.custom_offloading_utils import compute_offload_block_indices
@@ -268,8 +268,12 @@ def resolve_transformer_checkpoint(source: Path, mode: H3TrainingMode, *, int8_c
         # strict loading below still enforce architecture and precision.
         # Keep the reverse restriction: FL2VA weights are not enabled here for
         # reference conditioning. Directory defaults remain mode-specific.
-        if mode != "fl2va" and "fl2va" in source.name.lower():
-            raise ValueError(f"H3 mode {mode!r} cannot load {source.name!r}")
+        if mode != "fl2va":
+            names = [source.name.lower()]
+            if source.name.endswith(".safetensors.index.json"):
+                names.extend(path.name.lower() for path in transformer_shards(source))
+            if any("fl2va" in name for name in names):
+                raise ValueError(f"H3 mode {mode!r} cannot load {source.name!r}")
         return source
 
     candidates = (
@@ -277,6 +281,18 @@ def resolve_transformer_checkpoint(source: Path, mode: H3TrainingMode, *, int8_c
         source / expected_name,
     )
     matches = [path for path in candidates if path.is_file()]
+    if not matches and source.is_dir():
+        indexes = list(source.glob("*.safetensors.index.json"))
+        if len(indexes) > 1:
+            raise CheckpointInspectionError("multiple transformer indexes found")
+        if len(indexes) == 1 or (not indexes and len(list(source.glob("*.safetensors"))) > 1):
+            candidate = indexes[0] if indexes else source
+            names = [path.name.lower() for path in transformer_shards(candidate)]
+            if indexes:
+                names.append(candidate.name.lower())
+            other_family = "ref2va" if mode == "fl2va" else "fl2va"
+            if not any(other_family in name for name in names):
+                return candidate
     if len(matches) != 1:
         searched = ", ".join(str(path) for path in candidates)
         checkpoint_kind = "pruned INT8 ConvRot" if int8_convrot else "BF16"
@@ -295,9 +311,17 @@ def _expected_checkpoint_dtypes(name: str, *, pruned: bool = False, dense_reduce
 
 
 def _checkpoint_file_metadata(checkpoint_path: Path) -> dict[str, str]:
-    """The safetensors header metadata of one file, or empty for sharded sources."""
-    if not checkpoint_path.is_file():
-        return {}
+    """Merge the structural declaration only, allowing shards without a tag."""
+    if checkpoint_path.is_dir() or checkpoint_path.name.endswith(".safetensors.index.json"):
+        key = "ss_h3_adaln_layout"
+        layouts = {
+            value
+            for shard in transformer_shards(checkpoint_path)
+            if (value := _checkpoint_file_metadata(shard).get(key)) is not None
+        }
+        if len(layouts) > 1:
+            raise CheckpointInspectionError(f"conflicting {key} across checkpoint shards: {sorted(layouts)}")
+        return {key: layouts.pop()} if layouts else {}
     try:
         with safe_open(str(checkpoint_path), framework="pt", device="cpu") as handle:
             return dict(handle.metadata() or {})
@@ -305,12 +329,24 @@ def _checkpoint_file_metadata(checkpoint_path: Path) -> dict[str, str]:
         return {}
 
 
+def _transformer_tensors(path: Path):
+    if path.is_file() and path.suffix == ".safetensors":
+        return tensor_metadata(path)
+    tensors = {}
+    for shard in transformer_shards(path):
+        for tensor in tensor_metadata(shard):
+            if tensor.name in tensors:
+                raise CheckpointInspectionError(f"duplicate tensor key across transformer shards: {tensor.name}")
+            tensors[tensor.name] = tensor
+    return tuple(tensors.values())
+
+
 def infer_transformer_config(
     checkpoint_path: Path,
     config: MiniMaxH3TransformerConfig | None = None,
 ) -> MiniMaxH3TransformerConfig:
     config = config or MiniMaxH3TransformerConfig()
-    actual = {tensor.name: tensor for tensor in tensor_metadata(checkpoint_path)}
+    actual = {tensor.name: tensor for tensor in _transformer_tensors(checkpoint_path)}
     table = actual.get("adaln_t_table")
     if table is None:
         if config.adaln_t_table_size is not None:
@@ -341,7 +377,7 @@ def validate_transformer_checkpoint(
     with init_empty_weights(include_buffers=True):
         model = MiniMaxH3Transformer(config)
     expected = {name: tuple(tensor.shape) for name, tensor in model.state_dict().items()}
-    actual_tensors = tensor_metadata(checkpoint_path)
+    actual_tensors = _transformer_tensors(checkpoint_path)
     actual = {tensor.name: tensor for tensor in actual_tensors}
     dense_reduced = _checkpoint_file_metadata(checkpoint_path).get("ss_h3_adaln_layout") == "pruned"
 
@@ -422,7 +458,7 @@ def load_transformer(
         validate_calibrated_file(frozen_nvfp4_file, frozen_nvfp4, base_lora_weights)
     checkpoint_path = resolve_transformer_checkpoint(source, mode, int8_convrot=int8_convrot)
     config = infer_transformer_config(checkpoint_path)
-    actual = {tensor.name: tensor for tensor in tensor_metadata(checkpoint_path)}
+    actual = {tensor.name: tensor for tensor in _transformer_tensors(checkpoint_path)}
     marker_bases, _, _ = _int8_checkpoint_bases(actual)
     detected_int8 = bool(marker_bases)
     if detected_int8 != int8_convrot:
@@ -530,7 +566,8 @@ def load_transformer(
 
             quantizer = FrozenNvfp4Quantizer(model, frozen_nvfp4_file)
         state_dict = load_safetensors_with_lora_and_fp8(
-            model_files=str(checkpoint_path),
+            model_files=[str(path) for path in transformer_shards(checkpoint_path)],
+            expand_split_files=False,
             lora_weights_list=base_lora_weights,
             lora_multipliers=base_lora_multipliers,
             fp8_optimization=fp8_scaled,

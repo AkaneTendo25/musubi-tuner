@@ -340,6 +340,7 @@ class VAJudgerRuntime:
         self.optimizer = torch.optim.AdamW(groups, lr=config.learning_rate)
         self.old_policy = _cpu_state_dict(self.network)
         self.step = 0
+        self.nonfinite_grad_norm_skips = 0
         self.prompt_cursor = 0
         if config.resume is not None:
             self.load_resume(config.resume)
@@ -532,6 +533,12 @@ class VAJudgerRuntime:
         total_weight = self.config.video_loss_weight + self.config.audio_loss_weight
         return (self.config.video_loss_weight * video_loss + self.config.audio_loss_weight * audio_loss) / total_weight
 
+    def _reject_grad_norm(self, diagnostic) -> None:
+        self.optimizer.zero_grad(set_to_none=True)
+        self.nonfinite_grad_norm_skips = getattr(self, "nonfinite_grad_norm_skips", 0) + 1
+        logger.warning("Skipping step %d due to non-finite gradient norm: %s", self.step, diagnostic)
+        raise FloatingPointError(f"non-finite gradient norm at step {self.step}: {diagnostic}")
+
     def update_group(
         self, candidates: list[RolloutCandidate], scores: torch.Tensor, *, refresh_old: bool = True
     ) -> dict[str, float]:
@@ -575,7 +582,18 @@ class VAJudgerRuntime:
             raise FloatingPointError("non-finite adapter gradients: " + ", ".join(nonfinite_gradients[:8]))
         loss = torch.stack(detached_losses).sum()
         if self.config.max_grad_norm > 0:
-            torch.nn.utils.clip_grad_norm_(self.network.parameters(), self.config.max_grad_norm)
+            try:
+                total_norm = torch.nn.utils.clip_grad_norm_(
+                    self.network.parameters(), self.config.max_grad_norm, error_if_nonfinite=True
+                )
+            except RuntimeError as exc:
+                message = str(exc).lower()
+                if "norm" not in message or ("non-finite" not in message and "nonfinite" not in message):
+                    raise
+                self._reject_grad_norm(exc)
+            else:
+                if not bool(torch.isfinite(total_norm)):
+                    self._reject_grad_norm(total_norm)
         self.optimizer.step()
         self.step += 1
         self.prompt_cursor += 1

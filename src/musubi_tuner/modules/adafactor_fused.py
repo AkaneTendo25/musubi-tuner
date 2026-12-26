@@ -8,6 +8,11 @@ from transformers import Adafactor
 # The implementation was provided by 2kpr. Thank you very much!
 
 
+def _stochastic_candidate(source):
+    result = torch.randint_like(source, dtype=torch.int32, low=0, high=1 << 16)
+    return result.add_(source.view(torch.int32)).bitwise_and_(-65536).view(torch.float32)
+
+
 def copy_stochastic_(target: torch.Tensor, source: torch.Tensor, *, mask: torch.Tensor | None = None):
     """
     copies source into target using stochastic rounding
@@ -17,23 +22,95 @@ def copy_stochastic_(target: torch.Tensor, source: torch.Tensor, *, mask: torch.
         source: the target tensor with dtype=float32
         mask: optional 0-D bool tensor; when False, leaves target unchanged without host sync
     """
-    # create a random 16 bit integer
-    result = torch.randint_like(source, dtype=torch.int32, low=0, high=(1 << 16))
+    rounded = _stochastic_candidate(source)
+    target.copy_(rounded if mask is None else torch.where(mask, rounded.to(target.dtype), target))
 
-    # add the random number to the lower 16 bit of the mantissa
-    result.add_(source.view(dtype=torch.int32))
 
-    # mask off the lower 16 bit of the mantissa
-    result.bitwise_and_(-65536)  # -65536 = FFFF0000 as a signed int32
+def canonical_counter(state, key="step", *, device=None, live=False):
+    """Reconcile serialized counters, migrate live tensors, or snapshot at a host boundary.
 
-    # copy the higher 16 bit into the target tensor
-    rounded = result.view(dtype=torch.float32)
-    if mask is not None:
-        target.copy_(torch.where(mask, rounded.to(dtype=target.dtype), target))
-    else:
-        target.copy_(rounded)
+    The host mirror can legitimately lag between checkpoints. Only loaded
+    counters must agree when both values are positive.
+    """
+    name = f"_h3_{key}_device"
+    value = state.get(name)
+    if name in state and (
+        not isinstance(value, torch.Tensor)
+        or value.numel() != 1
+        or value.dtype not in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+    ):
+        raise ValueError(f"{name} must be a single-element integer tensor")
+    if live and device is not None:
+        if value is None:
+            value = torch.full((), state[key], device=device, dtype=torch.int64)
+        elif value.device != device or value.dtype != torch.int64 or value.ndim:
+            value = value.to(device=device, dtype=torch.int64).reshape(())
+        state[name] = value
+        return value
 
-    del result
+    host = int(state.get(key, 0))
+    if host < 0:
+        raise ValueError(f"Negative Adafactor {key}")
+    if value is not None:
+        count = int(value.item())
+        if count < 0:
+            raise ValueError(f"Negative Adafactor {name}")
+        if not live and count and host and count != host:
+            raise ValueError(f"Conflicting Adafactor {key} and {name}")
+        host = count if live else count or host
+        if count != host or value.ndim or value.dtype != torch.int64:
+            state[name] = torch.full((), host, dtype=torch.int64, device=value.device)
+    state[key] = host
+    return host
+
+
+def reset_step_nonfinite_state(optimizer):
+    optimizer._h3_step_failed_host = False
+    optimizer._h3_step_nonfinite_skips_host = 0
+    optimizer._h3_step_failed_param_names = []
+    for key in ("_h3_step_failed_device", "_h3_step_nonfinite_skips_device"):
+        counter = getattr(optimizer, key, None)
+        if counter is not None:
+            counter.zero_()
+
+
+def record_nonfinite_skip(optimizer, name=None):
+    optimizer._h3_nonfinite_grad_skips = getattr(optimizer, "_h3_nonfinite_grad_skips", 0) + 1
+    optimizer._h3_step_failed_host = True
+    optimizer._h3_step_nonfinite_skips_host = getattr(optimizer, "_h3_step_nonfinite_skips_host", 0) + 1
+    if not hasattr(optimizer, "_h3_step_failed_param_names"):
+        optimizer._h3_step_failed_param_names = []
+    if name:
+        optimizer._h3_step_failed_param_names.append(name)
+
+
+def record_device_failure(optimizer, failed):
+    for key in ("_h3_nonfinite_grad_skips_device", "_h3_step_nonfinite_skips_device"):
+        counter = getattr(optimizer, key, None)
+        if counter is None:
+            counter = torch.zeros((), device=failed.device, dtype=torch.int64)
+            setattr(optimizer, key, counter)
+        counter.add_(failed.to(counter.device))
+    flag = getattr(optimizer, "_h3_step_failed_device", None)
+    if flag is None:
+        flag = torch.zeros((), device=failed.device, dtype=torch.bool)
+        optimizer._h3_step_failed_device = flag
+    flag.logical_or_(failed.to(flag.device))
+
+
+def check_step_nonfinite_failure(optimizer) -> tuple[bool, int, list[str]]:
+    count = getattr(optimizer, "_h3_step_nonfinite_skips_host", 0)
+    failed = getattr(optimizer, "_h3_step_failed_host", False)
+    device_count = getattr(optimizer, "_h3_step_nonfinite_skips_device", None)
+    if device_count is not None:
+        skips, flag = torch.stack((device_count, optimizer._h3_step_failed_device)).tolist()
+        count += skips
+        failed |= bool(flag)
+    return failed or count > 0, count, getattr(optimizer, "_h3_step_failed_param_names", [])
+
+
+def all_finite(*values):
+    return torch.stack([torch.isfinite(value).all() for value in values]).all()
 
 
 def nonfinite_grad_skip_count(optimizer) -> int:
@@ -58,24 +135,6 @@ def adafactor_step_param(self, p, group):
     guard_enabled = bool(getattr(self, "_h3_nonfinite_grad_guard", True))
     loss_finite = getattr(self, "_h3_step_loss_finite", None)
     use_branchless = guard_enabled and (grad.is_cuda or bool(getattr(self, "_h3_force_branchless_guard", False)))
-    is_finite: torch.Tensor | None = None
-    if guard_enabled:
-        if not use_branchless:
-            loss_ok = True if not isinstance(loss_finite, torch.Tensor) else bool(loss_finite.all().item())
-            if not loss_ok or not bool(torch.isfinite(grad).all().item()):
-                self._h3_nonfinite_grad_skips = int(getattr(self, "_h3_nonfinite_grad_skips", 0)) + 1
-                return
-        else:
-            is_finite = torch.isfinite(grad).all()
-            if isinstance(loss_finite, torch.Tensor):
-                is_finite = is_finite & loss_finite.to(device=grad.device, dtype=torch.bool).reshape(())
-            counter = getattr(self, "_h3_nonfinite_grad_skips_device", None)
-            if not isinstance(counter, torch.Tensor) or counter.device != grad.device:
-                counter = torch.zeros((), device=grad.device, dtype=torch.int64)
-                self._h3_nonfinite_grad_skips_device = counter
-            counter.add_((~is_finite).to(torch.int64))
-            grad = torch.where(is_finite, grad, 0.0)
-
     state = self.state[p]
     grad_shape = grad.shape
 
@@ -107,89 +166,101 @@ def adafactor_step_param(self, p, group):
     if p.dtype in {torch.float16, torch.bfloat16}:
         p_data_fp32 = p_data_fp32.float()
 
-    state["RMS"] = Adafactor._rms(p_data_fp32)
-    if is_finite is not None:
-        step_device = state.get("_h3_step_device")
-        if not isinstance(step_device, torch.Tensor) or step_device.device != grad.device:
-            step_device = torch.tensor(int(state["step"]), device=grad.device, dtype=torch.int64)
-            state["_h3_step_device"] = step_device
-        step_device.add_(is_finite.to(torch.int64))
-        step_f = step_device.clamp_min(1).to(torch.float32)
+    rms = Adafactor._rms(p_data_fp32)
+    if use_branchless:
+        step_device = canonical_counter(state, device=p.device, live=True)
+        step = step_device + 1
+        step_f = step.clamp_min(1).float()
         beta2t = 1.0 - step_f.pow(group["decay_rate"])
+        lr = group["lr"]
         if group["relative_step"]:
-            min_step = 1e-6 * step_f if group["warmup_init"] else torch.tensor(1e-2, device=grad.device, dtype=torch.float32)
-            rel_step_sz = torch.minimum(min_step, step_f.rsqrt())
-            param_scale = max(group["eps"][1], state["RMS"]) if group["scale_parameter"] else 1.0
-            lr = param_scale * rel_step_sz
-        else:
-            lr = Adafactor._get_lr(group, state)
+            limit = step_f * 1e-6 if group["warmup_init"] else torch.full_like(step_f, 1e-2)
+            lr = torch.minimum(limit, step_f.rsqrt())
+        if group["scale_parameter"]:
+            lr = rms.clamp_min(group["eps"][1]) * lr
     else:
         if "_h3_step_device" in state:
-            state["step"] = int(state.pop("_h3_step_device").item())
-        state["step"] += 1
-        lr = Adafactor._get_lr(group, state)
-        beta2t = 1.0 - math.pow(state["step"], group["decay_rate"])
-    update = (grad**2) + group["eps"][0]
+            canonical_counter(state, live=True)
+        if not guard_enabled and "_h3_triton_sr_seed_device" in state:
+            canonical_counter(state, "triton_sr_seed", live=True)
+            del state["_h3_triton_sr_seed_device"]
+        step = state["step"] + 1
+        lr = Adafactor._get_lr(group, {"step": step, "RMS": rms})
+        beta2t = 1.0 - math.pow(step, group["decay_rate"])
+
+    candidates = {}
+
+    def blend(key, sample, decay):
+        previous = state[key] * decay
+        if use_branchless:
+            result = previous + sample * (1.0 - decay)
+        else:
+            result = previous.add_(sample, alpha=1.0 - decay)
+        candidates[key] = result
+        return result
+
+    grad_sq = grad * grad
+    update_sq = grad_sq + group["eps"][0]
+    if guard_enabled:
+        step_ok = all_finite(grad, grad_sq, update_sq, rms)
+        if isinstance(loss_finite, torch.Tensor):
+            step_ok &= loss_finite.to(device=p.device, dtype=torch.bool).all()
+    del grad_sq
     if factored:
-        exp_avg_sq_row = state["exp_avg_sq_row"]
-        exp_avg_sq_col = state["exp_avg_sq_col"]
-
-        if is_finite is not None:
-            next_row = exp_avg_sq_row * beta2t + update.mean(dim=-1) * (1.0 - beta2t)
-            next_col = exp_avg_sq_col * beta2t + update.mean(dim=-2) * (1.0 - beta2t)
-            exp_avg_sq_row.copy_(torch.where(is_finite, next_row, exp_avg_sq_row))
-            exp_avg_sq_col.copy_(torch.where(is_finite, next_col, exp_avg_sq_col))
-        else:
-            exp_avg_sq_row.mul_(beta2t).add_(update.mean(dim=-1), alpha=(1.0 - beta2t))
-            exp_avg_sq_col.mul_(beta2t).add_(update.mean(dim=-2), alpha=(1.0 - beta2t))
-
-        # Approximation of exponential moving average of square of gradient
-        update = Adafactor._approx_sq_grad(exp_avg_sq_row, exp_avg_sq_col)
-        update.mul_(grad)
+        row = blend("exp_avg_sq_row", update_sq.mean(dim=-1), beta2t)
+        col = blend("exp_avg_sq_col", update_sq.mean(dim=-2), beta2t)
+        update = Adafactor._approx_sq_grad(row, col).mul_(grad)
     else:
-        exp_avg_sq = state["exp_avg_sq"]
-
-        if is_finite is not None:
-            next_sq = exp_avg_sq * beta2t + update * (1.0 - beta2t)
-            exp_avg_sq.copy_(torch.where(is_finite, next_sq, exp_avg_sq))
-        else:
-            exp_avg_sq.mul_(beta2t).add_(update, alpha=(1.0 - beta2t))
-        update = exp_avg_sq.rsqrt().mul_(grad)
-
-    update.div_((Adafactor._rms(update) / group["clip_threshold"]).clamp_(min=1.0))
+        update = blend("exp_avg_sq", update_sq, beta2t).rsqrt().mul_(grad)
+    del update_sq
+    clip = (Adafactor._rms(update) / group["clip_threshold"]).clamp_min_(1.0)
+    if guard_enabled:
+        step_ok &= all_finite(update, clip)
+    update.div_(clip)
+    if guard_enabled:
+        step_ok &= torch.isfinite(update).all()
     update.mul_(lr)
-
     if use_first_moment:
-        exp_avg = state["exp_avg"]
-        if is_finite is not None:
-            next_avg = exp_avg * group["beta1"] + update * (1 - group["beta1"])
-            exp_avg.copy_(torch.where(is_finite, next_avg, exp_avg))
-        else:
-            exp_avg.mul_(group["beta1"]).add_(update, alpha=(1 - group["beta1"]))
-        update = exp_avg
+        update = blend("exp_avg", update, group["beta1"])
 
-    if is_finite is not None:
-        # Compute candidate out-of-place and commit via torch.where so IEEE-754 `NaN * 0.0`
-        # never overwrites live float32 parameters on a step-1 non-finite gradient.
-        next_p_fp32 = p_data_fp32 - update
-        if group["weight_decay"] != 0:
-            next_p_fp32 = next_p_fp32 - p_data_fp32 * (group["weight_decay"] * lr)
-        if p.dtype == torch.bfloat16:
-            copy_stochastic_(p, next_p_fp32, mask=is_finite)
-        elif p.dtype == torch.float16:
-            p.copy_(torch.where(is_finite, next_p_fp32.to(torch.float16), p))
-        else:
-            p.copy_(torch.where(is_finite, next_p_fp32.to(dtype=p.dtype), p))
+    if use_branchless:
+        next_p = p_data_fp32 - update
+        if group["weight_decay"]:
+            next_p.sub_(p_data_fp32 * (group["weight_decay"] * lr))
     else:
-        if group["weight_decay"] != 0:
-            p_data_fp32.add_(p_data_fp32, alpha=(-group["weight_decay"] * lr))
+        next_p = p_data_fp32
+        if group["weight_decay"]:
+            next_p = next_p.add(next_p, alpha=-group["weight_decay"] * lr)
+        next_p = next_p - update
+    cast = next_p.to(p.dtype)
+    if guard_enabled:
+        step_ok &= all_finite(*candidates.values(), next_p)
+        if cast is not next_p:
+            step_ok &= torch.isfinite(cast).all()
+    if p.dtype == torch.bfloat16:
+        cast = _stochastic_candidate(next_p).to(p.dtype)
+        if guard_enabled:
+            step_ok &= torch.isfinite(cast).all()
 
-        p_data_fp32.add_(-update)
-
-        if p.dtype == torch.bfloat16:
-            copy_stochastic_(p, p_data_fp32)
-        elif p.dtype == torch.float16:
-            p.copy_(p_data_fp32)
+    if use_branchless:
+        record_device_failure(self, ~step_ok)
+        step_device.add_(step_ok)
+        old_rms = state["RMS"]
+        if isinstance(old_rms, torch.Tensor):
+            old_rms = old_rms.to(rms)
+        state["RMS"] = torch.where(step_ok, rms, old_rms)
+        for key, value in candidates.items():
+            state[key].copy_(torch.where(step_ok, value, state[key]))
+        p.copy_(torch.where(step_ok, cast, p))
+    elif guard_enabled and not bool(step_ok):
+        record_nonfinite_skip(self)
+    else:
+        state.pop("_h3_step_device", None)
+        state["step"] = step
+        state["RMS"] = rms
+        for key, value in candidates.items():
+            state[key].copy_(value)
+        p.copy_(cast)
 
 
 @torch.no_grad()
@@ -213,5 +284,11 @@ def adafactor_step(self, closure=None):
 
 
 def patch_adafactor_fused(optimizer: Adafactor):
-    optimizer.step_param = adafactor_step_param.__get__(optimizer)
-    optimizer.step = adafactor_step.__get__(optimizer)
+    from musubi_tuner.training.h3_dense_state import install_adafactor_state_restore
+
+    raw = getattr(optimizer, "optimizer", optimizer)
+    install_adafactor_state_restore(raw)
+    raw.step_param = adafactor_step_param.__get__(raw)
+    raw.step = adafactor_step.__get__(raw)
+    if optimizer is not raw:
+        optimizer.step_param = raw.step_param

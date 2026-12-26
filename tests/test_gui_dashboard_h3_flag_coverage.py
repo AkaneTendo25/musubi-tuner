@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from musubi_tuner.gui_dashboard.h3_fft_advanced import H3_FFT_ADVANCED_FLAGS, parse_h3_fft_advanced
+from musubi_tuner.gui_dashboard.h3_flag_registry import TRAINING_CLI_ONLY
 from musubi_tuner.minimax_h3_train import create_parser as dense_parser
 from musubi_tuner.minimax_h3_generate_video import create_parser as inference_parser
 from musubi_tuner.minimax_h3_cache_latents import create_parser as latent_parser
@@ -511,8 +512,8 @@ SHARED_VALUES = {
 @pytest.mark.parametrize(
     ("factory", "expected"),
     [
-        (create_parser, TRAIN_OPTIONS),
-        (dense_parser, TRAIN_OPTIONS | DENSE_ADDITIONS),
+        (create_parser, TRAIN_OPTIONS | TRAINING_CLI_ONLY),
+        (dense_parser, TRAIN_OPTIONS | TRAINING_CLI_ONLY | DENSE_ADDITIONS),
         (latent_parser, LATENT_OPTIONS),
         (text_parser, TEXT_OPTIONS),
         (inference_parser, INFERENCE_OPTIONS),
@@ -567,7 +568,11 @@ def test_training_routes():
         "validation_max_timestep",
         "max_validation_items",
     }
-    _assert_route(TRAIN, (adapter | set(SHARED_VALUES) | validation) - cache - dense_only - TECHNIQUE_FIELDS, config.training)
+    _assert_route(
+        TRAIN,
+        (adapter | set(SHARED_VALUES) | validation) - cache - dense_only - TECHNIQUE_FIELDS - TRAINING_CLI_ONLY,
+        config.training,
+    )
     _assert_route(TECHNIQUES, TECHNIQUE_FIELDS, config.training)
     dense = set(type(config.h3_full_finetune).model_fields) - {"model_type"}
     assert dense_only | {name for name in DENSE_ADDITIONS if name.startswith("h3_")} <= dense

@@ -5048,6 +5048,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError("--h3_quartet2_ffn supports BF16 full fine-tuning only, not LoRA")
         if getattr(args, "resume_as_new_shard", False) and not args.resume:
             raise ValueError("--resume_as_new_shard requires --resume")
+        if getattr(args, "resume_lr_policy", "exact") != "exact" and not (args.resume or getattr(args, "autoresume", False)):
+            raise ValueError("--resume_lr_policy other than exact requires --resume or --autoresume")
         self._validate_repair_args(args)
         self._validate_reamplify_args(args)
         self.dit_dtype = (
@@ -6011,6 +6013,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError(
                 "--h3_reusable_activation_offload requires --gradient_checkpointing and --gradient_checkpointing_cpu_offload"
             )
+        limit_mb = getattr(args, "h3_activation_offload_max_pinned_mb", None)
+        if limit_mb is not None:
+            if type(limit_mb) not in (int, float) or not math.isfinite(limit_mb * 1024 * 1024) or limit_mb < 2**-20:
+                raise ValueError("--h3_activation_offload_max_pinned_mb must be positive and represent at least one byte")
+            if not args.h3_reusable_activation_offload:
+                raise ValueError("--h3_activation_offload_max_pinned_mb requires --h3_reusable_activation_offload")
         growth_mib = getattr(args, "h3_activation_offload_growth_mib", 0)
         if type(growth_mib) is not int or growth_mib not in (0, 4, 8):
             raise ValueError("--h3_activation_offload_growth_mib must be 0, 4, or 8")
@@ -6173,6 +6181,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise RuntimeError("--h3_lora_fused_bf16 found no LoRA modules to fuse")
         return eligible, len(modules)
 
+    def _load_resume_state(self, accelerator, args, directory):
+        # LoRA resumes before on_train_start installs the fused step.
+        from musubi_tuner.training.h3_dense_state import install_adafactor_state_restore
+
+        for optimizer in getattr(accelerator, "_optimizers", ()):
+            install_adafactor_state_restore(optimizer)
+        return super()._load_resume_state(accelerator, args, directory)
+
     def on_train_start(self, args, accelerator, network, transformer, optimizer) -> None:
         super().on_train_start(args, accelerator, network, transformer, optimizer)
         if getattr(args, "block_swap_h2d_only", False):
@@ -6267,6 +6283,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         raw_optimizer = getattr(optimizer, "optimizer", optimizer)
         cls._patch_fused_optimizer(args, raw_optimizer)
         nan_guard_enabled = cls._resolve_h3_nan_guard_enabled(args)
+        from musubi_tuner.modules.adafactor_fused import record_nonfinite_skip, reset_step_nonfinite_state
+
+        reset_step_nonfinite_state(raw_optimizer)
         raw_optimizer._h3_nonfinite_grad_guard = nan_guard_enabled
         raw_optimizer._h3_nonfinite_grad_skips = 0
         raw_optimizer._h3_step_loss_finite = None
@@ -6275,16 +6294,21 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # diagnose_gradients.py replaces this proxy after hook installation.
         optimizer.step_param = raw_optimizer.step_param
 
-        def make_hook(parameter: torch.nn.Parameter, group_index: int):
+        def make_hook(parameter: torch.nn.Parameter, group_index: int, name: str | None):
             def grad_hook(_tensor: torch.Tensor) -> None:
                 if not accelerator.sync_gradients or not accelerator._h3_final_backward:
                     return
                 grad = parameter.grad
-                if nan_guard_enabled and grad is not None and not grad.is_cuda:
+                if (
+                    nan_guard_enabled
+                    and grad is not None
+                    and not grad.is_cuda
+                    and not getattr(raw_optimizer, "_h3_force_branchless_guard", False)
+                ):
                     loss_finite = getattr(raw_optimizer, "_h3_step_loss_finite", None)
                     loss_ok = True if not isinstance(loss_finite, torch.Tensor) else bool(loss_finite.all().item())
                     if not loss_ok or not bool(torch.isfinite(grad).all().item()):
-                        raw_optimizer._h3_nonfinite_grad_skips = int(getattr(raw_optimizer, "_h3_nonfinite_grad_skips", 0)) + 1
+                        record_nonfinite_skip(raw_optimizer, name)
                         parameter.grad = None
                         return
                 # Resume replaces group dictionaries. Resolve the live LR here.
@@ -6296,9 +6320,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             return grad_hook
 
         for group_index, param_group in enumerate(raw_optimizer.param_groups):
-            for parameter in param_group["params"]:
+            names = param_group.get("param_names") or ()
+            for index, parameter in enumerate(param_group["params"]):
                 if parameter.requires_grad:
-                    parameter.register_post_accumulate_grad_hook(make_hook(parameter, group_index))
+                    name = names[index] if index < len(names) else getattr(parameter, "_h3_name", None)
+                    parameter.register_post_accumulate_grad_hook(make_hook(parameter, group_index, name))
 
     def _can_defer_nan_guard(self, accelerator, loss: torch.Tensor):
         fused_opt = getattr(accelerator, "_h3_fused_optimizer", None)
@@ -6311,7 +6337,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
     def _clear_deferred_loss_guard(self) -> None:
         fused_opt = getattr(self, "_h3_deferred_loss_optimizer", None)
         if fused_opt is not None and hasattr(fused_opt, "_h3_step_loss_finite"):
+            from musubi_tuner.modules.adafactor_fused import reset_step_nonfinite_state
+
             fused_opt._h3_step_loss_finite = None
+            reset_step_nonfinite_state(fused_opt)
         self._h3_deferred_loss_finite = None
         self._h3_deferred_loss_optimizer = None
         self._h3_deferred_loss_sample = None
@@ -6962,7 +6991,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             set_int8_attention_mode(getattr(args, "h3_int8_attention", "off"))
         if args.h3_reusable_activation_offload:
             growth_mib = getattr(args, "h3_activation_offload_growth_mib", 0)
-            if growth_mib:
+            limit_mb = getattr(args, "h3_activation_offload_max_pinned_mb", None)
+            if limit_mb is not None:
+                transformer.enable_reusable_activation_offload(growth_mib=growth_mib, max_pinned_bytes=int(limit_mb * 1024 * 1024))
+            elif growth_mib:
                 transformer.enable_reusable_activation_offload(growth_mib=growth_mib)
             else:
                 transformer.enable_reusable_activation_offload()

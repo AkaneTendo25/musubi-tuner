@@ -95,6 +95,16 @@ SS_METADATA_MINIMUM_KEYS = [
     SS_METADATA_KEY_NETWORK_ARGS,
 ]
 
+# Required to interpret the weight layout even when optional tags are disabled.
+STRUCTURAL_METADATA_KEYS = ["ss_h3_adaln_layout"]
+
+
+def export_metadata(metadata, no_metadata):
+    if not no_metadata:
+        return dict(metadata)
+    return {key: metadata[key] for key in SS_METADATA_MINIMUM_KEYS + STRUCTURAL_METADATA_KEYS if key in metadata}
+
+
 # Reserved entry used by process_batch implementations when the optimization
 # loss contains a diagnostic or regularization term that should not affect the
 # reported moving average. It is consumed before metrics are sent to trackers.
@@ -602,7 +612,19 @@ class NetworkTrainer:
     def recover_global_step(state_dir: str) -> int:
         return recover_global_step(state_dir)
 
+    def _load_resume_state(self, accelerator, args, directory):
+        from musubi_tuner.training.resume_lr import load_with_lr_policy, log_resume_lrs
+
+        policy = getattr(args, "resume_lr_policy", "exact")
+        optimizer, scheduler = load_with_lr_policy(accelerator, directory, policy)
+        if optimizer is not None and accelerator.is_main_process:
+            log_resume_lrs(logger, "loaded", policy, optimizer, scheduler, getattr(self, "_resume_lr_labels", None))
+            self._pending_resume_lr_log = True
+
     def resume_from_local_or_hf_if_specified(self, accelerator: Accelerator, args: argparse.Namespace) -> int:
+        self._pending_resume_lr_log = False
+        if getattr(args, "resume_lr_policy", "exact") != "exact" and not args.resume:
+            raise ValueError("--resume_lr_policy other than exact requires --resume or a complete --autoresume state")
         new_shard = bool(getattr(args, "resume_as_new_shard", False))
         if new_shard and not args.resume:
             raise ValueError("--resume_as_new_shard requires --resume")
@@ -614,7 +636,7 @@ class NetworkTrainer:
         if not args.resume_from_huggingface:
             logger.info(f"resume training from local state: {args.resume}")
             validate_resume_state_dir(args.resume, accelerator.process_index, accelerator.num_processes)
-            accelerator.load_state(args.resume)
+            self._load_resume_state(accelerator, args, args.resume)
             self._resume_rng_state = capture_training_rng_state()
             self._resume_state_dir = args.resume
             saved_step = recover_global_step(args.resume, strict=True)
@@ -664,7 +686,7 @@ class NetworkTrainer:
             )
         dirname = os.path.dirname(results[0])
         validate_resume_state_dir(dirname, accelerator.process_index, accelerator.num_processes)
-        accelerator.load_state(dirname)
+        self._load_resume_state(accelerator, args, dirname)
         self._resume_rng_state = capture_training_rng_state()
         self._resume_state_dir = dirname
 
@@ -1408,11 +1430,31 @@ class NetworkTrainer:
         skip: bool,
     ) -> tuple | None:
         """Return max-norm statistics only when regularization actually ran."""
+        if accelerator.sync_gradients and not skip:
+            optimizer.step()
+        fused = getattr(accelerator, "_h3_fused_optimizer", None)
+        if accelerator.sync_gradients and getattr(fused, "_h3_nonfinite_grad_guard", False):
+            from musubi_tuner.modules.adafactor_fused import check_step_nonfinite_failure, reset_step_nonfinite_state
+
+            failed, count, names = check_step_nonfinite_failure(fused)
+            try:
+                # A deferred loss failure takes precedence over its resulting skips.
+                self._flush_deferred_step_guards()
+                if failed:
+                    detail = f" ({', '.join(names)})" if names else ""
+                    raise RuntimeError(
+                        f"Fused optimizer step aborted after a non-finite parameter update. "
+                        f"Skipped {count} parameter(s){detail}. Earlier updates may have run. "
+                        "Resume from the last intact checkpoint."
+                    )
+            except (FloatingPointError, RuntimeError):
+                optimizer.zero_grad(set_to_none=True)
+                raise
+            finally:
+                reset_step_nonfinite_state(fused)
         if skip:
             optimizer.zero_grad(set_to_none=True)
             return None
-        if accelerator.sync_gradients:
-            optimizer.step()
         # AcceleratedScheduler handles accumulation bookkeeping and overflow skips.
         lr_scheduler.step()
         if not accelerator.sync_gradients:
@@ -1421,6 +1463,18 @@ class NetworkTrainer:
         if accelerator.optimizer_step_was_skipped:
             self.skipped_optimizer_steps += 1
             return None
+        if getattr(self, "_pending_resume_lr_log", False):
+            from musubi_tuner.training.resume_lr import log_resume_lrs
+
+            log_resume_lrs(
+                logger,
+                "first_step",
+                getattr(args, "resume_lr_policy", "exact"),
+                optimizer,
+                lr_scheduler,
+                getattr(self, "_resume_lr_labels", None),
+            )
+            self._pending_resume_lr_log = False
         if sds_optimizer_step is not None:
             sds_optimizer_step(optimizer)
         norm_stats = None
@@ -1679,6 +1733,7 @@ class NetworkTrainer:
             dit_dtype,
             dit_weight_dtype,
         )
+        self._resume_lr_labels = lr_descriptions
         initial_global_step = self._register_hooks_and_resume(args, accelerator, network)
         self._run_training_loop(
             args,
@@ -2288,12 +2343,6 @@ class NetworkTrainer:
 
         metadata = {k: str(v) for k, v in metadata.items()}
 
-        # make minimum metadata for filtering
-        minimum_metadata = {}
-        for key in SS_METADATA_MINIMUM_KEYS:
-            if key in metadata:
-                minimum_metadata[key] = metadata[key]
-
         if accelerator.is_main_process:
             init_kwargs = {}
             if args.wandb_run_name:
@@ -2398,7 +2447,7 @@ class NetworkTrainer:
             metadata["ss_steps"] = str(steps)
             metadata["ss_epoch"] = str(epoch_no)
 
-            metadata_to_save = dict(minimum_metadata if args.no_metadata else metadata)
+            metadata_to_save = export_metadata(metadata, args.no_metadata)
             sds_export_metadata = getattr(unwrapped_nw, "sds_export_metadata", None)
             if callable(sds_export_metadata) and getattr(unwrapped_nw, "sds_enabled", False):
                 metadata_to_save.update(sds_export_metadata())

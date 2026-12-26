@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -62,12 +62,13 @@ def _pinned_capacity(numel: int, required: int, element_size: int = 1, growth_mi
     return min(geometric, rounded_elements)
 
 
-@dataclass
+@dataclass(eq=False)
 class _PinnedBuffer:
     storage: torch.Tensor
     owner: weakref.ReferenceType[_OffloadedTensor] | None = None
     last_read: torch.cuda.Event | None = None
     reserved: bool = False
+    last_used_seq: int = 0
 
 
 @dataclass
@@ -93,7 +94,24 @@ class _OffloadedTensor:
 class ReusableActivationOffloader:
     """Reuse pinned checkpoint-input buffers and prefetch reverse-order inputs."""
 
-    def __init__(self, offload_dtype: str = "none", growth_mib: int = 0) -> None:
+    def __init__(
+        self,
+        offload_dtype: str = "none",
+        growth_mib: int = 0,
+        max_pinned_bytes: int | None = None,
+        over_budget_policy: str = "pageable",
+    ) -> None:
+        if max_pinned_bytes is not None and (type(max_pinned_bytes) is not int or max_pinned_bytes <= 0):
+            raise ValueError("max_pinned_bytes must be a positive integer")
+        if over_budget_policy not in ("pageable", "error"):
+            raise ValueError("over_budget_policy must be 'pageable' or 'error'")
+        self._max_pinned_bytes = max_pinned_bytes
+        self._over_budget_policy = over_budget_policy
+        self._use_seq = 0
+        self._current_pinned_bytes = 0
+        self.peak_pinned_bytes = 0
+        self.evictions = 0
+        self.oversized_fallbacks = 0
         if type(growth_mib) is not int or growth_mib not in OFFLOAD_GROWTH_MIB:
             raise ValueError(f"unsupported activation offload growth {growth_mib!r}; expected one of {OFFLOAD_GROWTH_MIB}")
         if not torch.cuda.is_available():
@@ -135,10 +153,94 @@ class ReusableActivationOffloader:
             raise ValueError(f"unsupported activation offload dtype {offload_dtype!r}; expected one of {OFFLOAD_DTYPES}")
         if offload_dtype != "none" and not hasattr(torch, "float8_e4m3fn"):
             raise RuntimeError("fp8 checkpoint-activation offload requires a PyTorch build with torch.float8_e4m3fn")
-        self._offload_dtype = offload_dtype
-        # Buffers are keyed by their storage layout, so a switch never reuses a
-        # pinned block sized for the other representation.
-        self._pool.clear()
+        with self._lock:
+            self._offload_dtype = offload_dtype
+            self._pool.clear()
+            self._current_pinned_bytes = 0
+
+    @staticmethod
+    def _read_complete(slot: _PinnedBuffer) -> bool:
+        if slot.last_read is None:
+            return True
+        query = getattr(slot.last_read, "query", None)
+        return query is not None and query()
+
+    def _evict_idle(self, current: _PinnedBuffer | None, target: int) -> None:
+        candidates = sorted(
+            (slot.last_used_seq, key, slot)
+            for key, slots in self._pool.items()
+            for slot in slots
+            if slot is not current and not slot.reserved and (slot.owner is None or slot.owner() is None)
+        )
+        for _, key, slot in candidates:
+            if not self._read_complete(slot):
+                continue
+            slots = self._pool[key]
+            slots.remove(slot)
+            if not slots:
+                del self._pool[key]
+            self._current_pinned_bytes -= slot.storage.nbytes
+            self.evictions += 1
+            if self._current_pinned_bytes <= target:
+                break
+
+    def _acquire(self, key, numel, required, dtype, element_size) -> _PinnedBuffer:
+        with self._lock:
+            slot = next(
+                (
+                    s
+                    for s in self._pool.get(key, ())
+                    if not s.reserved
+                    and (s.owner is None or s.owner() is None)
+                    and (s.storage.numel() >= required or self._read_complete(s))
+                ),
+                None,
+            )
+            if slot is None or slot.storage.numel() < required:
+                capacity = _pinned_capacity(numel, required, element_size, self._growth_mib)
+                requested = capacity * element_size
+                delta = requested - (slot.storage.nbytes if slot is not None else 0)
+                limit = self._max_pinned_bytes
+                if limit is not None and self._current_pinned_bytes + delta > limit:
+                    if requested <= limit:
+                        evictable = sum(
+                            s.storage.nbytes
+                            for slots in self._pool.values()
+                            for s in slots
+                            if s is not slot
+                            and not s.reserved
+                            and (s.owner is None or s.owner() is None)
+                            and self._read_complete(s)
+                        )
+                        if self._current_pinned_bytes + delta - evictable <= limit:
+                            self._evict_idle(slot, limit - delta)
+                    if self._current_pinned_bytes + delta > limit:
+                        if self._over_budget_policy == "error":
+                            raise RuntimeError(
+                                f"Activation offload requested {requested} bytes, "
+                                f"current_pinned_bytes={self._current_pinned_bytes}, max_pinned_bytes={limit}"
+                            )
+                        storage = torch.empty(required, dtype=dtype, device="cpu", pin_memory=False)
+                        self.oversized_fallbacks += 1
+                        return _PinnedBuffer(storage, reserved=True)
+                if slot is not None and limit is not None:
+                    # Release the old capacity before asking the allocator for its replacement.
+                    previous = slot.storage.nbytes
+                    slot.storage = torch.empty(0, dtype=dtype, device="cpu")
+                    self._current_pinned_bytes -= previous
+                    delta = requested
+                storage = torch.empty(capacity, dtype=dtype, device="cpu", pin_memory=True)
+                if slot is None:
+                    slot = _PinnedBuffer(storage)
+                    self._pool.setdefault(key, []).append(slot)
+                else:
+                    slot.storage = storage
+                self._current_pinned_bytes += delta
+                self.peak_pinned_bytes = max(self.peak_pinned_bytes, self._current_pinned_bytes)
+            self._use_seq += 1
+            slot.last_used_seq = self._use_seq
+            slot.reserved = True
+            return slot
 
     def _should_compress(self, tensor: torch.Tensor) -> bool:
         if self._offload_dtype != "fp8_e4m3":
@@ -192,20 +294,8 @@ class ReusableActivationOffloader:
             else:
                 required = tensor.numel()
                 storage_dtype = tensor.dtype
-            lock = getattr(self, "_lock", None)
-            with lock if lock is not None else nullcontext():
-                slots = self._pool.setdefault(key, [])
-                slot = next((s for s in slots if not s.reserved and (s.owner is None or s.owner() is None)), None)
-                if slot is None:
-                    slot = _PinnedBuffer(torch.empty(0, dtype=storage_dtype, device="cpu"), reserved=True)
-                    slots.append(slot)
-                else:
-                    slot.reserved = True
+            slot = self._acquire(key, tensor.numel(), required, storage_dtype, 1 if compressed else tensor.element_size())
             try:
-                if slot.storage.numel() < required:
-                    element_size = 1 if compressed else tensor.element_size()
-                    capacity = _pinned_capacity(tensor.numel(), required, element_size, self._growth_mib)
-                    slot.storage = torch.empty(capacity, dtype=storage_dtype, device="cpu", pin_memory=True)
                 storage = slot.storage
                 cpu = storage[:required] if compressed else storage[:required].view(tensor.shape)
                 compute_stream = torch.cuda.current_stream(tensor.device)
@@ -247,11 +337,11 @@ class ReusableActivationOffloader:
                     invocation=invocation,
                     slot=slot,
                 )
-                with lock if lock is not None else nullcontext():
+                with self._lock:
                     slot.owner = weakref.ref(handle)
                     slot.reserved = False
             except BaseException:
-                with lock if lock is not None else nullcontext():
+                with self._lock:
                     slot.reserved = False
                 raise
             self._handles[(invocation, block_index, current_ordinal)] = handle
@@ -350,4 +440,17 @@ class ReusableActivationOffloader:
 
     @property
     def pooled_bytes(self) -> int:
-        return sum(slot.storage.nbytes for slots in self._pool.values() for slot in slots)
+        return self._current_pinned_bytes
+
+    @property
+    def current_pinned_bytes(self) -> int:
+        return self._current_pinned_bytes
+
+    def pool_stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "current_pinned_bytes": self._current_pinned_bytes,
+                "peak_pinned_bytes": self.peak_pinned_bytes,
+                "evictions": self.evictions,
+                "oversized_fallbacks": self.oversized_fallbacks,
+            }

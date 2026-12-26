@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import struct
 from collections import Counter
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -112,7 +113,9 @@ def _index_shards(index_path: Path, root: Path) -> tuple[Path, ...]:
     return tuple(shards)
 
 
-def _resolve_layout(source: Path) -> tuple[Path, tuple[Path, ...], tuple[tuple[Path, str], ...]]:
+def _resolve_layout(
+    source: Path, *, include_standalone: bool = True
+) -> tuple[Path, tuple[Path, ...], tuple[tuple[Path, str], ...]]:
     source = Path(source)
     if source.is_file() and source.suffix == ".safetensors":
         source = source.resolve()
@@ -121,7 +124,10 @@ def _resolve_layout(source: Path) -> tuple[Path, tuple[Path, ...], tuple[tuple[P
         root, index_paths = source.parent, (source,)
     elif source.is_dir():
         root = source
-        index_paths = tuple(sorted(root.rglob("*.safetensors.index.json")))
+        search = root.rglob if include_standalone else root.glob
+        index_paths = tuple(sorted(search("*.safetensors.index.json")))
+        if not include_standalone and len(index_paths) > 1:
+            raise CheckpointInspectionError("multiple transformer indexes found")
     else:
         raise FileNotFoundError(source)
 
@@ -138,7 +144,9 @@ def _resolve_layout(source: Path) -> tuple[Path, tuple[Path, ...], tuple[tuple[P
             shard_components[shard] = component
 
     # Include standalone safetensors components as well as indexed shards.
-    for shard in sorted(root.rglob("*.safetensors")):
+    search = root.rglob if include_standalone else root.glob
+    standalone = search("*.safetensors") if include_standalone or not index_paths else ()
+    for shard in sorted(standalone):
         shard_components.setdefault(shard.resolve(), _component_name(shard.parent, root))
 
     if not shard_components:
@@ -148,6 +156,30 @@ def _resolve_layout(source: Path) -> tuple[Path, tuple[Path, ...], tuple[tuple[P
         raise CheckpointInspectionError(f"weight index references missing shard(s): {', '.join(missing)}")
     shards = tuple(sorted(shard_components.items(), key=lambda item: _relative_name(item[0], root)))
     return root, index_paths, shards
+
+
+def transformer_shards(source: Path) -> tuple[Path, ...]:
+    """An index defines the transformer, excluding unrelated weights beside it."""
+    paths = tuple(path for path, _ in _resolve_layout(source, include_standalone=False)[2])
+    if any(path.suffix != ".safetensors" for path in paths):
+        raise CheckpointInspectionError("transformer index must reference safetensors shards")
+    return paths
+
+
+@contextmanager
+def open_transformer_tensors(source: Path):
+    """Route each tensor to its shard for readers that need random access."""
+    from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen
+
+    with ExitStack() as stack:
+        readers = {}
+        for path in transformer_shards(source):
+            reader = stack.enter_context(MemoryEfficientSafeOpen(str(path)))
+            for key in reader.keys():
+                if key in readers:
+                    raise CheckpointInspectionError(f"duplicate tensor key across transformer shards: {key}")
+                readers[key] = reader
+        yield readers
 
 
 def inspect_checkpoint(source: Path) -> CheckpointInventory:

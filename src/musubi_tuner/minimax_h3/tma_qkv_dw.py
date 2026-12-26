@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import types
 
 import torch
@@ -72,31 +73,81 @@ def preflight_bf16_tma_dw(device: torch.device) -> None:
             raise RuntimeError("H3 BF16 TMA dW requires compatible Triton TensorDescriptor.from_tensor support") from exc
 
 
+_TELEMETRY_LOCK = threading.Lock()
+_HITS = {"compute_weight_grad": 0, "mxfp8_attention": 0}
+_FALLBACKS: dict[str, dict[str, int]] = {source: {} for source in _HITS}
+
+
+def record_tma_dw_hit(source: str) -> None:
+    with _TELEMETRY_LOCK:
+        _HITS[source] += 1
+
+
+def record_tma_dw_fallback(reason: str, source: str) -> None:
+    with _TELEMETRY_LOCK:
+        counts = _FALLBACKS[source]
+        counts[reason] = counts.get(reason, 0) + 1
+
+
+def tma_dw_telemetry(*, reset: bool = False) -> dict[str, object]:
+    """Return process-wide and per-source dispatch counts before any reset."""
+    with _TELEMETRY_LOCK:
+        hits = _HITS.copy()
+        fallbacks = {source: counts.copy() for source, counts in _FALLBACKS.items()}
+        if reset:
+            for source in _HITS:
+                _HITS[source] = 0
+                _FALLBACKS[source].clear()
+    totals = {}
+    by_source = {}
+    for source, counts in fallbacks.items():
+        by_source[source] = {
+            "tma_hits": hits[source],
+            "fallbacks": sum(counts.values()),
+            "fallback_reasons": counts,
+        }
+        for reason, count in counts.items():
+            totals[reason] = totals.get(reason, 0) + count
+    return {"tma_hits": sum(hits.values()), "fallbacks": sum(totals.values()), "fallback_reasons": totals, "by_source": by_source}
+
+
+def _tma_dw_rejection_reason(
+    dy: torch.Tensor, x: torch.Tensor, *, min_tokens: int = MIN_TMA_DW_TOKENS, require_contiguous: bool = True
+) -> str | None:
+    if dy.ndim != 2 or x.ndim != 2:
+        return "not_2d"
+    if dy.size(0) != x.size(0):
+        return "token_mismatch"
+    if dy.dtype != torch.bfloat16 or x.dtype != torch.bfloat16:
+        return "not_bf16"
+    if dy.size(0) < min_tokens:
+        return "below_min_tokens"
+    if dy.size(1) < BLOCK_M:
+        return "small_output_dim"
+    if x.size(1) < BLOCK_N:
+        return "small_input_dim"
+    if dy.size(1) & 15:
+        return "unaligned_output_dim"
+    if x.size(1) & 15:
+        return "unaligned_input_dim"
+    if not dy.is_cuda or not x.is_cuda:
+        return "not_cuda"
+    if dy.device != x.device:
+        return "device_mismatch"
+    if triton is None or TensorDescriptor is None or _weight_grad is None:
+        return "no_triton"
+    if require_contiguous:
+        if not dy.is_contiguous() or not x.is_contiguous():
+            return "not_contiguous"
+        if dy.data_ptr() & 15 or x.data_ptr() & 15:
+            return "unaligned_ptr"
+    if not _is_sm120(dy.device):
+        return "not_sm120"
+    return None
+
+
 def tma_dw_eligible(dy: torch.Tensor, x: torch.Tensor, *, min_tokens: int = MIN_TMA_DW_TOKENS) -> bool:
-    """Return True when ``dy.T @ x`` should dispatch to the SM120 BF16 TMA dW kernel."""
-    if (
-        TensorDescriptor is None
-        or _weight_grad is None
-        or not dy.is_cuda
-        or not x.is_cuda
-        or dy.device != x.device
-        or dy.dtype != torch.bfloat16
-        or x.dtype != torch.bfloat16
-        or dy.ndim != 2
-        or x.ndim != 2
-        or dy.shape[0] != x.shape[0]
-        or dy.shape[0] < min_tokens
-        or dy.shape[1] < BLOCK_M
-        or x.shape[1] < BLOCK_N
-        or (dy.shape[1] & 15) != 0
-        or (x.shape[1] & 15) != 0
-        or not dy.is_contiguous()
-        or not x.is_contiguous()
-        or (dy.data_ptr() & 15) != 0
-        or (x.data_ptr() & 15) != 0
-    ):
-        return False
-    return _is_sm120(dy.device)
+    return _tma_dw_rejection_reason(dy, x, min_tokens=min_tokens) is None
 
 
 def weight_grad(dy: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -129,28 +180,16 @@ def weight_grad(dy: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
 
 def compute_weight_grad(dy: torch.Tensor, x: torch.Tensor, *, min_tokens: int = MIN_TMA_DW_TOKENS) -> torch.Tensor:
     """Compute ``dy.T @ x`` using SM120 BF16 TMA when eligible, otherwise cuBLAS ``matmul``."""
-    if (
-        TensorDescriptor is not None
-        and _weight_grad is not None
-        and dy.is_cuda
-        and x.is_cuda
-        and dy.device == x.device
-        and dy.dtype == torch.bfloat16
-        and x.dtype == torch.bfloat16
-        and dy.ndim == 2
-        and x.ndim == 2
-        and dy.shape[0] == x.shape[0]
-        and dy.shape[0] >= min_tokens
-        and dy.shape[1] >= BLOCK_M
-        and x.shape[1] >= BLOCK_N
-        and (dy.shape[1] & 15) == 0
-        and (x.shape[1] & 15) == 0
-        and _is_sm120(dy.device)
-    ):
+    reason = _tma_dw_rejection_reason(dy, x, min_tokens=min_tokens, require_contiguous=False)
+    if reason is None:
         dy_c = dy.resolve_neg().contiguous()
         x_c = x.resolve_neg().contiguous()
         if (dy_c.data_ptr() & 15) == 0 and (x_c.data_ptr() & 15) == 0:
-            return weight_grad(dy_c, x_c)
+            result = weight_grad(dy_c, x_c)
+            record_tma_dw_hit("compute_weight_grad")
+            return result
+        reason = "unaligned_ptr"
+    record_tma_dw_fallback(reason, "compute_weight_grad")
     return torch.matmul(dy.t(), x)
 
 

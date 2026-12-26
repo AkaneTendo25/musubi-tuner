@@ -11,7 +11,7 @@ from torch.nn import functional as F
 
 from musubi_tuner.modules import convrot_int8_kernels
 from musubi_tuner.modules.convrot_int8_native import transpose_int8_contiguous_or_fallback
-from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen
+from musubi_tuner.minimax_h3.weights import open_transformer_tensors
 
 logger = logging.getLogger(__name__)
 
@@ -233,12 +233,12 @@ def load_comfy_int8_convrot_state_dict(
 ) -> tuple[dict[str, torch.Tensor], int]:
     state_dict: dict[str, torch.Tensor] = {}
     marker_config: dict[str, dict] = {}
-    with MemoryEfficientSafeOpen(str(checkpoint_path)) as handle:
-        keys = list(handle.keys())
+    with open_transformer_tensors(checkpoint_path) as readers:
+        keys = list(readers)
         for key in keys:
             if key.endswith(".comfy_quant"):
                 base = key[: -len(".comfy_quant")]
-                config = parse_comfy_quant_marker(handle.get_tensor(key))
+                config = parse_comfy_quant_marker(readers[key].get_tensor(key))
                 if config.get("format") != "int8_tensorwise" or config.get("convrot") is not True:
                     raise ValueError(f"{key} is not an INT8 ConvRot marker")
                 group_size = int(config.get("convrot_groupsize", 0))
@@ -248,7 +248,7 @@ def load_comfy_int8_convrot_state_dict(
 
         scale_bases = {key[: -len(".weight_scale")] for key in keys if key.endswith(".weight_scale")}
         weight_bases = {
-            key[: -len(".weight")] for key in keys if key.endswith(".weight") and handle.tensor_dtype(key) is torch.int8
+            key[: -len(".weight")] for key in keys if key.endswith(".weight") and readers[key].tensor_dtype(key) is torch.int8
         }
         if not marker_config or set(marker_config) != scale_bases or set(marker_config) != weight_bases:
             raise ValueError(
@@ -259,7 +259,7 @@ def load_comfy_int8_convrot_state_dict(
         for key in keys:
             if key.endswith(".comfy_quant"):
                 continue
-            value = handle.get_tensor(key)
+            value = readers[key].get_tensor(key)
             if key.endswith(".weight_scale"):
                 base = key[: -len(".weight_scale")]
                 scale = value.float().reshape(-1, 1)

@@ -175,13 +175,13 @@ DEFAULT_TABLE_POINTS = 4097
 
 def read_time_embedder(checkpoint_path, *, embedder_factory) -> torch.nn.Module:
     """Rebuild the timestep embedder from a checkpoint, using its own dimensions."""
-    from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen
+    from musubi_tuner.minimax_h3.weights import open_transformer_tensors
 
-    with MemoryEfficientSafeOpen(str(checkpoint_path)) as source:
-        keys = [key for key in source.keys() if key.startswith(TIME_EMBEDDER_PREFIX)]
+    with open_transformer_tensors(checkpoint_path) as readers:
+        keys = [key for key in readers if key.startswith(TIME_EMBEDDER_PREFIX)]
         if not keys:
             raise ValueError("checkpoint has no time_embedder; it is already pruned")
-        state = {key[len(TIME_EMBEDDER_PREFIX) :]: source.get_tensor(key).to(torch.float32) for key in keys}
+        state = {key[len(TIME_EMBEDDER_PREFIX) :]: readers[key].get_tensor(key).to(torch.float32) for key in keys}
     hidden_dim, freq_dim = state["proj_in.weight"].shape
     embedder = embedder_factory(freq_dim, hidden_dim, state["proj_out.weight"].shape[0])
     embedder.load_state_dict(state)
