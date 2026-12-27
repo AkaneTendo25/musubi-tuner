@@ -100,6 +100,7 @@ from musubi_tuner.minimax_h3.attn_vid_iso import (
     H3AttnVidIsoConfig,
     parse_attn_vid_iso_weights,
 )
+from musubi_tuner.minimax_h3 import sample_vae_worker as sample_vae
 from musubi_tuner.minimax_h3.component_loader import load_audio_vae_decoder, load_video_vae_decoder
 from musubi_tuner.minimax_h3.crepa import H3CREPA, H3CREPAConfig, parse_crepa_config
 from musubi_tuner.minimax_h3.dataset import _modality_for_path, create_h3_dataset_group
@@ -109,7 +110,6 @@ from musubi_tuner.minimax_h3.one_frame import (
     parse_one_frame_options,
     route_keeps_dit_rows,
     route_presents_qwen_images,
-    target_slot_output_paths,
     validate_reference_route,
     validate_target_noise_coupling,
 )
@@ -123,7 +123,6 @@ from musubi_tuner.minimax_h3.inference import (
     encode_keyframe_images,
     encode_reference_media,
     prepare_keyframe_image,
-    save_av_mp4,
 )
 from musubi_tuner.minimax_h3.masking import (
     CONDITIONING_MASK_BATCH_KEY as H3_CONDITIONING_MASK_KEY,
@@ -6081,12 +6080,15 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 raise ValueError(
                     "--h3_reference_route other than dual requires --one_frame or --h3_training_mode ref2va/ref2va_omni"
                 )
+        sample_vae.validate_sample_worker(args)
         if args.sample_prompts:
             required = {
                 "--text_encoder": args.text_encoder,
                 "--vae": args.vae,
                 "--audio_vae": args.audio_vae,
             }
+            if getattr(args, "h3_sample_vae_queue_dir", None) and args.h3_training_mode == "fl2va":
+                required = {"--text_encoder": args.text_encoder}
             missing = [name for name, value in required.items() if value is None]
             if missing:
                 raise ValueError("MiniMax H3 sampling during training requires " + ", ".join(missing))
@@ -6102,10 +6104,18 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             )
 
     def train(self, args):
+        self._sample_worker = None
+        completed = False
         try:
-            return super().train(args)
+            result = super().train(args)
+            completed = True
+            return result
         finally:
-            self._finalize_h3_profiler()
+            try:
+                if self._sample_worker is not None:
+                    self._sample_worker.close(drain=completed)
+            finally:
+                self._finalize_h3_profiler()
 
     def _finalize_h3_profiler(self) -> None:
         profiler, self._h3_profiler = self._h3_profiler, None
@@ -7558,6 +7568,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         return [] if self._crepa is None else list(self._crepa.projector.parameters())
 
     def process_sample_prompts(self, args: argparse.Namespace, accelerator: Accelerator, sample_prompts: str):
+        sample_vae.validate_sample_worker(args, accelerator.device, num_processes=accelerator.num_processes)
         prompts = load_prompts(sample_prompts)
         logger.info("Encoding %d MiniMax H3 sampling prompt(s)", len(prompts))
         encoder = create_conditioning_encoder(
@@ -7668,7 +7679,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         all_images = (
             [] if args.h3_training_mode in ("ref2va", "ref2va_omni") else [image for images in prepared_images for image in images]
         )
-        encoded = iter(encode_keyframe_images(Path(args.vae), all_images, accelerator.device))
+        if all_images and not args.vae:
+            raise ValueError("Sampling with keyframes requires --vae to encode input images")
+        encoded = iter(encode_keyframe_images(Path(args.vae), all_images, accelerator.device) if all_images else ())
         for prompt, images in zip(prompts, prepared_images):
             if args.h3_training_mode in ("ref2va", "ref2va_omni"):
                 # Ref2VA conditions retain their own geometry, so encode them
@@ -7764,7 +7777,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             }
         }
         video_latents = video_latents.cpu()
-        audio_latents = audio_latents.cpu()
+        audio_latents = audio_latents.cpu() if audio_latents is not None else None
+        if isinstance(decoder_bundle, sample_vae.SampleVAEWorker):
+            self._last_sample_metrics = sample_metrics
+            return (video_latents, audio_latents), height, width, frame_count, sample_steps, seed
 
         keep_resident = getattr(self, "_h3_sample_keep_dit_resident", False)
         block_swap_suspended = bool(self.blocks_to_swap)
@@ -7781,33 +7797,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         decode_started = time.perf_counter()
 
         def decode_media():
-            if frame_count == 1:
-                # The two-latent audio stream is only the model's structural
-                # placeholder in image mode. Decoding it wastes memory and can
-                # shorten the decoded video through AV duration alignment.
-                try:
-                    decoder_bundle.video_decoder.to(device).eval()
-                    slots = sample_parameter.get("one_frame_target_indices")
-                    if slots is None:
-                        video = decoder_bundle.video_decoder.decode(video_latents.to(device)).cpu()
-                    else:
-                        video = torch.cat(
-                            [
-                                decoder_bundle.video_decoder.decode(video_latents[:, :, index : index + 1].to(device)).cpu()
-                                for index in range(len(slots))
-                            ],
-                            dim=2,
-                        )
-                finally:
-                    decoder_bundle.video_decoder.to("cpu")
-                    clean_memory_on_device(device)
-                return SimpleNamespace(video=video, audio=None)
-            return decode_latents_sequentially(
-                decoder_bundle.video_decoder,
-                decoder_bundle.audio_decoder,
+            return sample_vae.decode_sample(
+                decoder_bundle,
                 video_latents,
                 audio_latents,
                 device,
+                frame_count,
+                sample_parameter.get("one_frame_target_indices"),
+                decode_latents_sequentially,
             )
 
         try:
@@ -7828,13 +7825,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 evacuated = True
                 clean_memory_on_device(device)
                 media = decode_media()
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-            sample_metrics["sequential_av_decode"] = {
-                "seconds": time.perf_counter() - decode_started,
-                "peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else None,
-                "peak_reserved_gib": torch.cuda.max_memory_reserved(device) / 2**30 if device.type == "cuda" else None,
-            }
+            sample_metrics["sequential_av_decode"] = sample_vae.decode_metrics(device, decode_started)
             self._last_sample_metrics = sample_metrics
             logger.info("MiniMax H3 training sample metrics: %s", sample_metrics)
         finally:
@@ -7895,59 +7886,34 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         prefix = "" if args.output_name is None else args.output_name + "_"
         suffix = ".png" if frame_count == 1 else ".mp4"
         output = Path(save_dir) / f"{prefix}{checkpoint}_{prompt_index:02d}_{timestamp}_{seed}{suffix}"
+        metadata = {
+            "training_step": steps,
+            "epoch": epoch,
+            "prompt": sample_parameter.get("prompt", ""),
+            "seed": seed,
+            "height": height,
+            "width": width,
+            "sigma_points": sample_steps,
+            "model_evaluations": sample_steps - 1,
+            "reference_route": sample_parameter.get("reference_route", "dual"),
+            "learned_context_composition": sample_parameter.get("learned_context_composition"),
+            "learned_context_tokens": sample_parameter.get("learned_context_tokens"),
+            "metrics": self._last_sample_metrics,
+        }
         if frame_count == 1:
-            slots = sample_parameter.get("one_frame_target_indices")
-            outputs = target_slot_output_paths(output, slots) if slots is not None else (output,)
-            for index, image_output in enumerate(outputs):
-                pixels = (media.video[0, :, index].permute(1, 2, 0).clamp(0, 1).numpy() * 255.0).round().astype("uint8")
-                Image.fromarray(pixels).save(image_output)
-                image_output.with_suffix(".json").write_text(
-                    json.dumps(
-                        {
-                            "training_step": steps,
-                            "epoch": epoch,
-                            "prompt": sample_parameter.get("prompt", ""),
-                            "seed": seed,
-                            "height": height,
-                            "width": width,
-                            "target_index": slots[index] if slots is not None else sample_parameter.get("one_frame_target_index"),
-                            "target_indices": slots,
-                            "control_indices": sample_parameter.get("one_frame_control_indices"),
-                            "reference_route": sample_parameter.get("reference_route", "dual"),
-                            "target_noise_coupling": sample_parameter.get("target_noise_coupling", "independent"),
-                            "sigma_points": sample_steps,
-                            "model_evaluations": sample_steps - 1,
-                            "learned_context_composition": sample_parameter.get("learned_context_composition"),
-                            "learned_context_tokens": sample_parameter.get("learned_context_tokens"),
-                            "metrics": self._last_sample_metrics,
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-                logger.info("Saved MiniMax H3 image sample to %s", image_output)
+            metadata.update(
+                target_index=sample_parameter.get("one_frame_target_index"),
+                target_indices=sample_parameter.get("one_frame_target_indices"),
+                control_indices=sample_parameter.get("one_frame_control_indices"),
+                target_noise_coupling=sample_parameter.get("target_noise_coupling", "independent"),
+            )
+        else:
+            metadata.update(frames=frame_count, keyframe_anchors=list(sample_parameter.get(_SAMPLE_KEYFRAME_ANCHORS, ())))
+        if isinstance(vae, sample_vae.SampleVAEWorker):
+            vae.submit(output, *media, metadata)
             return
-        save_av_mp4(
-            media,
-            output,
-            {
-                "training_step": steps,
-                "epoch": epoch,
-                "prompt": sample_parameter.get("prompt", ""),
-                "seed": seed,
-                "height": height,
-                "width": width,
-                "frames": frame_count,
-                "sigma_points": sample_steps,
-                "model_evaluations": sample_steps - 1,
-                "keyframe_anchors": list(sample_parameter.get(_SAMPLE_KEYFRAME_ANCHORS, ())),
-                "reference_route": sample_parameter.get("reference_route", "dual"),
-                "learned_context_composition": sample_parameter.get("learned_context_composition"),
-                "learned_context_tokens": sample_parameter.get("learned_context_tokens"),
-                "metrics": self._last_sample_metrics,
-            },
-        )
-        logger.info("Saved MiniMax H3 AV sample to %s", output)
+        sample_vae.save_sample(media, output, metadata)
+        logger.info("Saved MiniMax H3 sample to %s", output)
 
     def do_inference(self, *args, **kwargs):
         del args, kwargs
@@ -7955,6 +7921,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
     def load_vae(self, args: argparse.Namespace, vae_dtype: torch.dtype, vae_path: str):
         del vae_dtype, vae_path
+        if getattr(args, "h3_async_sample_vae_device", None) or getattr(args, "h3_sample_vae_queue_dir", None):
+            self._sample_worker = sample_vae.SampleVAEWorker(args)
+            return self._sample_worker
         logger.info("Loading MiniMax H3 video/audio decoders on CPU for sampling")
         return _H3DecoderBundle(
             load_video_vae_decoder(Path(args.vae), "cpu"),

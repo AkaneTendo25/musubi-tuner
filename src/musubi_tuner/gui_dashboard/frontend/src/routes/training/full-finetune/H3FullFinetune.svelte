@@ -115,6 +115,8 @@
 	</FormGroup>
 	<FormGroup title="Sampling and validation">
 		<div class="space-y-2 pt-2">
+			<FormField label="Sample VAE device (cpu or cuda:1)" fieldPath="h3_full_finetune.h3_async_sample_vae_device" value={t.h3_async_sample_vae_device || ''} oninput={(e) => update('h3_async_sample_vae_device', e.target.value)} />
+			<PathInput label="Sample VAE queue directory" fieldPath="h3_full_finetune.h3_sample_vae_queue_dir" value={t.h3_sample_vae_queue_dir || ''} oninput={(e) => update('h3_sample_vae_queue_dir', e.target.value)} />
 			<PathInput label="Sampling prompts file" fieldPath="h3_full_finetune.sample_prompts" value={t.sample_prompts || ''} oninput={(e) => update('sample_prompts', e.target.value)} showFiles tooltip="Ref2VA and Ref2VA Omni prompts need at least one --ref image." />
 			<FormField label="Sample every N steps" type="number" fieldPath="h3_full_finetune.sample_every_n_steps" value={t.sample_every_n_steps ?? ''} oninput={(e) => update('sample_every_n_steps', optionalNumber(e.target.value))} min={1} />
 			<PathInput label="Validation dataset config" fieldPath="h3_full_finetune.validation_dataset_config" value={t.validation_dataset_config || ''} oninput={(e) => update('validation_dataset_config', e.target.value)} showFiles tooltip="Blank uses validation datasets from the Dataset page." />

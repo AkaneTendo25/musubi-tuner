@@ -120,7 +120,7 @@ def test_training_hook_runs_real_tiny_model_for_all_custom_routes(tmp_path, monk
     trainer.blocks_to_swap = 0
     trainer._learned_context = H3LearnedContext(torch.full((2, 5120), 0.25))
     trainer._learned_context_composition = composition
-    accelerator = SimpleNamespace(device=DEVICE, unwrap_model=lambda model: model, autocast=nullcontext)
+    accelerator = SimpleNamespace(device=DEVICE, num_processes=1, unwrap_model=lambda model: model, autocast=nullcontext)
     prepared = trainer.process_sample_prompts(args, accelerator, str(prompts))
     assert encoder_calls == [int(route_presents_qwen_images(route))]
     assert prepared[0]["one_frame_target_indices"] == (-2, 2)

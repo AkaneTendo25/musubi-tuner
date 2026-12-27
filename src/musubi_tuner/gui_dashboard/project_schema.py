@@ -418,6 +418,8 @@ class TrainingConfig(BaseModel):
     h3_reusable_activation_offload: bool = False
     h3_varlen_padding: bool = False
     h3_sample_keep_dit_resident: bool = False
+    h3_async_sample_vae_device: str = ""
+    h3_sample_vae_queue_dir: str = ""
     # Complete MiniMax H3 trainer option surface.
     h3_lora_targets: Optional[str] = None
     h3_audio_only_spatial_tokens: bool = False
@@ -1433,6 +1435,8 @@ class H3FullFinetuneConfig(BaseModel):
     h3_sequential_draws: int = Field(default=0, ge=0)
     h3_pack_clips: bool = False
     h3_pack_tokens: int = Field(default=0, ge=0)
+    h3_async_sample_vae_device: str = ""
+    h3_sample_vae_queue_dir: str = ""
     h3_immiscible: bool = False
     mem_eff_save: bool = True
     skip_final_save: bool = False

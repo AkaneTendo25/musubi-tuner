@@ -389,7 +389,7 @@ def test_training_preview_video_uses_same_rate_and_stride(monkeypatch):
     monkeypatch.setattr(training, "encode_keyframe_images", lambda *_: [])
     monkeypatch.setattr(inference, "load_video_vae_encoder", lambda *_: _FakeVideoEncoder())
     trainer = training.MiniMaxH3NetworkTrainer()
-    result = trainer.process_sample_prompts(args, SimpleNamespace(device=torch.device("cpu")), "prompts.txt")
+    result = trainer.process_sample_prompts(args, SimpleNamespace(device=torch.device("cpu"), num_processes=1), "prompts.txt")
     assert calls["fps"] == 2
     assert calls["item"].h3_media_assets[0].modality is MediaModality.VIDEO
     assert result[0]["_h3_encoded_references"].geometries[0].video_time_stride == 12

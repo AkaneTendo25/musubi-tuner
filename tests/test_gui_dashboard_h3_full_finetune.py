@@ -382,7 +382,9 @@ def test_h3_fft_reference_sampling_reaches_native_preview(tmp_path: Path, monkey
     monkeypatch.setattr(training, "encode_reference_media", lambda *a: "encoded-reference")
     monkeypatch.setattr(training, "encode_keyframe_images", lambda *a: [])
     monkeypatch.setattr(training, "clean_memory_on_device", lambda *_: None)
-    prepared = MiniMaxH3Trainer().process_sample_prompts(args, SimpleNamespace(device=torch.device("cpu")), str(prompt_file))
+    prepared = MiniMaxH3Trainer().process_sample_prompts(
+        args, SimpleNamespace(device=torch.device("cpu"), num_processes=1), str(prompt_file)
+    )
     assert calls == [("subject", ("prepared-reference",))]
     assert prepared[0]["_h3_encoded_references"] == "encoded-reference"
     assert prepared[0]["one_frame_target_index"] == 24
@@ -432,3 +434,29 @@ def test_packing_attention_validation(tmp_path, monkeypatch, name, value):
     # Exercise the packing guard independently of the advanced flag allowlist.
     monkeypatch.setattr(h3_fft_advanced, "parse_h3_fft_advanced", lambda raw: ([], {name: value}))
     assert "h3_full_finetune.h3_pack_clips" in validate_full_finetune_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize("device", ["cuda", "cuda:0"])
+def test_sample_worker_rejects_training_gpu(tmp_path, device):
+    config = _config(tmp_path)
+    config.h3_full_finetune.h3_async_sample_vae_device = device
+    assert "h3_full_finetune.h3_async_sample_vae_device" in validate_full_finetune_config(config)["field_errors"]
+
+
+def test_sample_worker_options(tmp_path: Path):
+    config = _config(tmp_path)
+    t = config.h3_full_finetune
+    assert "--h3_async_sample_vae_device" not in build_full_finetune_cmd(config)
+    t.h3_async_sample_vae_device = "cuda:1"
+    command = build_full_finetune_cmd(config)
+    assert command[command.index("--h3_async_sample_vae_device") + 1] == "cuda:1"
+    t.h3_sample_vae_queue_dir = "shared jobs"
+    assert "h3_full_finetune.h3_async_sample_vae_device" in validate_full_finetune_config(config)["field_errors"]
+    t.h3_async_sample_vae_device = ""
+    t.sample_prompts = "prompts.txt"
+    config.caching.h3_audio_vae = config.caching.h3_video_vae = ""
+    config.caching.h3_text_encoder = "text"
+    command = build_full_finetune_cmd(config)
+    assert command[command.index("--h3_sample_vae_queue_dir") + 1] == "shared jobs"
+    assert "--vae" not in command and "--audio_vae" not in command
+    assert "caching.h3_video_vae" not in validate_full_finetune_config(config)["field_errors"]

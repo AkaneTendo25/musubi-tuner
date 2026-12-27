@@ -294,6 +294,8 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
             "block-sparse, and INT8 calls keep their existing paths"
         ),
     )
+    parser.add_argument("--h3_async_sample_vae_device", help="Decode samples in a managed process on cpu or another GPU (cuda:1)")
+    parser.add_argument("--h3_sample_vae_queue_dir", help="Write latent sample jobs for an independent VAE worker")
     parser.add_argument(
         "--h3_sample_keep_dit_resident",
         action="store_true",

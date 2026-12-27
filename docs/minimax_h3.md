@@ -1051,6 +1051,8 @@ Sampling controls which noise levels appear. Loss weights control their influenc
 
 | Option | Default | Purpose |
 | --- | --- | --- |
+| `--h3_async_sample_vae_device` | off | Decode previews in a managed process on another visible GPU or on CPU. |
+| `--h3_sample_vae_queue_dir` | off | Write latent jobs to a directory for a separate decoder. |
 | `--h3_sample_keep_dit_resident` | off | Keep the DiT on GPU during training-sample decoding to avoid moving its weights to CPU and back. Needs enough VRAM for the decoder beside the model; decode OOM retries with the normal evacuation path. |
 | `--async_checkpoint_save` | off | When I/O stalls training and host memory permits, snapshot periodic checkpoints on CPU, then hash and write them on a background thread. Writes are serialized. The final checkpoint and `--save_state` remain synchronous. |
 
@@ -1575,6 +1577,19 @@ accelerate launch minimax_h3_train_network.py ... \
   --sample_prompts sample_prompts.txt \
   --sample_at_first --sample_every_n_steps 50
 ```
+
+To keep the DiT resident and decode previews asynchronously (choose at most one; denoising still runs on the training GPU):
+- `--h3_async_sample_vae_device cuda:1` (or `cpu`) spawns a managed decoder process and drains pending jobs on exit.
+- `--h3_sample_vae_queue_dir /shared/jobs` writes latent payloads + JSON manifests for an external decoder (text-only FL2VA can omit trainer VAE paths):
+
+```shell
+python -m musubi_tuner.minimax_h3.sample_vae_worker \
+  --watch /shared/jobs --device cuda:0 --output_dir previews \
+  --vae /models/H3/vae/minimax_h3_video_vae_fp16.safetensors \
+  --audio_vae /models/H3/vae/minimax_h3_audio_vae_fp32.safetensors
+```
+
+Pass `--once` for a single pass or `--poll_interval S` (default `1`); image-only workers may omit `--audio_vae`. Failed jobs leave a `.failed.json` diagnostic.
 
 Prompt files use the shared Musubi syntax, with `--i` and `--ei` for first and last keyframes:
 

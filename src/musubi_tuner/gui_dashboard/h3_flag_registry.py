@@ -217,7 +217,11 @@ _GROUPS = {
             "gradient_checkpointing_cpu_offload gradient_checkpointing_cpu_offload_dtype blockwise_checkpointing "
             "use_pinned_memory_for_block_swap block_swap_h2d_only block_swap_ring_size block_swap_granularity",
         ),
-        ("advanced", "sampling", "h3_sample_keep_dit_resident seed sample_prompts sample_prompts_text sample_at_first"),
+        (
+            "advanced",
+            "sampling",
+            "h3_sample_keep_dit_resident h3_async_sample_vae_device h3_sample_vae_queue_dir seed sample_prompts sample_prompts_text sample_at_first",
+        ),
         (
             "advanced",
             "optimization",
@@ -265,7 +269,7 @@ _GROUPS = {
         ("research", "objectives", "h3_multi_timestep_per_clip h3_sequential_draws h3_pack_clips h3_pack_tokens h3_immiscible"),
         ("advanced", "output", "mem_eff_save skip_final_save save_state resume resume_from_huggingface autoresume"),
         ("basic", "output", "output_dir output_name save_every_n_steps"),
-        ("advanced", "sampling", "sample_prompts"),
+        ("advanced", "sampling", "sample_prompts h3_async_sample_vae_device h3_sample_vae_queue_dir"),
         ("basic", "sampling", "sample_every_n_steps"),
         ("advanced", "validation", "validation_dataset_config validate_at_start validate_every_n_steps"),
     ],

@@ -735,7 +735,9 @@ class MiniMaxH3VideoDecoderModel(nn.Module):
             # severe scanline/color artifacts of decoding a solo token.
             latents = latents.repeat(1, 1, 2, 1, 1)
         device = latents.device
-        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+        # Keep the released FP16 weights file-backed on a CPU preview worker.
+        cpu_half = device.type == "cpu" and self.post_quant_conv.weight.dtype == torch.float16
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda" or cpu_half):
             video = self._decode_temporal(latents)
         if one_frame:
             video = video[:, :, :1]

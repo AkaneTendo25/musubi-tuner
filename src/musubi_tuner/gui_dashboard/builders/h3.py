@@ -424,6 +424,13 @@ def _h3_training_input_sources(config: ProjectConfig, method: str):
     return extra_args, extra, protected, config_values, parse_error or config_error
 
 
+def _append_sample_worker(cmd, t):
+    for name in ("h3_async_sample_vae_device", "h3_sample_vae_queue_dir"):
+        value = getattr(t, name).strip()
+        if value:
+            cmd.extend([f"--{name}", value])
+
+
 def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True, method: str | None = None) -> list[str]:
     from ..command_builder import _find_script, export_h3_training_dataset_toml
 
@@ -876,15 +883,16 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
         cmd += ["--sample_every_n_steps", str(t.sample_every_n_steps)]
     if t.sample_every_n_epochs:
         cmd += ["--sample_every_n_epochs", str(t.sample_every_n_epochs)]
+    _append_sample_worker(cmd, t)
     if sample_prompts:
         cmd += [
             "--sample_prompts",
             sample_prompts,
-            "--vae",
-            c.h3_video_vae,
-            "--audio_vae",
-            c.h3_audio_vae,
         ]
+        if c.h3_video_vae:
+            cmd += ["--vae", c.h3_video_vae]
+        if c.h3_audio_vae:
+            cmd += ["--audio_vae", c.h3_audio_vae]
         if "--text_encoder" not in cmd:
             cmd += ["--text_encoder", c.h3_text_encoder]
             if c.h3_tokenizer.strip():
@@ -1207,17 +1215,18 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         cmd.append("--autoresume")
     if t.resume_from_huggingface:
         cmd.append("--resume_from_huggingface")
+    _append_sample_worker(cmd, t)
     if t.sample_prompts.strip():
         cmd += [
             "--sample_prompts",
             t.sample_prompts,
             "--text_encoder",
             c.h3_text_encoder,
-            "--vae",
-            c.h3_video_vae,
-            "--audio_vae",
-            c.h3_audio_vae,
         ]
+        if c.h3_video_vae:
+            cmd += ["--vae", c.h3_video_vae]
+        if c.h3_audio_vae:
+            cmd += ["--audio_vae", c.h3_audio_vae]
         if c.h3_tokenizer.strip():
             cmd += ["--tokenizer", c.h3_tokenizer]
         if c.h3_text_encoder_quantization != "none":

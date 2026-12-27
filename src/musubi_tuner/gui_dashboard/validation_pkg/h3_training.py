@@ -21,6 +21,21 @@ from .h3_dataset import (
 from .h3_objectives import _validate_h3_objectives
 
 
+def _validate_sample_worker(t, errors, section, page):
+    device = t.h3_async_sample_vae_device.strip()
+    if not device:
+        return
+    if t.h3_sample_vae_queue_dir.strip():
+        message = "Choose either a sample VAE device or a sample queue directory."
+    else:
+        import re
+
+        if re.fullmatch(r"cpu|cuda:[1-9][0-9]*", device):
+            return
+        message = "Use cpu or another CUDA device such as cuda:1."
+    errors.append(_make_issue("error", f"{section}.h3_async_sample_vae_device", message, page=page))
+
+
 def _validate_h3_training(config: ProjectConfig, errors, warnings) -> dict[str, Any]:
     t = config.training
     from musubi_tuner.gui_dashboard.h3_training_validation import validate_h3_training_options
@@ -1135,6 +1150,7 @@ def _validate_h3_training(config: ProjectConfig, errors, warnings) -> dict[str, 
                     page="training",
                 )
             )
+    _validate_sample_worker(t, errors, "training", "training")
     has_sample_prompts = _has_text(t.sample_prompts) or _has_text(t.sample_prompts_text)
     sampling_scheduled = bool(t.sample_at_first or t.sample_every_n_steps or t.sample_every_n_epochs)
     if has_sample_prompts and effective_training.h3_training_mode != "fl2va":
@@ -1163,6 +1179,8 @@ def _validate_h3_training(config: ProjectConfig, errors, warnings) -> dict[str, 
             ("h3_video_vae", "H3 Video VAE"),
             ("h3_audio_vae", "H3 Audio VAE"),
         ):
+            if field != "h3_text_encoder" and t.h3_sample_vae_queue_dir.strip() and t.h3_training_mode == "fl2va":
+                continue
             if not _has_text(getattr(config.caching, field)):
                 errors.append(
                     _make_issue(
@@ -1324,6 +1342,7 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
     from musubi_tuner.gui_dashboard.h3_training_validation import validate_attention_cache, validate_dense_options
 
     validate_dense_options(t, advanced, error)
+    _validate_sample_worker(t, errors, "h3_full_finetune", "full_finetune")
     if not _has_text(t.h3_model):
         error("h3_model", "MiniMax H3 DiT checkpoint is required.")
     if not _has_text(t.output_dir):
@@ -1561,6 +1580,8 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         error("sample_prompts", "Training-time sampling requires a prompt file.")
     if _has_text(t.sample_prompts):
         for field in ("h3_text_encoder", "h3_video_vae", "h3_audio_vae"):
+            if field != "h3_text_encoder" and t.h3_sample_vae_queue_dir.strip() and t.h3_training_mode == "fl2va":
+                continue
             if not _has_text(getattr(c, field)):
                 errors.append(
                     _make_issue(

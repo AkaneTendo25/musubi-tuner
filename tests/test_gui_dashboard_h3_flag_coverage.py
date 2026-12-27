@@ -369,7 +369,7 @@ h3_rollout_inactive_probability h3_rollout_inactive_supervision h3_rollout_inact
 h3_rollout_prefix h3_rollout_probability h3_rollout_steps h3_rollout_stop_min h3_rollout_stop_shifted
 h3_rollout_supervision h3_rollout_teacher_config h3_rollout_teacher_magnitude_weight h3_rollout_teacher_match_dc_weight
 h3_rollout_teacher_match_mag_weight h3_rollout_teacher_match_preservation_weight h3_rollout_teacher_match_sigma_max
-h3_rollout_teacher_privilege h3_rollout_window h3_sample_keep_dit_resident h3_shift_audio h3_shift_video
+h3_rollout_teacher_privilege h3_rollout_window h3_sample_keep_dit_resident h3_async_sample_vae_device h3_sample_vae_queue_dir h3_shift_audio h3_shift_video
 h3_sigma_sqrt_max_weight h3_soar_aux_points h3_soar_rollout_steps h3_soar_weight h3_sparse_data_path
 h3_sparse_exact_blocks h3_sparse_router h3_sparse_teacher_budget_offset h3_sparse_teacher_budgets
 h3_sparse_teacher_eval_only h3_sparse_teacher_loss_weight h3_sparse_teacher_only h3_sparse_temporal_radius
@@ -896,3 +896,22 @@ def test_training_rejects_credentials_in_raw_options(tmp_path, extra):
     with pytest.raises(ValueError, match="external authentication") as exc:
         build_training_cmd(config)
     assert "test-sentinel" not in str(exc.value)
+
+
+def test_sample_worker_options(tmp_path: Path):
+    config = _config(tmp_path)
+    t = config.training
+    assert "--h3_async_sample_vae_device" not in build_training_cmd(config)
+    t.h3_async_sample_vae_device = "cuda:1"
+    command = build_training_cmd(config)
+    assert command[command.index("--h3_async_sample_vae_device") + 1] == "cuda:1"
+    t.h3_sample_vae_queue_dir = "shared jobs"
+    assert "training.h3_async_sample_vae_device" in validate_training_config(config)["field_errors"]
+    t.h3_async_sample_vae_device = ""
+    t.sample_prompts = "prompts.txt"
+    config.caching.h3_audio_vae = config.caching.h3_video_vae = ""
+    config.caching.h3_text_encoder = "text"
+    command = build_training_cmd(config)
+    assert command[command.index("--h3_sample_vae_queue_dir") + 1] == "shared jobs"
+    assert "--vae" not in command and "--audio_vae" not in command
+    assert "caching.h3_video_vae" not in validate_training_config(config)["field_errors"]
