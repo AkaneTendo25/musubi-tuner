@@ -74,6 +74,7 @@ from musubi_tuner.minimax_h3.backend import (
     create_training_backend,
 )
 from musubi_tuner.minimax_h3.block_sparse_attention import DEFAULT_BLOCK
+from musubi_tuner.minimax_h3.miowtion_fa4_backend import miowtion_fa4_available, normalize_miowtion_backend
 from musubi_tuner.minimax_h3.cache import (
     H3_AUDIO_LATENTS_KEY,
     H3_CONDITIONING_TASK_IDS,
@@ -6042,6 +6043,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         block_sparse_kv_fraction = getattr(args, "h3_block_sparse_kv_fraction", 0.0)
         block_sparse_threshold = getattr(args, "h3_block_sparse_threshold", 0.0)
         miowtion_predictor = getattr(args, "h3_miowtion_predictor", None)
+        miowtion_backend = normalize_miowtion_backend(getattr(args, "h3_miowtion_backend", None))
+        if miowtion_backend != "flex" and not miowtion_predictor:
+            raise ValueError("--h3_miowtion_backend requires --h3_miowtion_predictor")
         # The runtime config rejects the same bounds, but only on the first
         # forward, after model loading and caching have already been paid for.
         if not 0.0 <= block_sparse_kv_fraction <= 1.0:
@@ -6910,6 +6914,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if miowtion_predictor:
             from musubi_tuner.minimax_h3.miowtion_predictor import load_miowtion_bundle
 
+            miowtion_backend = getattr(args, "h3_miowtion_backend", "flex")
+            if miowtion_backend == "fa4":
+                available, reason = miowtion_fa4_available(accelerator.device)
+                if not available:
+                    raise RuntimeError(f"--h3_miowtion_backend fa4 unavailable: {reason}")
+
             # Predictor weights are frozen and only one layer is used at a
             # time. Keep the bundle on CPU; each score call stages its current
             # layer projections to avoid about 600 MiB of persistent CUDA use.
@@ -6921,6 +6931,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 bundle,
                 start_block=getattr(args, "h3_block_sparse_start_block", 0),
                 keep_fraction=fraction,
+                backend=miowtion_backend,
             )
             logger.info(
                 "loaded frozen Miowtion predictor %s with %d geometry plan(s); keep fraction %.4f, start block %d",

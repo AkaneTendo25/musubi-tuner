@@ -25,6 +25,12 @@ from dataclasses import dataclass
 import torch
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
+from musubi_tuner.minimax_h3.miowtion_fa4_backend import (
+    miowtion_fa4_available,
+    miowtion_fa4_block_sparse_attention,
+    miowtion_fa4_input_error,
+    normalize_miowtion_backend,
+)
 from musubi_tuner.minimax_h3.miowtion_predictor import (
     TILE_SIZE,
     MiowtionBundle,
@@ -311,6 +317,7 @@ def miowtion_block_sparse_attention(
     plan: MiowtionPlan,
     layer_index: int,
     keep_fraction: float | None = None,
+    backend: str = "flex",
 ) -> torch.Tensor:
     """Learned Miowtion block sparse attention over ``(B,H,S,D)`` Q/K/V."""
     if query.shape != key.shape or query.shape != value.shape or query.ndim != 4:
@@ -323,6 +330,17 @@ def miowtion_block_sparse_attention(
         )
     if len(plan.head_shape) != bundle.num_layers or not 0 <= layer_index < bundle.num_layers:
         raise ValueError(f"invalid Miowtion layer_index {layer_index}")
+    backend = normalize_miowtion_backend(backend)
+    use_fa4 = False
+    if backend != "flex":
+        for tensor in (query, key, value):
+            reason = miowtion_fa4_input_error(tensor)
+            if reason is not None:
+                break
+        else:
+            use_fa4, reason = miowtion_fa4_available(query.device)
+        if not use_fa4 and backend == "fa4":
+            raise RuntimeError(f"Miowtion FA4 unavailable: {reason}")
     fraction = bundle.keep_fraction if keep_fraction is None else keep_fraction
     head_outputs: list[torch.Tensor | None] = [None] * heads
     groups = plan.head_groups(layer_index, query.device)
@@ -346,25 +364,28 @@ def miowtion_block_sparse_attention(
             k_features = pool_miowtion_tiles(group_k, layout)
             scores = bundle.predictor.layers[layer_index](q_features, k_features, group.heads)
             keep = _miowtion_keep(scores, layout.n_video_tiles, rows - plan.target_start, layout.valid_count > 0, fraction)
-        whole = keep & layout.full_tile.view(1, 1, 1, -1)
-        partial = keep & ~whole
-        partial_counts, partial_indices = _counts_and_indices(partial)
-        whole_counts, whole_indices = _counts_and_indices(whole)
-        block_mask = BlockMask.from_kv_blocks(
-            partial_counts,
-            partial_indices,
-            whole_counts,
-            whole_indices,
-            BLOCK_SIZE=TILE_SIZE,
-            mask_mod=_valid_key_mask(layout.slot_valid),
-            seq_lengths=(layout.n_tiles * TILE_SIZE, layout.n_tiles * TILE_SIZE),
-        )
-        # Dynamo specializes FlexAttention on the head extent despite
-        # ``dynamic=True``. Keep one wrapper per extent so 50 layers with
-        # different head-group sizes do not exhaust its recompile limit and
-        # silently fall back to dense mathematical attention.
-        kernel_key = ("miowtion", group_q.shape[1], layout.n_tiles)
-        tiled_output = _compiled_flex(kernel_key)(group_q, group_k, group_v, block_mask=block_mask)
+        if use_fa4:
+            tiled_output = miowtion_fa4_block_sparse_attention(group_q, group_k, group_v, keep, layout)
+        else:
+            whole = keep & layout.full_tile.view(1, 1, 1, -1)
+            partial = keep & ~whole
+            partial_counts, partial_indices = _counts_and_indices(partial)
+            whole_counts, whole_indices = _counts_and_indices(whole)
+            block_mask = BlockMask.from_kv_blocks(
+                partial_counts,
+                partial_indices,
+                whole_counts,
+                whole_indices,
+                BLOCK_SIZE=TILE_SIZE,
+                mask_mod=_valid_key_mask(layout.slot_valid),
+                seq_lengths=(layout.n_tiles * TILE_SIZE, layout.n_tiles * TILE_SIZE),
+            )
+            # Dynamo specializes FlexAttention on the head extent despite
+            # ``dynamic=True``. Keep one wrapper per extent so 50 layers with
+            # different head-group sizes do not exhaust its recompile limit and
+            # silently fall back to dense mathematical attention.
+            kernel_key = ("miowtion", group_q.shape[1], layout.n_tiles)
+            tiled_output = _compiled_flex(kernel_key)(group_q, group_k, group_v, block_mask=block_mask)
         restored = tiled_output.index_select(2, layout.inverse_slots)
         for local, global_head in enumerate(group.heads.tolist()):
             head_outputs[global_head] = restored[:, local]

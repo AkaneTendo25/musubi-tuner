@@ -112,6 +112,7 @@ def test_every_new_h3_training_control_emits_its_flag(tmp_path: Path) -> None:
         "h3_swiglu_chunk_rows": 1024,
         "h3_checkpoint_keep": "attention",
         "h3_attention_cache_blocks": 12,
+        "h3_miowtion_backend": "auto",
         "h3_block_sparse_kv_fraction": 0.5,
         "h3_block_sparse_threshold": 0.8,
         "h3_block_sparse_start_block": 10,
@@ -365,7 +366,7 @@ h3_keyframe_anchors h3_keyframe_random_count h3_linear_cache_blocks h3_linear_ca
 h3_log_step_telemetry h3_lora_fused_bf16 h3_lora_lr_multipliers h3_lora_owned_2d h3_lora_targets h3_lora_token_refiner
 h3_lora_triton_up_add h3_loss_balance h3_loss_mask_normalization h3_mask_audio h3_mask_max_fraction h3_mask_min_fraction
 h3_mask_mode h3_mask_probability h3_max_caption_tokens h3_measured_variance_weight_max h3_measured_variance_weighting
-h3_miowtion_predictor h3_null_anchor_reuse_empty h3_null_anchor_shared_draws h3_nvfp4_scaled_mm h3_observed_modality
+h3_miowtion_backend h3_miowtion_predictor h3_null_anchor_reuse_empty h3_null_anchor_shared_draws h3_nvfp4_scaled_mm h3_observed_modality
 h3_overlay_training_only h3_overlay_weights h3_overlay_weights_multiplier h3_profile_steps h3_projection_scale
 h3_quartet2_backward h3_quartet2_bf16_tail h3_quartet2_ffn h3_quartet2_mxfp8_tail h3_qwen_control_dropout_rate h3_reamplify_after
 h3_reamplify_probability h3_reamplify_scale h3_reference_route h3_reference_video_stride_rope h3_repair_caption_anchors

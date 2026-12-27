@@ -409,6 +409,7 @@ class TrainingConfig(BaseModel):
     h3_convrot_int8_fused_bf16_dequant: bool = False
     h3_activation_offload_growth_mib: Literal[0, 4, 8] = 0
     h3_miowtion_predictor: Optional[str] = None
+    h3_miowtion_backend: Literal["flex", "auto", "fa4"] = "flex"
     h3_convrot_int8: bool = False
     h3_convrot_int8_fwd: Literal["int8", "bf16"] = "int8"
     h3_convrot_int8_bwd: Literal["bf16", "int8"] = "bf16"

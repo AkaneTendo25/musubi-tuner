@@ -974,6 +974,7 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
         ("h3_soar_rollout_steps", 20),
         ("h3_activation_offload_growth_mib", 0),
         ("h3_miowtion_predictor", None),
+        ("h3_miowtion_backend", "flex"),
         ("h3_frozen_nvfp4_file", None),
     ):
         value = getattr(t, name)

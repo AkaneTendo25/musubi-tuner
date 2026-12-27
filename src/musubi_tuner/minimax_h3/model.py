@@ -548,6 +548,7 @@ class MiniMaxH3Attention(nn.Module):
         self.miowtion_plan = None
         self.miowtion_layer_index = None
         self.miowtion_keep_fraction = None
+        self.miowtion_backend = "flex"
         self.fused_qk_norm_rope = False
         self.reference_sparse_config: H3ReferenceSparseConfig | None = None
         self.reference_sparse_layout: H3ReferenceSparseLayout | None = None
@@ -729,6 +730,7 @@ class MiniMaxH3Attention(nn.Module):
                     plan=self.miowtion_plan,
                     layer_index=self.miowtion_layer_index,
                     keep_fraction=self.miowtion_keep_fraction,
+                    backend=self.miowtion_backend,
                 )
                 .transpose(1, 2)
                 .flatten(2, 3)
@@ -1638,11 +1640,16 @@ class MiniMaxH3Transformer(nn.Module):
                     if index >= start_block:
                         self.block_sparse_modules.append(module)
 
-    def set_miowtion_sparse_attention(self, bundle, *, start_block: int = 0, keep_fraction: float | None = None) -> None:
+    def set_miowtion_sparse_attention(
+        self, bundle, *, start_block: int = 0, keep_fraction: float | None = None, backend: str = "flex"
+    ) -> None:
         """Use a frozen Miowtion predictor bundle for sparse H3 attention."""
         from musubi_tuner.minimax_h3.block_sparse_attention import prepare_flex_attention
+        from musubi_tuner.minimax_h3.miowtion_fa4_backend import normalize_miowtion_backend
 
-        prepare_flex_attention()
+        backend = normalize_miowtion_backend(backend)
+        if backend != "fa4":
+            prepare_flex_attention()
         if self.reference_sparse_config is not None:
             raise ValueError("H3 Miowtion and reference-sparse attention are mutually exclusive")
         if getattr(self, "block_sparse_config", None) is not None:
@@ -1657,6 +1664,7 @@ class MiniMaxH3Transformer(nn.Module):
                 f"Miowtion bundle has {bundle.num_heads} heads of width {bundle.head_dim}; "
                 f"H3 has {first_attention.heads} heads of width {first_attention.head_dim}"
             )
+        self.miowtion_backend = backend
         self.miowtion_bundle = bundle
         self.miowtion_modules = []
         for index, block in enumerate(self.blocks):
@@ -1665,6 +1673,7 @@ class MiniMaxH3Transformer(nn.Module):
                     # The predictor is frozen and supplied as a separate bundle;
                     # it must not enter the transformer or LoRA state dict.
                     object.__setattr__(module, "miowtion_bundle", bundle if index >= start_block else None)
+                    module.miowtion_backend = backend
                     module.miowtion_layer_index = index
                     module.miowtion_keep_fraction = keep_fraction
                     module.miowtion_plan = None

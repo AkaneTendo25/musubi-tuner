@@ -320,6 +320,8 @@ def validate_h3_training_options(
         )
     if args.h3_activation_offload_growth_mib and not args.h3_reusable_activation_offload:
         error("h3_activation_offload_growth_mib", "Activation-offload growth requires reusable activation offload.")
+    if args.h3_miowtion_backend != "flex" and not args.h3_miowtion_predictor:
+        error("h3_miowtion_backend", "Miowtion auto and fa4 require a predictor.")
     if args.h3_miowtion_predictor and (
         args.h3_block_sparse_kv_fraction <= 0 or args.h3_block_sparse_threshold > 0 or args.h3_block_sparse_block_shape
     ):

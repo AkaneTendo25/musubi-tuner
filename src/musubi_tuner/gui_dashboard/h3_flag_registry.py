@@ -241,7 +241,11 @@ _GROUPS = {
             "h3_sparse_teacher_budgets h3_sparse_teacher_budget_offset crepa crepa_args crepa_mode "
             "crepa_student_block_idx h3_crepa_teacher_block_idx crepa_dino_model crepa_lambda",
         ),
-        ("research", "model", "h3_fuse_frozen_teachers h3_adaln_rank h3_miowtion_predictor h3_train_sigma_bins"),
+        (
+            "research",
+            "model",
+            "h3_fuse_frozen_teachers h3_adaln_rank h3_miowtion_predictor h3_miowtion_backend h3_train_sigma_bins",
+        ),
         (
             "advanced",
             "validation",

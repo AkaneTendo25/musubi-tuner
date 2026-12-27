@@ -1857,6 +1857,7 @@
 						<FormSelect label="Activation-offload growth MiB" fieldPath="training.h3_activation_offload_growth_mib" value={String(t.h3_activation_offload_growth_mib ?? 0)} options={['0', '4', '8']} onchange={(e) => update('h3_activation_offload_growth_mib', Number(e.target.value))} tooltip="Requires reusable activation offload." />
 						<FormField label="Attention cache blocks" type="number" fieldPath="training.h3_attention_cache_blocks" value={t.h3_attention_cache_blocks ?? 0} oninput={(e) => update('h3_attention_cache_blocks', Number(e.target.value))} error={fieldError('training.h3_attention_cache_blocks')} min={0} max={50} tooltip="SDPA only. Disable --flash4 before enabling this cache." />
 						<PathInput label="Miowtion predictor" fieldPath="training.h3_miowtion_predictor" value={t.h3_miowtion_predictor || ''} oninput={(e) => update('h3_miowtion_predictor', e.target.value || null)} showFiles tooltip="Predictor bundle for sparse KV attention; requires positive sparse KV fraction." />
+						<FormSelect label="Miowtion backend" fieldPath="training.h3_miowtion_backend" value={t.h3_miowtion_backend || 'flex'} options={['flex', 'auto', 'fa4']} onchange={(e) => update('h3_miowtion_backend', e.target.value)} tooltip="Auto uses optional FA4 when available and falls back to FlexAttention. FA4 requires a supported runtime." />
 						{/if}
 					</div>
 				</div>

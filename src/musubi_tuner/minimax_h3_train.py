@@ -181,6 +181,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
     def _validate_full_finetune_args(self, args: argparse.Namespace) -> None:
         from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression
 
+        if getattr(args, "h3_miowtion_backend", "flex") != "flex":
+            raise ValueError("--h3_miowtion_backend auto and fa4 are unavailable in dense FFT")
         if RefVisualCompression.from_args(args) != RefVisualCompression():
             raise ValueError("Ref2VA visual token compression is non-dense and LoRA/inference-only, forbidden in FFT")
         if getattr(args, "h3_adapter_ema_decay", 0.0) > 0 or getattr(args, "h3_validate_ema", False):

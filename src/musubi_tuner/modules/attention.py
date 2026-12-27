@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 
 import torch
@@ -24,11 +25,6 @@ except ImportError:
         flash_attn_3_func = None
 
 try:
-    from flash_attn.cute import flash_attn_func as flash_attn_4_func
-except ImportError:
-    flash_attn_4_func = None
-
-try:
     from sageattention import sageattn, sageattn_varlen
 except ImportError:
     sageattn_varlen = None
@@ -38,6 +34,34 @@ try:
     import xformers.ops as xops
 except ImportError:
     xops = None
+
+
+def _get_flash_attn_4_func():
+    if "flash_attn_4_func" in globals():
+        return globals()["flash_attn_4_func"]
+
+    # Miowtion must install its SM8x/SM120 patch before the first CuTe import.
+    if "flash_attn.cute" not in sys.modules:
+        try:
+            from miowtion.kernels.fa4 import interface
+
+            func = getattr(interface(), "flash_attn_func", None)
+            if func is not None:
+                return func
+        except Exception:
+            pass  # The optional Miowtion runtime may fail to initialize.
+    try:
+        from flash_attn.cute import flash_attn_func
+
+        return flash_attn_func
+    except (ImportError, RuntimeError):
+        return None
+
+
+def __getattr__(name):
+    if name == "flash_attn_4_func":
+        return _get_flash_attn_4_func()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass
@@ -324,6 +348,7 @@ def attention(
             q, k, v = None, None, None
 
     elif attn_params.attn_mode == "flash4":
+        flash_attn_4_func = _get_flash_attn_4_func()
         if flash_attn_4_func is None:
             raise RuntimeError("FlashAttention-4 was selected, but the flash-attn-4 package is not installed")
         if attn_params.cu_seqlens is not None:

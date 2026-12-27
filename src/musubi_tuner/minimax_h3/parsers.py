@@ -8,6 +8,7 @@ from pathlib import Path
 from musubi_tuner.training.parser_common import setup_parser_common
 from musubi_tuner.minimax_h3.architecture import AUDIO_FLOW_SHIFT, VIDEO_FLOW_SHIFT
 from musubi_tuner.minimax_h3.assets import default_text_encoder_assets
+from musubi_tuner.minimax_h3.miowtion_fa4_backend import MIOWTION_BACKENDS
 from musubi_tuner.minimax_h3.one_frame import H3_REFERENCE_ROUTES, H3_TARGET_NOISE_COUPLINGS
 from musubi_tuner.minimax_h3.request import SUPPORTED_RATIOS
 from musubi_tuner.minimax_h3.image_training import add_image_training_arguments
@@ -1967,6 +1968,12 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
             "Miowtion Veda predictor bundle (.safetensors) for learned block selection; requires "
             "--h3_block_sparse_kv_fraction above 0 and uses the geometry-specific tile plans embedded in the bundle"
         ),
+    )
+    parser.add_argument(
+        "--h3_miowtion_backend",
+        choices=MIOWTION_BACKENDS,
+        default="flex",
+        help="Miowtion attention backend. auto tries optional FA4 and falls back to FlexAttention. fa4 requires FA4.",
     )
     parser.add_argument(
         "--h3_block_sparse_start_block",
