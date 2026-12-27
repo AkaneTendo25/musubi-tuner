@@ -335,7 +335,6 @@ def test_effective_extra_cli_overrides_are_validated(tmp_path: Path, method: str
         ("h3_audio_preservation_probability", 0.0, "h3_audio_preservation_probability"),
         ("h3_audio_preservation_frames", 6, "h3_audio_preservation_frames"),
         ("h3_soar_aux_points", 0, "h3_soar_aux_points"),
-        ("h3_frozen_nvfp4", True, "h3_frozen_nvfp4"),
         ("h3_frozen_nvfp4_file", "missing.safetensors", "h3_frozen_nvfp4_file"),
         ("h3_convrot_int8_fused_bf16_dequant", True, "h3_convrot_int8_fused_bf16_dequant"),
         ("h3_activation_offload_growth_mib", 4, "h3_activation_offload_growth_mib"),
@@ -346,6 +345,24 @@ def test_training_options_reject_trainer_incompatible_values(tmp_path: Path, fie
     config = _config(tmp_path)
     setattr(config.training, field, value)
     assert f"training.{error_field}" in validate_training_config(config)["field_errors"]
+
+
+def test_frozen_nvfp4_allows_resident_mode_and_validates_swap_options(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.training.h3_frozen_nvfp4 = True
+    config.training.blocks_to_swap = 0
+    assert "training.h3_frozen_nvfp4" not in validate_training_config(config)["field_errors"]
+
+    config.training.blocks_to_swap = 8
+    config.training.block_swap_h2d_only = False
+    assert "training.h3_frozen_nvfp4" in validate_training_config(config)["field_errors"]
+
+    config.training.block_swap_h2d_only = True
+    config.training.block_swap_granularity = "block"
+    assert "training.h3_frozen_nvfp4" not in validate_training_config(config)["field_errors"]
+
+    config.training.fp8_base = True
+    assert "training.h3_frozen_nvfp4" in validate_training_config(config)["field_errors"]
 
 
 @pytest.mark.parametrize(

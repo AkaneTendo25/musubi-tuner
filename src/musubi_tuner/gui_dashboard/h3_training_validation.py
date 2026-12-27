@@ -321,14 +321,15 @@ def validate_h3_training_options(
         elif not Path(args.h3_frozen_nvfp4_file).is_file():
             error("h3_frozen_nvfp4_file", "Calibrated weights file does not exist.")
     if args.h3_frozen_nvfp4 and (
-        not args.blocks_to_swap
-        or not args.block_swap_h2d_only
-        or args.block_swap_granularity != "block"
+        ((args.blocks_to_swap or 0) > 0 and (not args.block_swap_h2d_only or args.block_swap_granularity != "block"))
         or args.fp8_base
         or args.int8_convrot_base
         or args.h3_convrot_int8
     ):
-        error("h3_frozen_nvfp4", "Frozen NVFP4 requires H2D-only whole-block swap and no FP8 or ConvRot INT8 base.")
+        error(
+            "h3_frozen_nvfp4",
+            "Frozen NVFP4 requires H2D-only whole-block swap when swapping blocks, and no FP8 or ConvRot INT8 base.",
+        )
     if args.h3_convrot_int8_fused_bf16_dequant and not (
         args.h3_convrot_int8 and args.h3_convrot_int8_fwd == "int8" and args.h3_convrot_int8_bwd == "bf16"
     ):
