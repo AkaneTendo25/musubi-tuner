@@ -54,6 +54,10 @@ class MiniMaxH3SliderTrainer(MiniMaxH3NetworkTrainer):
         self._slider_anchor_scale_ema: float | None = None
 
     def _validate_args_and_init(self, args) -> bool:
+        from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression
+
+        if RefVisualCompression.from_args(args) != RefVisualCompression():
+            raise ValueError("Ref2VA visual token compression is supported only for LoRA and inference, unavailable for slider")
         self.slider_config = load_h3_slider_config(args.slider_config)
         if args.dataset_config is None:
             # The base trainer's generic validation requires a value, while the

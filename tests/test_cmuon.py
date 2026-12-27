@@ -278,3 +278,42 @@ def test_fused_h3_rejects_cmuon(dense):
             module.MiniMaxH3Trainer()._validate_full_finetune_args(args)
         else:
             module.MiniMaxH3NetworkTrainer().handle_model_specific_args(args)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_small_adamw_gradient(dtype):
+    p = torch.nn.Parameter(torch.zeros(1, 8, dtype=dtype))
+    opt = CMuon([p], lr=0.01)
+    p.grad = torch.full_like(p, 1e-3)
+    opt.step()
+    state = opt.state[p]
+    assert state["exp_avg"].dtype == state["exp_avg_sq"].dtype == torch.float32
+    torch.testing.assert_close(state["exp_avg_sq"], p.grad.float().square() * 0.001, atol=0, rtol=1e-6)
+    assert torch.equal(p, torch.full_like(p, -0.01))
+
+
+@pytest.mark.parametrize("rowwise", [False, True])
+def test_zero_matrix_tiny_epsilon(rowwise):
+    p = torch.nn.Parameter(torch.ones(32, 32))
+    opt = CMuon([p], eps=1e-40, weight_decay=0, orth_interval=2, rowwise_rms=rowwise)
+    p.grad = torch.zeros_like(p)
+    for _ in range(2):
+        opt.step()
+        assert torch.equal(p, torch.ones_like(p))
+
+
+@pytest.mark.parametrize("one_cycle", [False, True])
+def test_explicit_adamw_lr_tracks_scheduler(one_cycle):
+    p = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+    opt = CMuon([p], lr=0.1, adamw_lr=0.02, weight_decay=0)
+    if one_cycle:
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=0.1, total_steps=10, cycle_momentum=False)
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=10)
+    p.grad = torch.ones_like(p)
+    for _ in range(10):
+        expected = 0.02 * (opt.param_groups[0]["lr"] / 0.1) / (1 + 1e-8)
+        before = p.item()
+        opt.step()
+        assert before - p.item() == pytest.approx(expected)
+        scheduler.step()

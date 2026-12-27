@@ -1140,7 +1140,14 @@ def denoise_ref2va(
             visual = int(MiniMaxH3TokenTag.VIDEO)
             if null_tags is not None and not torch.equal(null_tags.cpu() == visual, text_tags.cpu() == visual):
                 raise ValueError("Ref2VA null guidance requires matching Qwen visual spans for compression")
-            text_hidden = torch.stack((text_hidden, null_guidance.null_text_hidden.reshape_as(text_hidden).to(text_hidden)))
+            null_hidden = null_guidance.null_text_hidden
+            if null_hidden.ndim == text_hidden.ndim + 1 and null_hidden.shape[0] == 1:
+                null_hidden = null_hidden.squeeze(0)
+            if null_hidden.shape != text_hidden.shape:
+                raise ValueError(
+                    f"Ref2VA null hidden shape {tuple(null_hidden.shape)} must match text hidden shape {tuple(text_hidden.shape)}"
+                )
+            text_hidden = torch.stack((text_hidden, null_hidden.to(text_hidden)))
         layout, text_hidden, reference_video, text_ids = compress_ref2va(
             layout, text_hidden, reference_video, references.geometries, patch_size, ref_compression
         )

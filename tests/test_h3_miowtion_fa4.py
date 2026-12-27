@@ -77,7 +77,7 @@ def test_model_propagation(monkeypatch):
         model.set_miowtion_sparse_attention(bundle, backend="invalid")
 
 
-@pytest.mark.parametrize("error", [ImportError, RuntimeError])
+@pytest.mark.parametrize("error", [ImportError, RuntimeError, OSError])
 def test_optional_runtime_errors(monkeypatch, error):
     loader = Mock(side_effect=error("missing runtime"))
     monkeypatch.setattr(backend, "import_module", loader)
@@ -124,6 +124,37 @@ def test_lazy_flash4_prefers_miowtion(lazy_attention, runtime, monkeypatch):
     q = torch.randn(1, 4, 2, 8, dtype=torch.float16)
     lazy_attention.attention(q, q, q, attn_params=lazy_attention.AttentionParams(attn_mode="flash4"))
     override.assert_called_once()
+
+
+def test_lazy_flash4_keeps_patched_callable(lazy_attention, runtime, monkeypatch):
+    patched = Mock()
+
+    def interface():
+        monkeypatch.setitem(sys.modules, "flash_attn.cute", SimpleNamespace(flash_attn_func=Mock()))
+        return SimpleNamespace(flash_attn_func=patched)
+
+    runtime.interface.side_effect = interface
+    assert lazy_attention.flash_attn_4_func is patched
+    assert lazy_attention.flash_attn_4_func is patched
+    assert "flash_attn_4_func" not in vars(lazy_attention)
+    runtime.interface.assert_called_once_with()
+
+
+def test_lazy_flash4_missing_library(lazy_attention, monkeypatch):
+    monkeypatch.setitem(sys.modules, "miowtion.kernels.fa4", None)
+    original_import = builtins.__import__
+    attempts = []
+
+    def fake_import(name, *args, **kwargs):
+        if name == "flash_attn.cute":
+            attempts.append(name)
+            raise OSError("missing library")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    assert lazy_attention.flash_attn_4_func is None
+    assert lazy_attention.flash_attn_4_func is None
+    assert len(attempts) == 1
 
 
 def test_lazy_flash4_without_miowtion(lazy_attention, monkeypatch):

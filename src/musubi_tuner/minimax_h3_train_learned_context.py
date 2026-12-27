@@ -99,6 +99,12 @@ class MiniMaxH3LearnedContextTrainer(MiniMaxH3NetworkTrainer):
         raise ValueError("use --h3_learned_context_init_prompt for a new context or --h3_learned_context_init to continue one")
 
     def _validate_learned_context_args(self, args: argparse.Namespace) -> None:
+        from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression
+
+        if RefVisualCompression.from_args(args) != RefVisualCompression():
+            raise ValueError(
+                "Ref2VA visual token compression is supported only for LoRA and inference, unavailable for learned_context"
+            )
         initializers = (
             args.h3_learned_context_init is not None,
             args.h3_learned_context_init_prompt is not None,

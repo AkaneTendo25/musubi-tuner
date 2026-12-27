@@ -36,10 +36,21 @@ except ImportError:
     xops = None
 
 
+_FLASH_ATTN_4_UNSET = object()
+_cached_flash_attn_4_func = _FLASH_ATTN_4_UNSET
+
+
 def _get_flash_attn_4_func():
+    global _cached_flash_attn_4_func
     if "flash_attn_4_func" in globals():
         return globals()["flash_attn_4_func"]
 
+    if _cached_flash_attn_4_func is _FLASH_ATTN_4_UNSET:
+        _cached_flash_attn_4_func = _load_flash_attn_4_func()
+    return _cached_flash_attn_4_func
+
+
+def _load_flash_attn_4_func():
     # Miowtion must install its SM8x/SM120 patch before the first CuTe import.
     if "flash_attn.cute" not in sys.modules:
         try:
@@ -54,7 +65,7 @@ def _get_flash_attn_4_func():
         from flash_attn.cute import flash_attn_func
 
         return flash_attn_func
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError, OSError):
         return None
 
 

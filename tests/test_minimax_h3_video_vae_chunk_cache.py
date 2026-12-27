@@ -204,3 +204,18 @@ def test_cli_to_native_encoder(tmp_path, monkeypatch, enabled):
         assert model.chunk_cache.directory == tmp_path
     else:
         assert model.chunk_cache is None
+
+
+@pytest.mark.parametrize("train_pixels", [True, False])
+def test_gradients_bypass_warm_cache(tmp_path, train_pixels):
+    model = _model()
+    cache = model.chunk_cache = VideoVAEChunkCache(tmp_path)
+    pixels = torch.randn(1, 3, 5, 32, 32)
+    with torch.no_grad():
+        model.encode_moments(pixels)
+    target = pixels if train_pixels else next(model.parameters())
+    target.requires_grad_(True)
+    with patch.object(cache, "encode_clip", side_effect=AssertionError):
+        for _ in range(2):
+            (grad,) = torch.autograd.grad(model.encode_moments(pixels).sum(), target)
+            assert torch.isfinite(grad).all() and grad.abs().sum() > 0

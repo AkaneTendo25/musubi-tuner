@@ -50,30 +50,31 @@ def _newton_schulz(x, steps, eps):
     if tall:
         x = x.T
     # Rescale both terms of x / (norm(x) + eps) to avoid FP32 sum-of-squares overflow.
-    scale = x.abs().amax().clamp_min(eps)
+    eff_eps = max(eps, torch.finfo(x.dtype).tiny)
+    scale = x.abs().amax().clamp_min(eff_eps)
     x = x / scale
-    x.div_(x.norm() + eps / scale)
+    x.div_(x.norm() + eff_eps / scale)
     for _ in range(steps):
         gram = x @ x.T
         poly = torch.addmm(gram, gram, gram, beta=-4.7750, alpha=2.0315)
         x = torch.addmm(x, poly, x, beta=3.4445)
     # The quintic oscillates around unit singular values. Restore the polar
     # factor's Frobenius norm so periodic steps have the same RMS.
-    x.mul_(math.sqrt(x.size(0)) / x.norm().clamp_min(eps))
+    x.div_(x.norm().clamp_min(eff_eps)).mul_(math.sqrt(x.size(0)))
     return x.T if tall else x
 
 
 def _matrix_step(param, grad, direction, group, orthogonalize):
-    eps = group["eps"]
+    eff_eps = max(group["eps"], torch.finfo(direction.dtype).tiny)
     if orthogonalize:
-        direction = _newton_schulz(direction, group["ns_steps"], eps)
+        direction = _newton_schulz(direction, group["ns_steps"], eff_eps)
     if group["rowwise_rms"] or not orthogonalize:
         dim = 1 if group["rowwise_rms"] else (0, 1)
         count = direction.size(1) if group["rowwise_rms"] else direction.numel()
-        scale = direction.abs().amax(dim=dim, keepdim=True).clamp_min(eps)
+        scale = direction.abs().amax(dim=dim, keepdim=True).clamp_min(eff_eps)
         direction = direction / scale
         rms = direction.norm(dim=dim, keepdim=True) / math.sqrt(count)
-        direction.div_(rms.clamp_min(eps / scale))
+        direction.div_(rms.clamp_min(eff_eps / scale))
         factor = group["rms_scale"]
     else:
         factor = group["rms_scale"] * math.sqrt(max(param.shape))
@@ -85,17 +86,31 @@ def _matrix_step(param, grad, direction, group, orthogonalize):
 
 def _adamw_step(param, grad, state, group):
     lr = group["lr"] if group["adamw_lr"] is None else group["adamw_lr"]
+    if group["adamw_lr"] is not None:
+        ref_lr = group.get("max_lr", group.get("initial_lr"))
+        if ref_lr is not None and ref_lr > 0:
+            lr *= group["lr"] / ref_lr
+        elif ref_lr == 0 and group["lr"] == 0:
+            lr = 0.0
     beta1, beta2 = group["adamw_betas"]
+    low_precision = param.dtype in (torch.float16, torch.bfloat16)
+    p = param.float() if low_precision else param
+    g = grad.float() if low_precision else grad
     if "exp_avg" not in state:
-        state["exp_avg"] = torch.zeros_like(param)
-        state["exp_avg_sq"] = torch.zeros_like(param)
+        state["exp_avg"] = torch.zeros_like(p)
+        state["exp_avg_sq"] = torch.zeros_like(p)
+    elif state["exp_avg"].dtype != p.dtype:
+        # Optimizer.load_state_dict casts floating state to the parameter dtype.
+        for key in ("exp_avg", "exp_avg_sq"):
+            state[key] = state[key].to(p.dtype)
     first, second = state["exp_avg"], state["exp_avg_sq"]
-    first.lerp_(grad, 1 - beta1)
-    second.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
-    variance = second.float() if second.dtype == torch.float16 else second
-    denominator = variance.sqrt().div_(math.sqrt(1 - beta2 ** state["step"])).add_(group["adamw_eps"])
-    param.mul_(1 - lr * group["weight_decay"])
-    param.addcdiv_(first, denominator, value=-lr / (1 - beta1 ** state["step"]))
+    first.lerp_(g, 1 - beta1)
+    second.mul_(beta2).addcmul_(g, g, value=1 - beta2)
+    denominator = second.sqrt().div_(math.sqrt(1 - beta2 ** state["step"])).add_(group["adamw_eps"])
+    p.mul_(1 - lr * group["weight_decay"])
+    p.addcdiv_(first, denominator, value=-lr / (1 - beta1 ** state["step"]))
+    if low_precision:
+        param.copy_(p)
 
 
 class CMuon(torch.optim.Optimizer):

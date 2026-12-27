@@ -396,14 +396,21 @@ class MiniMaxH3VideoEncoderModel(nn.Module):
             pad = pixels[:, :, -1:].repeat(1, 1, (-num_frames) % self.clip_length, 1, 1)
             pixels = torch.cat((pixels, pad), dim=2)
         chunks = []
+        cache = self.chunk_cache
+        if (
+            cache is not None
+            and torch.is_grad_enabled()
+            and (pixels.requires_grad or any(p.requires_grad for p in self.parameters()))
+        ):
+            cache = None
         short_tail = False
         for start in range(0, pixels.shape[2], self.clip_length):
             clip = pixels[:, :, start : start + self.clip_length]
-            if self.chunk_cache is None:
+            if cache is None:
                 chunks.append(self._encode_clip(clip))
             else:
                 short_tail = self.clip_length == 17 and num_frames - start == 5 and self.token_drop == 3
-                chunks.append(self.chunk_cache.encode_clip(self, clip, short_tail=short_tail))
+                chunks.append(cache.encode_clip(self, clip, short_tail=short_tail))
         moments = torch.cat(chunks, dim=2)
         return moments[:, :, : -self.token_drop] if self.token_drop and not short_tail else moments
 

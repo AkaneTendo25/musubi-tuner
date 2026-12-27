@@ -137,11 +137,11 @@ class Recorder:
         return MiniMaxH3TransformerOutput(video=kw["video_hidden_states"], audio=kw["audio_hidden_states"])
 
 
-def test_inference_with_null_instruction():
+def _run_null_instruction(shape):
     model = Recorder()
     tags = torch.tensor([1, 0, 0, 0, 0, 1])
     cond = {cache.H3_TEXT_HIDDEN_KEY: torch.randn(6, 8), cache.H3_TEXT_TOKEN_TAGS_KEY: tags}
-    null = H3NullGuidance(2.0, torch.randn(6, 8), null_token_tags=torch.tensor([1, 0, 0, 0, 0, -1]))
+    null = H3NullGuidance(2.0, torch.randn(shape), null_token_tags=torch.tensor([1, 0, 0, 0, 0, -1]))
     video, audio = denoise_ref2va(
         model,
         cond,
@@ -156,6 +156,17 @@ def test_inference_with_null_instruction():
         ref_compression=Config(0.5),
         null_guidance=null,
     )
+    return model, video, audio
+
+
+def test_null_instruction_rejects_transposed_shape():
+    with pytest.raises(ValueError, match="null hidden shape"):
+        _run_null_instruction((8, 6))
+
+
+@pytest.mark.parametrize("shape", [(6, 8), (1, 6, 8)])
+def test_inference_with_null_instruction(shape):
+    model, video, audio = _run_null_instruction(shape)
     assert video.shape == (1, 4, 2, 2, 2) and audio.shape == (1, 2, 8, 8)
     assert len(model.calls) == 2
     for kw in model.calls:
@@ -308,3 +319,35 @@ def test_lora_sampling_uses_backend_settings(monkeypatch):
         trainer, SimpleNamespace(device=torch.device("cpu")), Recorder(), SimpleNamespace(), sample
     )
     assert captured["ref_compression"] == config
+
+
+@pytest.mark.parametrize("options", [{"h3_ref_visual_token_keep_ratio": 0.5}, {"h3_ref_visual_token_compress_mode": "drop"}])
+def test_unsupported_trainers_reject_compression(options):
+    from musubi_tuner.minimax_h3_train_learned_context import MiniMaxH3LearnedContextTrainer
+    from musubi_tuner.minimax_h3_train_slider import MiniMaxH3SliderTrainer
+
+    args = SimpleNamespace(h3_training_mode="ref2va", **options)
+    with pytest.raises(ValueError, match="visual token compression"):
+        MiniMaxH3LearnedContextTrainer._validate_learned_context_args(None, args)
+    with pytest.raises(ValueError, match="visual token compression"):
+        MiniMaxH3SliderTrainer._validate_args_and_init(None, args)
+
+
+@pytest.mark.parametrize(("ratio", "count"), [(0.07, 7), (1e-13, 1)])
+def test_decimal_keep_count(ratio, count):
+    config = Config(ratio, mode="drop")
+    assert config.video_count(Ref(0, 1, 20, 20), PATCH) == count
+    text = torch.randn(100, 2)
+    layout = pack(torch.zeros(100, dtype=torch.long), ())
+    assert compress_ref2va(layout, text, text[:0], (), PATCH, config)[1].shape[0] == count
+
+
+@pytest.mark.parametrize("mode", ["drop", "merge"])
+def test_large_bfloat_visual_rows(mode):
+    text = torch.tensor([[2e20, 0], [1e20, 0], [0, 1e20], [0, 4e20]], dtype=torch.bfloat16)
+    layout = pack(torch.zeros(4, dtype=torch.long), ())
+    _, result, _, ids = compress_ref2va(layout, text, text[:0], (), PATCH, Config(0.5, mode=mode))
+    assert ids.tolist() == [0, 3]
+    assert torch.isfinite(result).all()
+    expected = text[[0, 3]] if mode == "drop" else text.float().reshape(2, 2, 2).mean(1).bfloat16()
+    assert torch.equal(result, expected)

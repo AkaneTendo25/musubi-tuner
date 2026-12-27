@@ -26,7 +26,7 @@ def _load_miowtion_fa4():
     try:
         # Miowtion installs its SM8x support before loading FlashAttention in available().
         return import_module("miowtion.kernels.fa4"), None
-    except (ImportError, RuntimeError) as exc:
+    except (ImportError, RuntimeError, OSError) as exc:
         return None, f"Cannot load miowtion.kernels.fa4: {exc}"
 
 
@@ -43,7 +43,7 @@ def miowtion_fa4_available(device: torch.device | None = None) -> tuple[bool, st
     try:
         if fa4.available(device):
             return True, None
-    except (ImportError, RuntimeError) as exc:
+    except (ImportError, RuntimeError, OSError) as exc:
         return False, f"Miowtion FA4 initialization failed on {device}: {exc}"
     try:
         unavailable_reason = getattr(fa4, "unavailable_reason", None)

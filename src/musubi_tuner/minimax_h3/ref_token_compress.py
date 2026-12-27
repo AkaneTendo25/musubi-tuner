@@ -2,12 +2,17 @@
 
 import math
 from dataclasses import dataclass, replace
+from fractions import Fraction
 
 import torch
 import torch.nn.functional as F
 
 from .model import MiniMaxH3TokenTag
 from .packing import MiniMaxH3PackedSequence, MiniMaxH3ReferenceGeometry
+
+
+def _keep_count(rows, ratio):
+    return math.ceil(rows * Fraction(str(float(ratio))))
 
 
 @dataclass(frozen=True)
@@ -57,7 +62,7 @@ class RefVisualCompression:
 
     def video_count(self, reference, patch_size):
         rows = reference.num_video_rows(patch_size)
-        return rows if reference.aligned_to_target else math.ceil(rows * self.vae)
+        return rows if reference.aligned_to_target else _keep_count(rows, self.vae)
 
 
 def miowtion_density(target_rows: int, protected_rows: int, target_keep: float = 0.1) -> float:
@@ -73,6 +78,9 @@ def _segment(rows, k, mode, frames=0):
     x = rows.float()
     with torch.no_grad():
         scores = torch.linalg.vector_norm(x[0] - x[0].mean(0), dim=-1)
+        if not torch.isfinite(scores).all():
+            scaled = x[0] / x[0].abs().amax().clamp_min(1.0)
+            scores = torch.linalg.vector_norm(scaled - scaled.mean(0), dim=-1)
         if frames:
             count = min(k, max(frames, k // 4))
             anchors = (2 * torch.arange(count, device=device) + 1) * n // (2 * count)
@@ -92,7 +100,9 @@ def _segment(rows, k, mode, frames=0):
     with torch.autocast(device_type=device.type, enabled=False):
         for features in x.unbind():
             with torch.no_grad():
-                unit = F.normalize(features, dim=-1)
+                peak = features.abs().amax(dim=-1, keepdim=True)
+                scaled = features / torch.where(peak > 1e18, peak, 1.0)
+                unit = F.normalize(scaled, dim=-1)
                 representatives = unit.index_select(0, kept).T
                 assigned = torch.cat([(unit.index_select(0, i) @ representatives).argmax(1) for i in order[k:].split(512)])
                 owners = torch.cat((torch.arange(k, device=device), assigned))
@@ -145,7 +155,7 @@ def compress_ref2va(
         visual = tags == int(MiniMaxH3TokenTag.VIDEO)
         edges = F.pad(visual, (1, 1)).diff().nonzero().flatten().tolist()
         for start, end in zip(edges[::2], edges[1::2]):
-            k = math.ceil((end - start) * config.qwen)
+            k = _keep_count(end - start, config.qwen)
             if k < end - start:
                 text_segments.append((start, end, k, 0))
 
