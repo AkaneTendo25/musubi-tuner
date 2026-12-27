@@ -6946,6 +6946,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 logger.warning("--h3_fused_swiglu falls back to the Inductor path inside compiled blocks")
         if getattr(args, "h3_fused_elementwise", False):
             transformer.enable_fused_elementwise()
+        if getattr(args, "h3_fused_trainable_adaln", False):
+            transformer.enable_fused_trainable_adaln()
         set_swiglu_chunk_rows = getattr(transformer, "set_swiglu_chunk_rows", None)
         if callable(set_swiglu_chunk_rows):
             set_swiglu_chunk_rows(getattr(args, "h3_swiglu_chunk_rows", 0))
@@ -13433,6 +13435,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_linear_cache_blocks": str(getattr(args, "h3_linear_cache_blocks", 0)),
             "ss_h3_linear_cache_mode": str(getattr(args, "h3_linear_cache_mode", "ffn_out")),
             "ss_h3_varlen_padding": str(bool(getattr(args, "h3_varlen_padding", False))),
+            **({"ss_h3_fused_trainable_adaln": "True"} if getattr(args, "h3_fused_trainable_adaln", False) else {}),
             "ss_h3_fused_indexed_adaln": str(args.h3_fused_indexed_adaln),
             "ss_h3_fused_swiglu": str(args.h3_fused_swiglu),
             "ss_h3_fused_elementwise": str(getattr(args, "h3_fused_elementwise", False)),

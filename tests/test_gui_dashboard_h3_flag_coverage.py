@@ -101,6 +101,7 @@ def test_every_new_h3_training_control_emits_its_flag(tmp_path: Path) -> None:
         "h3_guidance_null_anchor_weight": 0.3,
         "h3_guidance_null_anchor_probability": 0.5,
         "h3_guidance_null_anchor_sigma_min": 0.8,
+        "h3_fused_trainable_adaln": True,
         "h3_fused_elementwise": True,
         "h3_null_anchor_reuse_empty": True,
         "h3_null_anchor_shared_draws": True,
@@ -346,7 +347,7 @@ h3_convrot_int8_fused_bf16_dequant h3_convrot_int8_fwd h3_convrot_int8_lora_fuse
 h3_dop_class_prompt h3_dop_loss_weight h3_dop_probability h3_dop_sigma_min h3_dop_trigger h3_extension_audio_latents
 h3_extension_probability h3_extension_route h3_extension_video_frames h3_field_preservation_steps
 h3_field_preservation_weight h3_fp8_quantization_mode h3_fp8_scaled_mm h3_frame_sigma_jitter h3_frozen_nvfp4
-h3_fuse_frozen_teachers h3_fused_elementwise h3_fused_indexed_adaln h3_fused_qk_norm_rope h3_fused_swiglu
+h3_fuse_frozen_teachers h3_fused_elementwise h3_fused_trainable_adaln h3_fused_indexed_adaln h3_fused_qk_norm_rope h3_fused_swiglu
 h3_gradient_checkpointing_blocks h3_gradient_checkpointing_cpu_offload_pin_memory h3_gradient_checkpointing_swapped
 h3_guidance_audio_scale h3_guidance_cfg_zero h3_guidance_distillation_probability h3_guidance_distillation_scale
 h3_guidance_loss_form h3_guidance_loss_schedule h3_guidance_null_anchor_probability h3_guidance_null_anchor_sigma_min

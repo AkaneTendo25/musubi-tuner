@@ -74,6 +74,7 @@ H3_FFT_ADVANCED_FLAGS = (
     "--no_h3_fused_qk_norm_rope",
     "--h3_fused_indexed_adaln",
     "--no_h3_fused_indexed_adaln",
+    "--h3_fused_trainable_adaln",
     "--h3_fused_elementwise",
     "--h3_measured_variance_weighting",
     "--h3_measured_variance_weight_max",

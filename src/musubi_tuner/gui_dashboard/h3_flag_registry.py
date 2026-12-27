@@ -194,7 +194,7 @@ _GROUPS = {
             "runtime",
             "h3_attn_auto_dispatch h3_attn_autotune h3_fused_qk_norm_rope h3_fused_indexed_adaln h3_fused_swiglu "
             "h3_convrot_int8_fused_bf16_dequant h3_convrot_int8 h3_convrot_int8_fwd h3_convrot_int8_bwd "
-            "h3_convrot_int8_lora_fused h3_varlen_padding h3_fused_elementwise h3_block_sparse_kv_fraction "
+            "h3_convrot_int8_lora_fused h3_varlen_padding h3_fused_elementwise h3_fused_trainable_adaln h3_block_sparse_kv_fraction "
             "h3_block_sparse_threshold h3_block_sparse_start_block h3_block_sparse_block_shape int8_convrot_base "
             "inductor_config compile_cache_size_limit compile_auto_cache_size_limit cuda_allow_tf32 "
             "cuda_cudnn_benchmark ddp_timeout ddp_gradient_as_bucket_view ddp_static_graph "

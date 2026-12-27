@@ -502,6 +502,7 @@ class TrainingConfig(BaseModel):
     h3_guidance_null_anchor_weight: float = 0.0
     h3_guidance_null_anchor_probability: float = 1.0
     h3_guidance_null_anchor_sigma_min: float = 0.0
+    h3_fused_trainable_adaln: bool = False
     h3_fused_elementwise: bool = False
     h3_compile_attention: Literal["inline", "auto", "opaque"] = "inline"
     h3_swiglu_chunk_rows: int = 0

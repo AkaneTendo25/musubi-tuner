@@ -1740,6 +1740,11 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         help="disable the fused Triton SwiGLU kernel and always use the eager silu*gate pair",
     )
     parser.add_argument(
+        "--h3_fused_trainable_adaln",
+        action="store_true",
+        help="Fuse eager CUDA indexed AdaLN and attention residuals with segmented FP32 gradient reductions.",
+    )
+    parser.add_argument(
         "--h3_fused_elementwise",
         action="store_true",
         help=(

@@ -1730,6 +1730,7 @@
 						<FormToggle fieldPath="training.h3_audio_only_spatial_tokens" checked={t.h3_audio_only_spatial_tokens ?? false} onchange={(e) => update('h3_audio_only_spatial_tokens', e.target.checked)} />
 						{#if research}
 						<FormToggle fieldPath="training.h3_adapter_prompt_only" checked={t.h3_adapter_prompt_only ?? false} onchange={(e) => update('h3_adapter_prompt_only', e.target.checked)} />
+						<FormToggle fieldPath="training.h3_fused_trainable_adaln" checked={t.h3_fused_trainable_adaln ?? false} onchange={(e) => update('h3_fused_trainable_adaln', e.target.checked)} />
 						<FormToggle fieldPath="training.h3_fused_elementwise" checked={t.h3_fused_elementwise ?? false} onchange={(e) => update('h3_fused_elementwise', e.target.checked)} />
 						<FormToggle fieldPath="training.h3_train_sigma_bins" checked={t.h3_train_sigma_bins ?? false} onchange={(e) => update('h3_train_sigma_bins', e.target.checked)} />
 						{/if}

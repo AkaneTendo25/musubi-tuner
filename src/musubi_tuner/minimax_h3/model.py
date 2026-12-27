@@ -71,6 +71,7 @@ from musubi_tuner.minimax_h3.selective_checkpoint import (
     projection_region,
     validate_checkpoint_keep,
 )
+from musubi_tuner.minimax_h3.trainable_adaln import try_trainable_adaln
 from musubi_tuner.minimax_h3.triton_kernels import (
     indexed_adaln_fallback_reason,
     try_fused_indexed_adaln_rmsnorm,
@@ -1003,6 +1004,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         )
         self.hidden_size = config.hidden_size
         self.fused_indexed_adaln = False
+        self.fused_trainable_adaln = False
         self.fused_elementwise = False
 
     def _norm_and_modulate(
@@ -1013,6 +1015,12 @@ class MiniMaxH3TransformerBlock(nn.Module):
         scale: torch.Tensor,
         adaln_indices: torch.Tensor,
     ) -> torch.Tensor:
+        if self.fused_trainable_adaln:
+            fused = try_trainable_adaln(
+                hidden_states, norm.weight, shift, scale, adaln_indices, norm.eps, fma=self.fused_elementwise
+            )
+            if fused is not None:
+                return fused
         if self.fused_indexed_adaln:
             fused = try_fused_indexed_adaln_rmsnorm(
                 hidden_states,
@@ -1080,7 +1088,19 @@ class MiniMaxH3TransformerBlock(nn.Module):
                     attention = attn(norm_hidden_states, rotary_emb, attention_mask, attention_mask_is_padding, varlen_metadata)
             with h3_profile_scope("h3.gate"):
                 fused_residual_norm = None
-                if _use_native_residual_boundary(
+                if self.fused_trainable_adaln:
+                    fused_residual_norm = try_trainable_adaln(
+                        hidden_states,
+                        self.norm2.weight,
+                        shift_mlp,
+                        scale_mlp,
+                        adaln_indices,
+                        self.norm2.eps,
+                        branch=attention,
+                        gate=gate_attn,
+                        fma=self.fused_elementwise,
+                    )
+                if fused_residual_norm is None and _use_native_residual_boundary(
                     self.fused_elementwise,
                     self.fused_indexed_adaln,
                     adaln_indices,
@@ -1482,6 +1502,10 @@ class MiniMaxH3Transformer(nn.Module):
     def enable_fused_indexed_adaln(self) -> None:
         for module in self.blocks:
             module.fused_indexed_adaln = True
+
+    def enable_fused_trainable_adaln(self) -> None:
+        for block in self.blocks:
+            block.fused_trainable_adaln = True
 
     def enable_fused_elementwise(self) -> None:
         """AdaLN modulation and gated residuals as ``addcmul`` (one rounding instead of two)."""
