@@ -2493,6 +2493,7 @@ class NetworkTrainer:
         # A dashboard stop is polled at batch boundaries. Keep the flag local
         # so the normal final-state save path can run before exiting.
         dashboard_stop_requested = train_utils.is_dashboard_stop_requested()
+        dashboard_stop_pending = False
         save_request_file = getattr(args, "save_request_file", None)
         save_and_stop_request_file = getattr(args, "save_and_stop_request_file", None)
         checkpoint_stop_requested = False
@@ -2557,6 +2558,7 @@ class NetworkTrainer:
                 self._resume_rng_state = None
 
             epoch_size = len(train_dataloader)
+            in_grad_accum_window = False
             for step, batch in enumerate(train_dataloader):
                 if steps_to_skip_in_epoch > 0:
                     steps_to_skip_in_epoch -= 1
@@ -2566,8 +2568,15 @@ class NetworkTrainer:
                         self._resume_rng_state = None
                     continue
                 if train_utils.is_dashboard_stop_requested():
-                    dashboard_stop_requested = True
-                    break
+                    if in_grad_accum_window:
+                        if not dashboard_stop_pending:
+                            dashboard_stop_pending = True
+                            accelerator.print(
+                                "\nDashboard stop requested mid-accumulation; finishing current gradient accumulation window before stopping."
+                            )
+                    else:
+                        dashboard_stop_requested = True
+                        break
 
                 dashboard_step_started_at = time.perf_counter()
                 measure_cuda_step = (
@@ -2774,17 +2783,28 @@ class NetworkTrainer:
                     logs.update(self.extra_step_logs(args, logs))
                     accelerator.log(logs, step=global_step)
 
-                last_epoch = epoch + 1
-                last_step_in_epoch = step + 1
-                if train_utils.is_dashboard_stop_requested():
-                    dashboard_stop_requested = True
-                    break
+                if accelerator.sync_gradients:
+                    in_grad_accum_window = False
+                    last_epoch = epoch + 1
+                    last_step_in_epoch = step + 1
+                    if dashboard_stop_pending or train_utils.is_dashboard_stop_requested():
+                        dashboard_stop_requested = True
+                        break
+                else:
+                    in_grad_accum_window = True
+                    if train_utils.is_dashboard_stop_requested() and not dashboard_stop_pending:
+                        dashboard_stop_pending = True
+                        accelerator.print(
+                            "\nDashboard stop requested mid-accumulation; finishing current gradient accumulation window before stopping."
+                        )
                 if checkpoint_stop_requested:
                     break
 
                 if global_step >= args.max_train_steps:
                     break
 
+            if dashboard_stop_pending:
+                dashboard_stop_requested = True
             if last_epoch == epoch + 1 and last_step_in_epoch >= len(train_dataloader):
                 last_step_in_epoch = 0
             if dashboard_stop_requested or checkpoint_stop_requested:

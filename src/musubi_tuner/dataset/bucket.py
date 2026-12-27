@@ -4,7 +4,7 @@ import math
 import os
 import random
 import re
-from typing import TYPE_CHECKING, Any, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Optional, Tuple
 
 import numpy as np
 import torch
@@ -171,6 +171,34 @@ class BucketSelector:
         return bucket_width, bucket_height
 
 
+def estimate_h3_bucket_tokens(bucket_reso: tuple[Any, ...]) -> Optional[int]:
+    """Estimate packed H3 DiT token count (video + audio rows) for a bucket key."""
+    if len(bucket_reso) < 2:
+        return None
+    try:
+        width = int(bucket_reso[0])
+        height = int(bucket_reso[1])
+    except (TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    from musubi_tuner.minimax_h3.architecture import CANVAS_MULTIPLE, temporal_shape
+
+    if width % CANVAS_MULTIPLE != 0 or height % CANVAS_MULTIPLE != 0:
+        return None
+    spatial_rows = (width // CANVAS_MULTIPLE) * (height // CANVAS_MULTIPLE)
+    if len(bucket_reso) >= 3 and isinstance(bucket_reso[2], int) and not isinstance(bucket_reso[2], bool):
+        frame_count = int(bucket_reso[2])
+        if frame_count <= 1:
+            return spatial_rows
+        try:
+            shape = temporal_shape(frame_count)
+        except ValueError:
+            return None
+        return shape.video_latent_frames * spatial_rows + shape.audio_latent_frames
+    return spatial_rows
+
+
 class BucketBatchManager:
     def __init__(
         self, bucketed_item_info: dict[tuple[Any], list[ItemInfo]], batch_size: int, num_timestep_buckets: Optional[int] = None
@@ -207,12 +235,164 @@ class BucketBatchManager:
         # do no shuffle here to avoid multiple datasets have different order
         # self.shuffle()
 
+    def get_bucket_diagnostics(
+        self,
+        *,
+        small_bucket_max_items: Optional[int] = None,
+        max_files_per_bucket: int = 20,
+        pack_tokens: Optional[int] = None,
+        tokens_per_bucket_fn: Optional[Callable[[tuple[Any, ...]], Optional[int]]] = None,
+    ) -> dict[str, Any]:
+        """Return per-bucket fill ratios, file lists, smallest buckets, and optional packing utilization."""
+        small_threshold = small_bucket_max_items if small_bucket_max_items is not None else max(self.batch_size, 2)
+        token_fn = tokens_per_bucket_fn
+        if token_fn is None and pack_tokens is not None:
+            token_fn = estimate_h3_bucket_tokens
+
+        bucket_rows: list[dict[str, Any]] = []
+        total_items = 0
+        total_unique_items = 0
+        total_batches = 0
+        underfilled_buckets = 0
+        small_buckets = 0
+
+        total_tokens = 0
+        total_pack_capacity = 0
+        unpaired_tail_clips = 0
+        overflow_clips = 0
+        max_clip_tokens: Optional[int] = None
+        most_expensive_bucket: Optional[list[Any]] = None
+        most_expensive_files: list[str] = []
+
+        for bucket_reso in self.bucket_resos:
+            bucket = self.buckets[bucket_reso]
+            count = len(bucket)
+            num_batches = math.ceil(count / self.batch_size) if count > 0 else 0
+            tail_items = count % self.batch_size
+            capacity = num_batches * self.batch_size
+            fill_ratio = (count / capacity) if capacity > 0 else 1.0
+            underfilled = (tail_items > 0) or (0 < count < self.batch_size)
+
+            seen_files: list[str] = []
+            seen_set: set[str] = set()
+            for item in bucket:
+                label = getattr(item, "item_key", "") or os.path.basename(getattr(item, "latent_cache_path", "") or "")
+                if label and label not in seen_set:
+                    seen_set.add(label)
+                    seen_files.append(label)
+            seen_files.sort()
+            unique_count = len(seen_files) if seen_files else count
+            shown_files = seen_files[: max(0, max_files_per_bucket)]
+            truncated_files = max(0, len(seen_files) - len(shown_files))
+
+            total_items += count
+            total_unique_items += unique_count
+            total_batches += num_batches
+            if underfilled:
+                underfilled_buckets += 1
+            if unique_count < small_threshold or count < self.batch_size:
+                small_buckets += 1
+
+            row: dict[str, Any] = {
+                "bucket": list(bucket_reso),
+                "count": count,
+                "unique_count": unique_count,
+                "batch_size": self.batch_size,
+                "num_batches": num_batches,
+                "tail_items": tail_items,
+                "fill_ratio": round(fill_ratio, 4),
+                "underfilled": underfilled,
+                "files": shown_files,
+                "truncated_files": truncated_files,
+            }
+
+            est_tokens = token_fn(bucket_reso) if token_fn is not None else None
+            if est_tokens is not None:
+                row["estimated_tokens_per_clip"] = est_tokens
+                row["batch_tokens"] = est_tokens * min(count, self.batch_size)
+                row["tail_batch_tokens"] = est_tokens * tail_items if tail_items > 0 else row["batch_tokens"]
+                bucket_total_tokens = est_tokens * count
+                total_tokens += bucket_total_tokens
+                if max_clip_tokens is None or est_tokens > max_clip_tokens:
+                    max_clip_tokens = est_tokens
+                    most_expensive_bucket = list(bucket_reso)
+                    most_expensive_files = shown_files[:5]
+                if self.batch_size > 1 and tail_items == 1:
+                    unpaired_tail_clips += 1
+                if pack_tokens is not None and pack_tokens > 0 and num_batches > 0:
+                    bucket_pack_cap = num_batches * pack_tokens
+                    total_pack_capacity += bucket_pack_cap
+                    row["pack_utilization"] = round(bucket_total_tokens / bucket_pack_cap, 4)
+                    if est_tokens > pack_tokens:
+                        overflow_clips += count
+                        row["overflow_clips"] = count
+            bucket_rows.append(row)
+
+        total_capacity = total_batches * self.batch_size
+        overall_fill_ratio = (total_items / total_capacity) if total_capacity > 0 else 1.0
+        smallest_buckets = sorted(
+            bucket_rows,
+            key=lambda entry: (entry["unique_count"], entry["count"], entry["fill_ratio"], tuple(str(v) for v in entry["bucket"])),
+        )
+
+        summary: dict[str, Any] = {
+            "total_buckets": len(bucket_rows),
+            "unique_shapes": len(bucket_rows),
+            "total_items": total_items,
+            "unique_items": total_unique_items,
+            "total_batches": total_batches,
+            "batch_size": self.batch_size,
+            "underfilled_buckets": underfilled_buckets,
+            "small_buckets": small_buckets,
+            "overall_fill_ratio": round(overall_fill_ratio, 4),
+        }
+        if max_clip_tokens is not None:
+            summary["total_tokens"] = total_tokens
+            summary["max_clip_tokens"] = max_clip_tokens
+            summary["most_expensive_bucket"] = most_expensive_bucket
+            summary["most_expensive_files"] = most_expensive_files
+            summary["unpaired_tail_clips"] = unpaired_tail_clips
+        if pack_tokens is not None and pack_tokens > 0:
+            summary["pack_tokens"] = pack_tokens
+            summary["overall_pack_utilization"] = round(total_tokens / total_pack_capacity, 4) if total_pack_capacity > 0 else 0.0
+            summary["overflow_clips"] = overflow_clips
+
+        return {
+            "buckets": bucket_rows,
+            "smallest_buckets": smallest_buckets,
+            "summary": summary,
+        }
+
     def show_bucket_info(self):
         for bucket_reso in self.bucket_resos:
             bucket = self.buckets[bucket_reso]
             logger.info(f"bucket: {bucket_reso}, count: {len(bucket)}")
 
         logger.info(f"total batches: {len(self)}")
+        diag = self.get_bucket_diagnostics(max_files_per_bucket=5)
+        summary = diag["summary"]
+        if summary["underfilled_buckets"] > 0 or (self.batch_size > 1 and summary["small_buckets"] > 0):
+            logger.info(
+                "bucket fill summary: overall_fill=%.1f%%, underfilled_buckets=%d/%d, small_buckets=%d",
+                summary["overall_fill_ratio"] * 100.0,
+                summary["underfilled_buckets"],
+                summary["total_buckets"],
+                summary["small_buckets"],
+            )
+            for row in diag["smallest_buckets"][:5]:
+                if not row["underfilled"] and row["unique_count"] >= max(self.batch_size, 2):
+                    continue
+                files_preview = ", ".join(row["files"])
+                if row["truncated_files"] > 0:
+                    files_preview = f"{files_preview} (+{row['truncated_files']} more)"
+                logger.info(
+                    "  small/underfilled bucket %s: unique=%d count=%d fill=%.1f%% files=[%s]",
+                    tuple(row["bucket"]),
+                    row["unique_count"],
+                    row["count"],
+                    row["fill_ratio"] * 100.0,
+                    files_preview,
+                )
 
     def shuffle(self):
         # shuffle each bucket

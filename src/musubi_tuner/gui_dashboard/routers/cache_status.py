@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
 import re
-from collections import Counter
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from musubi_tuner.dataset.architectures import ARCHITECTURE_MINIMAX_H3
+from musubi_tuner.dataset.bucket import estimate_h3_bucket_tokens
 from musubi_tuner.dataset.media_utils import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 from musubi_tuner.gui_dashboard.project_schema import DatasetEntry, ProjectConfig
 
@@ -49,6 +51,17 @@ def _requires_audio(config: ProjectConfig, entry: DatasetEntry) -> bool:
 class CacheBucketStatus(BaseModel):
     bucket: str
     count: int
+    resolution: str | None = None
+    frames: int | None = None
+    batch_size: int = 1
+    num_batches: int = 0
+    tail_items: int = 0
+    fill_ratio: float = 1.0
+    underfilled: bool = False
+    files: list[str] = Field(default_factory=list)
+    truncated_files: int = 0
+    estimated_tokens_per_clip: int | None = None
+    pack_utilization: float | None = None
 
 
 class CacheDatasetStatus(BaseModel):
@@ -70,6 +83,8 @@ class CacheDatasetStatus(BaseModel):
     stale_audio: int = 0
     orphan_latent: int = 0
     buckets: list[CacheBucketStatus] = Field(default_factory=list)
+    smallest_buckets: list[CacheBucketStatus] = Field(default_factory=list)
+    packing_summary: dict[str, Any] | None = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -200,13 +215,147 @@ def _matched_source_count(cache_stems: set[str], source_keys: set[str]) -> int:
     )
 
 
-def _bucket_counts(latent_files: list[Path], architecture: str) -> list[CacheBucketStatus]:
-    counts: Counter[str] = Counter()
-    pattern = re.compile(rf"_(\d+x\d+)_{re.escape(architecture)}\.safetensors$")
+def _resolve_bucket_file_label(
+    cache_file: Path,
+    latent_suffix: str,
+    source_by_stem: dict[str, Path] | None,
+) -> str:
+    if source_by_stem:
+        stem = cache_file.name[: -len(latent_suffix)]
+        stem = re.sub(r"_(\d+x\d+)$", "", stem)
+        source = source_by_stem.get(stem)
+        if source is None:
+            stem_no_window = re.sub(r"_\d+-\d+(?:-\d+)?$", "", stem)
+            source = source_by_stem.get(stem_no_window)
+        if source is None:
+            source = next((path for key, path in source_by_stem.items() if stem.startswith(f"{key}_")), None)
+        if source is not None:
+            return str(source)
+    return str(cache_file)
+
+
+def _bucket_counts(
+    latent_files: list[Path],
+    architecture: str,
+    *,
+    batch_size: int = 1,
+    pack_clips: bool = False,
+    pack_tokens: int | None = None,
+    max_files_per_bucket: int = 20,
+    source_by_stem: dict[str, Path] | None = None,
+) -> tuple[list[CacheBucketStatus], list[CacheBucketStatus], dict[str, Any] | None]:
+    batch_size = max(1, int(batch_size or 1))
+    latent_suffix = f"_{architecture}.safetensors"
+    video_pattern = re.compile(rf"_\d+-(\d+)(?:-\d+)?_(\d+)x(\d+)_{re.escape(architecture)}\.safetensors$")
+    image_pattern = re.compile(rf"_(\d+)x(\d+)_{re.escape(architecture)}\.safetensors$")
+
+    grouped: dict[tuple[str, str | None, int | None, tuple[int, ...] | None], list[str]] = {}
     for path in latent_files:
-        match = pattern.search(path.name)
-        counts[match.group(1) if match else "unknown"] += 1
-    return [CacheBucketStatus(bucket=bucket, count=count) for bucket, count in sorted(counts.items())]
+        video_match = video_pattern.search(path.name)
+        if video_match:
+            frames = int(video_match.group(1))
+            width = int(video_match.group(2))
+            height = int(video_match.group(3))
+            resolution = f"{width}x{height}"
+            label = f"{resolution}x{frames}f"
+            key = (label, resolution, frames, (width, height, frames))
+        else:
+            image_match = image_pattern.search(path.name)
+            if image_match:
+                width = int(image_match.group(1))
+                height = int(image_match.group(2))
+                resolution = f"{width}x{height}"
+                key = (resolution, resolution, None, (width, height))
+            else:
+                key = ("unknown", None, None, None)
+        grouped.setdefault(key, []).append(_resolve_bucket_file_label(path, latent_suffix, source_by_stem))
+
+    buckets: list[CacheBucketStatus] = []
+    total_tokens = 0
+    total_pack_capacity = 0
+    unpaired_tail_clips = 0
+    overflow_clips = 0
+    max_clip_tokens: int | None = None
+    most_expensive_bucket: str | None = None
+    most_expensive_files: list[str] = []
+
+    for (label, resolution, frames, reso_tuple), raw_files in sorted(grouped.items(), key=lambda pair: pair[0][0]):
+        count = len(raw_files)
+        num_batches = math.ceil(count / batch_size) if count > 0 else 0
+        tail_items = count % batch_size
+        capacity = num_batches * batch_size
+        fill_ratio = round(count / capacity, 4) if capacity > 0 else 1.0
+        underfilled = (tail_items > 0) or (0 < count < batch_size)
+        unique_files = sorted(set(raw_files))
+        shown_files = unique_files[: max(0, max_files_per_bucket)]
+        truncated_files = max(0, len(unique_files) - len(shown_files))
+
+        est_tokens: int | None = None
+        pack_utilization: float | None = None
+        if architecture == ARCHITECTURE_MINIMAX_H3 and reso_tuple is not None:
+            est_tokens = estimate_h3_bucket_tokens(reso_tuple)
+        if est_tokens is not None:
+            bucket_tokens = est_tokens * count
+            total_tokens += bucket_tokens
+            if max_clip_tokens is None or est_tokens > max_clip_tokens:
+                max_clip_tokens = est_tokens
+                most_expensive_bucket = label
+                most_expensive_files = shown_files[:5]
+            if batch_size > 1 and tail_items == 1:
+                unpaired_tail_clips += 1
+            if pack_tokens is not None and pack_tokens > 0 and num_batches > 0:
+                bucket_pack_cap = num_batches * pack_tokens
+                total_pack_capacity += bucket_pack_cap
+                pack_utilization = round(bucket_tokens / bucket_pack_cap, 4)
+                if est_tokens > pack_tokens:
+                    overflow_clips += count
+
+        buckets.append(
+            CacheBucketStatus(
+                bucket=label,
+                count=count,
+                resolution=resolution,
+                frames=frames,
+                batch_size=batch_size,
+                num_batches=num_batches,
+                tail_items=tail_items,
+                fill_ratio=fill_ratio,
+                underfilled=underfilled,
+                files=shown_files,
+                truncated_files=truncated_files,
+                estimated_tokens_per_clip=est_tokens,
+                pack_utilization=pack_utilization,
+            )
+        )
+
+    smallest = sorted(buckets, key=lambda item: (item.count, item.fill_ratio, item.bucket))[:10]
+
+    packing_summary: dict[str, Any] | None = None
+    if buckets and (pack_clips or (pack_tokens is not None and pack_tokens > 0) or max_clip_tokens is not None):
+        total_items = sum(item.count for item in buckets)
+        total_batches = sum(item.num_batches for item in buckets)
+        total_capacity = total_batches * batch_size
+        packing_summary = {
+            "unique_shapes": len(buckets),
+            "total_items": total_items,
+            "total_batches": total_batches,
+            "underfilled_buckets": sum(1 for item in buckets if item.underfilled),
+            "overall_fill_ratio": round(total_items / total_capacity, 4) if total_capacity > 0 else 1.0,
+            "unpaired_tail_clips": unpaired_tail_clips,
+        }
+        if max_clip_tokens is not None:
+            packing_summary["total_tokens"] = total_tokens
+            packing_summary["max_clip_tokens"] = max_clip_tokens
+            packing_summary["most_expensive_bucket"] = most_expensive_bucket
+            packing_summary["most_expensive_files"] = most_expensive_files
+        if pack_tokens is not None and pack_tokens > 0:
+            packing_summary["pack_tokens"] = pack_tokens
+            packing_summary["overall_pack_utilization"] = (
+                round(total_tokens / total_pack_capacity, 4) if total_pack_capacity > 0 else 0.0
+            )
+            packing_summary["overflow_clips"] = overflow_clips
+
+    return buckets, smallest, packing_summary
 
 
 def _stale_count(cache_files: list[Path], source_by_stem: dict[str, Path], suffix: str) -> int:
@@ -236,6 +385,8 @@ def _scan_entry(
     require_audio: bool,
     architecture: str = ARCH,
     audio_embedded: bool = False,
+    pack_clips: bool = False,
+    pack_tokens: int | None = None,
 ) -> CacheDatasetStatus:
     cache_dir_text = _default_cache_dir(entry)
     row = CacheDatasetStatus(
@@ -292,14 +443,30 @@ def _scan_entry(
     row.stale_text = _stale_count(text_files, source_by_stem, text_suffix)
     row.stale_audio = _stale_count(audio_files, source_by_stem, audio_suffix)
     row.orphan_latent = sum(1 for stem in latent_stems if not _matches_source(stem, source_keys)) if source_keys else 0
-    row.buckets = _bucket_counts(latent_files, architecture)
+    row.buckets, row.smallest_buckets, row.packing_summary = _bucket_counts(
+        latent_files,
+        architecture,
+        batch_size=max(1, int(getattr(entry, "batch_size", None) or 1)),
+        pack_clips=pack_clips,
+        pack_tokens=pack_tokens,
+        source_by_stem=source_by_stem,
+    )
     return row
+
+
+def _h3_pack_settings(config: ProjectConfig) -> tuple[bool, int | None]:
+    h3_fft = getattr(config, "h3_full_finetune", None)
+    if h3_fft is not None and getattr(h3_fft, "h3_pack_clips", False):
+        tokens = getattr(h3_fft, "h3_pack_tokens", None)
+        return True, int(tokens) if tokens else None
+    return False, None
 
 
 @router.get("/status", response_model=CacheStatusResponse)
 async def cache_status(request: Request):
     config = _project_config(request)
     architecture, audio_embedded = _cache_layout(config)
+    pack_clips, pack_tokens = _h3_pack_settings(config)
     rows: list[CacheDatasetStatus] = []
     for index, entry in enumerate(config.dataset.datasets):
         rows.append(
@@ -310,6 +477,8 @@ async def cache_status(request: Request):
                 require_audio=_requires_audio(config, entry),
                 architecture=architecture,
                 audio_embedded=audio_embedded,
+                pack_clips=pack_clips,
+                pack_tokens=pack_tokens,
             )
         )
     for index, entry in enumerate(config.dataset.validation_datasets):
@@ -321,6 +490,8 @@ async def cache_status(request: Request):
                 require_audio=_requires_audio(config, entry),
                 architecture=architecture,
                 audio_embedded=audio_embedded,
+                pack_clips=pack_clips,
+                pack_tokens=pack_tokens,
             )
         )
 

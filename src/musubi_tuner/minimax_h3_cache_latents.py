@@ -12,6 +12,7 @@ from safetensors import safe_open
 from musubi_tuner import cache_latents
 from musubi_tuner.dataset import config_utils
 from musubi_tuner.dataset.image_video_dataset import ItemInfo
+from musubi_tuner.minimax_h3.architecture import IMAGE_FRAME_COUNT, VIDEO_SPATIAL_COMPRESSION, temporal_shape
 from musubi_tuner.minimax_h3.backend import create_latent_encoder
 from musubi_tuner.minimax_h3.cache import (
     H3_AUDIO_LOSS_MASK_KEY,
@@ -55,6 +56,24 @@ H3_LOSS_MASK_POOLING_KEY = "loss_mask_pooling_mode"
 H3_LOSS_MASK_POOLING_CODES = {"max": 0, "average": 1, "nearest": 2}
 
 
+def _expected_video_latent_frames(item: ItemInfo, *, one_frame: bool, still: bool) -> int | None:
+    if one_frame:
+        target_slots = getattr(item, "h3_one_frame_target_indices", None)
+        return len(target_slots) if target_slots is not None else IMAGE_FRAME_COUNT
+    if still:
+        return IMAGE_FRAME_COUNT
+    pixel_frames = getattr(item, "h3_image_frame_count", None)
+    if pixel_frames is None:
+        pixel_frames = getattr(item, "frame_count", None)
+    if pixel_frames is None:
+        content = getattr(item, "content", None)
+        if content is not None and getattr(content, "ndim", 0) >= 4:
+            pixel_frames = int(content.shape[0])
+    if pixel_frames is None:
+        return None
+    return temporal_shape(int(pixel_frames)).video_latent_frames
+
+
 def _target_schema_matches(item: ItemInfo, keys: set[str], one_frame: bool) -> bool:
     mode = getattr(item, "h3_target_mode", "av")
     target = next((asset for asset in getattr(item, "h3_media_assets", ()) if asset.role == "target"), None)
@@ -67,6 +86,26 @@ def _target_schema_matches(item: ItemInfo, keys: set[str], one_frame: bool) -> b
         return False
     if (H3_AUDIO_LOSS_MASK_KEY in keys) != audio or (f"{H3_VIDEO_GEOMETRY_KEY}_int64" in keys) != (not video):
         return False
+
+    bucket_size = getattr(item, "bucket_size", None)
+    expected_hw: tuple[int, int] | None = None
+    if bucket_size is not None and len(bucket_size) >= 2:
+        expected_hw = (int(bucket_size[1]) // VIDEO_SPATIAL_COMPRESSION, int(bucket_size[0]) // VIDEO_SPATIAL_COMPRESSION)
+
+    if video:
+        video_match = re.fullmatch(r"latents_(\d+)x(\d+)x(\d+)_.+", next(iter(video_keys)))
+        if video_match is None:
+            return False
+        cached_f, cached_h, cached_w = (int(part) for part in video_match.groups())
+        if expected_hw is not None and (cached_h, cached_w) != expected_hw:
+            return False
+        try:
+            expected_f = _expected_video_latent_frames(item, one_frame=one_frame, still=still)
+        except (TypeError, ValueError):
+            return False
+        if expected_f is not None and cached_f != expected_f:
+            return False
+
     # Conditioning masks are read at training time. Only loss masks are cached.
     masked = video and getattr(item, "loss_mask_content", None) is not None
     if "conditioning_mask" in keys or ("video_loss_mask" in keys) != masked:
@@ -85,9 +124,18 @@ def _target_schema_matches(item: ItemInfo, keys: set[str], one_frame: bool) -> b
     if {key for key in keys if key.startswith("one_frame_")} != expected_slots:
         return False
     other = {key for key in keys if key.startswith("latents_")} - video_keys - audio_keys
-    return len(other) == len(controls) and all(
-        key.startswith(f"latents_cond_{index:03d}_") for index, key in enumerate(sorted(other))
-    )
+    if len(other) != len(controls):
+        return False
+    for index, key in enumerate(sorted(other)):
+        if not key.startswith(f"latents_cond_{index:03d}_"):
+            return False
+        if expected_hw is not None:
+            cond_match = re.fullmatch(rf"latents_cond_{index:03d}_(\d+)x(\d+)x(\d+)_.+", key)
+            if cond_match is not None:
+                _, cond_h, cond_w = (int(part) for part in cond_match.groups())
+                if (cond_h, cond_w) != expected_hw:
+                    return False
+    return True
 
 
 def _reference_keys(item: ItemInfo, args: argparse.Namespace, dtype: str) -> set[str]:

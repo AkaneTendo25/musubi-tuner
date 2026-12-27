@@ -84,8 +84,15 @@ def verify_faster_cache_plan(
     return None
 
 
-def _validate_h3_cache_pair(latent_path: str, text_path: str) -> None:
-    from musubi_tuner.minimax_h3.image_training import H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY
+def _validate_h3_cache_pair(
+    latent_path: str,
+    text_path: str,
+    *,
+    expected_bucket_size: Optional[tuple[int, int]] = None,
+    expected_frame_count: Optional[int] = None,
+) -> None:
+    from musubi_tuner.minimax_h3.architecture import VIDEO_SPATIAL_COMPRESSION, temporal_shape
+    from musubi_tuner.minimax_h3.image_training import H3_ONE_FRAME_CACHE_FORMAT, H3_ONE_FRAME_CONTENT_FINGERPRINT_KEY
     from musubi_tuner.minimax_h3.references import REFERENCE_FINGERPRINT_KEY
 
     reference_kinds_prefix = "varlen_mmh3_reference_kinds"
@@ -116,6 +123,33 @@ def _validate_h3_cache_pair(latent_path: str, text_path: str) -> None:
             "MiniMax H3 reference-video preprocessing changed and the latent/text caches are stale or mismatched; "
             f"rebuild both caches: {latent_path} and {text_path}"
         )
+    if expected_bucket_size is not None:
+        video_keys = [key for key in latent_keys if re.fullmatch(r"latents_(\d+)x(\d+)x(\d+)_.+", key)]
+        if len(video_keys) == 1:
+            match = re.fullmatch(r"latents_(\d+)x(\d+)x(\d+)_.+", video_keys[0])
+            assert match is not None
+            cached_f, cached_h, cached_w = (int(part) for part in match.groups())
+            expected_w = int(expected_bucket_size[0]) // VIDEO_SPATIAL_COMPRESSION
+            expected_h = int(expected_bucket_size[1]) // VIDEO_SPATIAL_COMPRESSION
+            if (cached_h, cached_w) != (expected_h, expected_w):
+                raise ValueError(
+                    f"MiniMax H3 latent cache resolution {cached_w * VIDEO_SPATIAL_COMPRESSION}x"
+                    f"{cached_h * VIDEO_SPATIAL_COMPRESSION} (latent {cached_h}x{cached_w}) does not match "
+                    f"configured target bucket {expected_bucket_size[0]}x{expected_bucket_size[1]}; "
+                    f"rebuild latent cache: {latent_path}"
+                )
+            if (
+                expected_frame_count is not None
+                and latent_metadata.get("h3_cache_format") != H3_ONE_FRAME_CACHE_FORMAT
+                and expected_frame_count >= 5
+            ):
+                expected_f = temporal_shape(int(expected_frame_count)).video_latent_frames
+                if cached_f != expected_f:
+                    raise ValueError(
+                        f"MiniMax H3 latent cache frame count ({cached_f} latent frames) does not match "
+                        f"expected {expected_f} latent frames for {expected_frame_count} video frames; "
+                        f"rebuild latent cache: {latent_path}"
+                    )
 
 
 from musubi_tuner.dataset.architectures import *  # noqa: F401,F403
@@ -807,10 +841,9 @@ class ImageDataset(BaseDataset):
             if not os.path.exists(text_encoder_output_cache_file):
                 logger.warning(f"Text encoder output cache file not found: {text_encoder_output_cache_file}")
                 continue
-            if self.architecture == ARCHITECTURE_MINIMAX_H3:
-                _validate_h3_cache_pair(cache_file, text_encoder_output_cache_file)
-
             bucket_reso = bucket_selector.get_bucket_resolution(image_size)
+            if self.architecture == ARCHITECTURE_MINIMAX_H3:
+                _validate_h3_cache_pair(cache_file, text_encoder_output_cache_file, expected_bucket_size=bucket_reso)
 
             if self.architecture == ARCHITECTURE_FRAMEPACK or self.architecture == ARCHITECTURE_WAN:
                 # we need to split the bucket with latent window size and optional 1f clean indices, zero post
@@ -1238,10 +1271,14 @@ class VideoDataset(BaseDataset):
             if not os.path.exists(text_encoder_output_cache_file):
                 logger.warning(f"Text encoder output cache file not found: {text_encoder_output_cache_file}")
                 continue
-            if self.architecture == ARCHITECTURE_MINIMAX_H3:
-                _validate_h3_cache_pair(cache_file, text_encoder_output_cache_file)
-
             bucket_reso = bucket_selector.get_bucket_resolution(image_size)
+            if self.architecture == ARCHITECTURE_MINIMAX_H3:
+                _validate_h3_cache_pair(
+                    cache_file,
+                    text_encoder_output_cache_file,
+                    expected_bucket_size=bucket_reso,
+                    expected_frame_count=frame_count,
+                )
             bucket_reso = (*bucket_reso, frame_count)
             item_info = ItemInfo(item_key, "", image_size, bucket_reso, frame_count=frame_count, latent_cache_path=cache_file)
             item_info.text_encoder_output_cache_path = text_encoder_output_cache_file
