@@ -182,6 +182,36 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         if getattr(args, "h3_adapter_ema_decay", 0.0) > 0 or getattr(args, "h3_validate_ema", False):
             raise ValueError("--h3_adapter_ema_decay and --h3_validate_ema require LoRA adapters, unavailable in dense FFT")
         self._validate_fused_precision(args)
+        draws = getattr(args, "h3_sequential_draws", 0)
+        packing = getattr(args, "h3_pack_clips", False)
+        capacity = getattr(args, "h3_pack_tokens", 0)
+        if capacity < 0 or (capacity and not packing):
+            raise ValueError("--h3_pack_tokens requires --h3_pack_clips and a nonnegative capacity")
+        if packing and getattr(args, "h3_caption_dropout_rate", 0.0) > 0:
+            raise ValueError("--h3_pack_clips requires --h3_caption_dropout_rate 0")
+        if packing and (
+            getattr(args, "h3_block_sparse_kv_fraction", 0) > 0
+            or getattr(args, "h3_block_sparse_threshold", 0) > 0
+            or getattr(args, "h3_sparse_router", False)
+            or getattr(args, "h3_sparse_teacher_loss_weight", 0) > 0
+            or getattr(args, "h3_miowtion_predictor", None)
+            or getattr(args, "h3_int8_attention", "off") == "train"
+        ):
+            raise ValueError("--h3_pack_clips is incompatible with sparse attention and --h3_int8_attention train")
+        if draws or packing:
+            if getattr(args, "h3_checkpoint_keep", "none") != "none":
+                raise ValueError("Grouped training requires --h3_checkpoint_keep none")
+            if getattr(args, "h3_attention_cache_blocks", 0) or getattr(args, "h3_linear_cache_blocks", 0):
+                raise ValueError("Grouped training requires attention and linear caches disabled")
+            if packing and (draws or getattr(args, "h3_multi_timestep_per_clip", False)):
+                raise ValueError("--h3_pack_clips requires distinct clips, not repeated timesteps")
+            args.h3_batched_microbatch = True
+        if draws:
+            if draws < 2:
+                raise ValueError("--h3_sequential_draws requires at least two draws")
+            if args.block_swap_trainable_ring and args.block_swap_ring_size < 3:
+                raise ValueError("--h3_sequential_draws requires --block_swap_ring_size >= 3")
+            args.h3_multi_timestep_per_clip = True
         if getattr(args, "h3_immiscible", False) and getattr(args, "h3_multi_timestep_per_clip", False):
             raise ValueError("--h3_immiscible cannot be combined with --h3_multi_timestep_per_clip")
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
@@ -485,18 +515,19 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         if getattr(args, "h3_multi_timestep_per_clip", False):
             if latents.ndim != 5 or latents.shape[0] != 1:
                 raise ValueError("--h3_multi_timestep_per_clip requires one video clip per dataset batch")
+            draws = getattr(args, "h3_sequential_draws", 0) or 2
             # The plain objective slices these read-only fields before packing.
             # Only the draws and the derived noisy states need independent storage.
             batch = {
-                key: value.expand(2, *value.shape[1:])
+                key: value.expand(draws, *value.shape[1:])
                 if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == 1
-                else value * 2
+                else value * draws
                 if isinstance(value, (list, tuple)) and len(value) == 1
                 else value
                 for key, value in batch.items()
             }
-            latents = latents.expand(2, *latents.shape[1:])
-            noise = torch.cat((noise, torch.randn_like(noise)))
+            latents = latents.expand(draws, *latents.shape[1:])
+            noise = torch.cat([noise, *(torch.randn_like(noise) for _ in range(draws - 1))])
         if getattr(args, "block_swap_trainable_ring", False) and args.gradient_accumulation_steps > 1:
             # Inside accelerator.accumulate, the fused optimizer steps only on sync.
             ring = accelerator.unwrap_model(network).transformer.offloader

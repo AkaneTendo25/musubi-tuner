@@ -1146,6 +1146,7 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         "h3_split_trainable_ring",
         "h3_defer_ring_writeback",
         "h3_multi_timestep_per_clip",
+        "h3_pack_clips",
         "h3_immiscible",
         "skip_final_save",
         "save_state",
@@ -1156,7 +1157,14 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         cmd.append("--no_mem_eff_save")
     if "h3_text_visual_max_pixels" not in advanced and (pixels := _h3_cache_identity(c).h3_text_visual_max_pixels):
         cmd += ["--h3_text_visual_max_pixels", str(pixels)]
-    for name in ("h3_linear_cache_blocks", "h3_linear_cache_mode", "h3_linear_cache_max_ram_gib", "h3_freeze_blocks"):
+    for name in (
+        "h3_sequential_draws",
+        "h3_pack_tokens",
+        "h3_linear_cache_blocks",
+        "h3_linear_cache_mode",
+        "h3_linear_cache_max_ram_gib",
+        "h3_freeze_blocks",
+    ):
         value = getattr(t, name)
         if value != type(t).model_fields[name].default:
             cmd += [f"--{name}", str(value)]

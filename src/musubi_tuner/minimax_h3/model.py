@@ -138,6 +138,12 @@ except (ImportError, AttributeError):
     flash_attn_varlen_func = None
 
 
+try:
+    from torch.nn.attention.varlen import varlen_attn as _torch_varlen
+except ImportError:
+    _torch_varlen = None
+
+
 def _flash_varlen_supported(query: torch.Tensor) -> bool:
     return query.is_cuda and query.dtype in (torch.float16, torch.bfloat16)
 
@@ -372,6 +378,13 @@ def _varlen_metadata(key_valid: torch.Tensor, padding: tuple[int, ...] | None = 
 
 
 @dataclass
+class _ClipSegments:
+    offsets: torch.Tensor
+    maximum: int
+    mask: torch.Tensor | None
+
+
+@dataclass
 class MiniMaxH3PackedState:
     """One embedded packed sequence, as the block loop reads and rewrites it.
 
@@ -391,7 +404,45 @@ class MiniMaxH3PackedState:
     audio_indices: torch.Tensor
     reference_sparse_layout: H3ReferenceSparseLayout | None = None
     attention_mask_is_padding: bool = False
-    varlen_metadata: _VarlenMetadata | None = None
+    varlen_metadata: _VarlenMetadata | _ClipSegments | None = None
+
+
+def _pack_clip_states(states: Sequence[MiniMaxH3PackedState], bucket: int) -> MiniMaxH3PackedState:
+    """Join independently refined clips for the transformer stack only."""
+    from dataclasses import replace
+
+    if any(s.hidden_states.size(0) != 1 or s.attention_mask is not None or s.reference_sparse_layout is not None for s in states):
+        raise ValueError("Clip packing requires unpadded single clips without custom attention masks")
+    lengths = [s.hidden_states.size(1) for s in states]
+    total = sum(lengths)
+    pad = (bucket or total) - total
+    if pad < 0:
+        raise ValueError(f"--h3_pack_tokens={bucket} cannot fit {total} tokens")
+    indices = []
+    offset = 0
+    for state in states:
+        indices.append(state.adaln_indices.reshape(-1) + offset)
+        offset += state.timestep_embedding.size(0) * MINIMAX_H3_MODALITY_COUNT
+    hidden = torch.cat([s.hidden_states for s in states], dim=1)
+    rotary = tuple(F.pad(torch.cat(parts), (0, 0, 0, pad)) for parts in zip(*(s.rotary_emb for s in states)))
+    # Keep the offset tensor shape constant even for an exactly full bucket.
+    offsets = torch.tensor([0, *lengths, *([pad] if bucket else [])], dtype=torch.int32, device="cpu").cumsum(0, dtype=torch.int32)
+    offsets = offsets.to(hidden.device, non_blocking=True)
+    mask = None
+    if (flash_attn_varlen_func is None and _torch_varlen is None) or not (
+        _flash_varlen_supported(hidden) or (hidden.is_cuda and torch.is_autocast_enabled("cuda"))
+    ):
+        rows = torch.arange(total + pad, device=hidden.device)
+        segment = torch.bucketize(rows, offsets[1:], right=True)
+        mask = segment[:, None] == segment[None, :]
+    return replace(
+        states[0],
+        hidden_states=F.pad(hidden, (0, 0, 0, pad)),
+        timestep_embedding=torch.cat([s.timestep_embedding for s in states]),
+        adaln_indices=F.pad(torch.cat(indices), (0, pad)),
+        rotary_emb=rotary,
+        varlen_metadata=_ClipSegments(offsets, bucket or max(lengths), mask),
+    )
 
 
 def _apply_rotary_emb(hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -587,7 +638,7 @@ class MiniMaxH3Attention(nn.Module):
         rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_mask: torch.Tensor | None = None,
         attention_mask_is_padding: bool = False,
-        varlen_metadata: _VarlenMetadata | None = None,
+        varlen_metadata: _VarlenMetadata | _ClipSegments | None = None,
     ) -> torch.Tensor:
         query, key, value = self.project_qkv(hidden_states, rotary_emb)
         if self.attention_cache_enabled:
@@ -646,9 +697,22 @@ class MiniMaxH3Attention(nn.Module):
         value: torch.Tensor,
         attention_mask: torch.Tensor | None,
         attention_mask_is_padding: bool = False,
-        varlen_metadata: _VarlenMetadata | None = None,
+        varlen_metadata: _VarlenMetadata | _ClipSegments | None = None,
     ) -> torch.Tensor:
         """``[B, S, heads, head_dim]`` Q/K/V to the ``[B, S, heads * head_dim]`` attention output."""
+        if isinstance(varlen_metadata, _ClipSegments):
+            # Handle boundaries before any unmasked backend (including flash3/4).
+            if varlen_metadata.mask is not None:
+                return (
+                    F.scaled_dot_product_attention(
+                        query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), attn_mask=varlen_metadata.mask
+                    )
+                    .transpose(1, 2)
+                    .flatten(2, 3)
+                )
+            cu, maximum = varlen_metadata.offsets, varlen_metadata.maximum
+            varlen = flash_attn_varlen_func or _torch_varlen
+            return varlen(query[0], key[0], value[0], cu, cu, maximum, maximum).unsqueeze(0).flatten(2, 3)
         if self.reference_sparse_config is not None and self.reference_sparse_layout is not None:
             if attention_mask is not None:
                 raise ValueError("H3 sparse reference attention does not support a caller attention mask")
@@ -1059,7 +1123,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         attention_mask_is_padding: bool = False,
-        varlen_metadata: _VarlenMetadata | None = None,
+        varlen_metadata: _VarlenMetadata | _ClipSegments | None = None,
     ) -> torch.Tensor:
         # Written out in this one frame on purpose: under torch.compile a graph break inside an
         # inlined callee is replayed at every frame level above it (nested graph breaks), so the
@@ -1749,7 +1813,7 @@ class MiniMaxH3Transformer(nn.Module):
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None,
         attention_mask_is_padding: bool,
-        varlen_metadata: _VarlenMetadata | None,
+        varlen_metadata: _VarlenMetadata | _ClipSegments | None,
         reference_sparse_layout: H3ReferenceSparseLayout | None,
         quartet_token: tuple[int, int, int] | None,
     ) -> torch.Tensor:
@@ -1769,7 +1833,7 @@ class MiniMaxH3Transformer(nn.Module):
             # order during checkpoint recomputation. Classic block swap uses
             # module backward hooks and does not need this second wait.
             if self.blocks_to_swap and getattr(self.offloader, "recompute_requires_wait", False):
-                self.offloader.wait_for_block(block_index)
+                getattr(self.offloader, "wait_for_checkpoint", self.offloader.wait_for_block)(block_index)
             if lin_cache is not None and lin_cache.has_pending_recompute():
                 lin_cache.on_recompute_enter()
             block.attn.reference_sparse_layout = reference_sparse_layout
@@ -1901,6 +1965,8 @@ class MiniMaxH3Transformer(nn.Module):
     def forward_fused(
         self,
         arms: Sequence[tuple[dict[str, Any], Callable[[], AbstractContextManager] | None]],
+        *,
+        pack_tokens: int | None = None,
     ) -> list[MiniMaxH3TransformerOutput]:
         """Run several packed sequences through ONE pass over the blocks.
 
@@ -1926,11 +1992,17 @@ class MiniMaxH3Transformer(nn.Module):
         """
         if not arms:
             raise ValueError("MiniMax H3 fused forward needs at least one arm")
+        if pack_tokens is not None:
+            if any(context is not None for _, context in arms) or any(b.attn.attention_cache_enabled for b in self.blocks):
+                raise ValueError("Clip packing requires ordinary training arms with attention caching disabled")
         contexts = [context if context is not None else nullcontext for _, context in arms]
         states = []
         for (kwargs, _), context in zip(arms, contexts):
             with context():
                 states.append(self._prepare(**kwargs))
+        if pack_tokens is not None:
+            clips = states
+            states = [_pack_clip_states(clips, pack_tokens)]
         if self.reusable_activation_offloader is not None and torch.is_grad_enabled():
             self.reusable_activation_offloader.begin_forward()
         # An offloader that retires a swapped block from a backward hook counts
@@ -1960,6 +2032,14 @@ class MiniMaxH3Transformer(nn.Module):
         self._verify_checkpoint_pass()
         if self.linear_cache_offloader is not None and torch.is_grad_enabled():
             self.linear_cache_offloader.prefetch_last_block()
+        if pack_tokens is not None:
+            packed = states[0].hidden_states
+            start = 0
+            for clip in clips:
+                end = start + clip.hidden_states.size(1)
+                clip.hidden_states = packed[:, start:end]
+                start = end
+            states = clips
         outputs = []
         for state, context in zip(states, contexts):
             with context():

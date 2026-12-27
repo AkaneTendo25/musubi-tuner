@@ -1897,6 +1897,12 @@ An interrupted dense save retains `h3_dense_state.incomplete`; `--resume` and `-
 | `--no_mem_eff_save` | Switch from streaming to ordinary safetensors output. | Enough host RAM for a contiguous checkpoint. |
 | `--skip_final_save` | Omit final weights and state for timing runs or when periodic checkpoints suffice. | Includes dashboard stop. Periodic and manual saves still run. Explicit save-and-stop takes priority. |
 
+For dense training with the plain video objective, two optional modes share a single block traversal and average item losses before one backward pass. Disable attention and linear caches for either mode. Both are off by default.
+
+- `--h3_sequential_draws 2` (or any K ≥ 2) uses one dataset clip, independent noise and timesteps, and shared conditioning. It implies `--h3_multi_timestep_per_clip` and requires accumulation 1. Use at least three slots with the trainable ring. Each block processes draws in sequence. Checkpoint inputs still scale with K.
+- `--h3_pack_clips` uses distinct items from a video batch with independent timesteps. Set dataset batch size to at least two and disable caption dropout. The dataset still buckets latent shapes together. Text lengths may differ. The model refines text separately and uses FlashAttention varlen for supported CUDA inputs or a quadratic block-diagonal SDPA mask otherwise, overriding the ordinary attention backend. Custom masks and pre-padded inputs are unsupported.
+- With clip packing, `--h3_pack_tokens` (for example, `3632` or `3712`) sets a fixed total row count for compiled blocks. Choose a capacity covering all media and text rows in the batch. Overflow raises an error. Spare rows form an isolated segment discarded before decoding. Zero uses the actual total. Keep clip count and timestep table shapes fixed for compilation.
+
 Historical reference measurements on one H100 80 GB (batch 1, 39 frames, 640x640 buckets, T2VA captions, FL2VA checkpoint, Adafactor with
 `--adafactor_triton`, gradient checkpointing; `peak allocated` and `peak reserved` from the trainer's own dense-step log):
 

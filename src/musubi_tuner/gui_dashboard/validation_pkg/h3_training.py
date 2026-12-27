@@ -1503,21 +1503,46 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
                 "h3_short_batch_swap",
                 "Short-batch swapping needs a smaller positive swap count, a positive frame limit, a ring, and accumulation 1.",
             )
-    if t.h3_multi_timestep_per_clip and (t.h3_immiscible or t.gradient_accumulation_steps != 1):
+    repeated = t.h3_multi_timestep_per_clip or t.h3_sequential_draws > 0
+    if t.h3_sequential_draws == 1 or (t.h3_sequential_draws and t.block_swap_trainable_ring and t.block_swap_ring_size < 3):
+        error("h3_sequential_draws", "Use at least two draws and at least three trainable ring slots.")
+    if t.h3_pack_tokens and not t.h3_pack_clips:
+        error("h3_pack_tokens", "Enable clip packing to set a token capacity.")
+    if use_shared_training and t.h3_pack_clips and any(entry.batch_size < 2 for entry in config.dataset.datasets):
+        error("h3_pack_clips", "Clip packing requires dataset batch size at least 2.")
+    if t.h3_pack_clips and float(advanced.get("h3_caption_dropout_rate", 0.0) or 0.0) > 0:
+        error("h3_pack_clips", "Clip packing requires --h3_caption_dropout_rate 0.")
+    if t.h3_pack_clips and (
+        advanced.get("h3_block_sparse_kv_fraction", 0) > 0
+        or advanced.get("h3_block_sparse_threshold", 0) > 0
+        or advanced.get("h3_sparse_router", False)
+        or advanced.get("h3_sparse_teacher_loss_weight", 0) > 0
+        or advanced.get("h3_miowtion_predictor", None)
+        or advanced.get("h3_int8_attention", "off") == "train"
+    ):
+        error("h3_pack_clips", "Clip packing is incompatible with sparse attention and --h3_int8_attention train.")
+    if t.h3_pack_clips and repeated:
+        error("h3_pack_clips", "Clip packing requires distinct clips.")
+    if (t.h3_pack_clips or t.h3_sequential_draws) and (
+        t.h3_linear_cache_blocks or advanced.get("h3_attention_cache_blocks", 0) or t.h3_checkpoint_keep != "none"
+    ):
+        error("h3_advanced_options", "Disable checkpoint retention and attention and linear caches for grouped training.")
+    if repeated and (t.h3_immiscible or t.gradient_accumulation_steps != 1):
         error("h3_multi_timestep_per_clip", "Two timesteps per clip require accumulation 1 and cannot use immiscible noise.")
-    if use_shared_training and t.h3_multi_timestep_per_clip and any(entry.batch_size != 1 for entry in config.dataset.datasets):
+    if use_shared_training and repeated and any(entry.batch_size != 1 for entry in config.dataset.datasets):
         error("h3_multi_timestep_per_clip", "Two timesteps per clip require dataset batch size 1.")
     if use_shared_training and t.h3_immiscible and any(entry.batch_size not in (1, 2) for entry in config.dataset.datasets):
         error("h3_immiscible", "Immiscible noise requires dataset batch size 1 or 2.")
     if (
         use_shared_training
-        and (t.h3_immiscible or t.h3_multi_timestep_per_clip)
+        and (t.h3_immiscible or repeated or t.h3_pack_clips)
         and any(
             entry.type == "audio" or (entry.type != "image" and entry.h3_target_modalities == "audio")
             for entry in config.dataset.datasets
         )
     ):
-        error("h3_immiscible" if t.h3_immiscible else "h3_multi_timestep_per_clip", "This option requires video latents.")
+        field = "h3_immiscible" if t.h3_immiscible else "h3_multi_timestep_per_clip" if repeated else "h3_pack_clips"
+        error(field, "This option requires video latents.")
     if t.h3_attention_mxfp8 != "off" and t.h3_checkpoint_keep not in {"none", "attention"}:
         error("h3_checkpoint_keep", "MXFP8 attention supports checkpoint keep=none or attention.")
     if not 0 <= t.h3_quartet2_bf16_tail < 50:

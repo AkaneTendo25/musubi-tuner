@@ -897,6 +897,14 @@ class TrainableBlockRingOffloader:
         self._phase = "forward"
         self._last_wait_rank = None
 
+    def wait_for_checkpoint(self, block_idx: int) -> None:
+        # Multiple arms replay this same resident rank before AccumulateGrad.
+        # Only the outer forward wait may interpret repeated rank zero as a
+        # new traversal and flush its pending writeback.
+        if self._pending_backward_rank is not None and self.rank.get(block_idx) == self._pending_backward_rank:
+            return
+        self.wait_for_block(block_idx)
+
     def wait_for_block(self, block_idx: int) -> None:
         rank = self.rank.get(block_idx)
         if rank is None:

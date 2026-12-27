@@ -74,6 +74,39 @@ def test_h3_fft_defaults_build_real_parser_and_preflight(tmp_path: Path) -> None
     assert get_training_run_dir(config, "full_finetune") == tmp_path / "h3-output"
 
 
+def test_grouped_training_options(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    t = config.h3_full_finetune
+    t.h3_sequential_draws = 3
+    t.block_swap_ring_size = 3
+    args = _parse(build_full_finetune_cmd(config))
+    assert args.h3_sequential_draws == 3 and not args.h3_pack_clips
+    assert validate_full_finetune_config(config)["ok"]
+    t.h3_pack_clips = True
+    assert not validate_full_finetune_config(config)["ok"]
+    t.h3_sequential_draws = 0
+    t.h3_pack_tokens = 4096
+    config.dataset.datasets[0].batch_size = 2
+    args = _parse(build_full_finetune_cmd(config))
+    assert args.h3_pack_clips and args.h3_pack_tokens == 4096
+    assert validate_full_finetune_config(config)["ok"]
+
+
+@pytest.mark.parametrize(
+    "kind,batch_size,advanced",
+    [("video", 1, ""), ("audio", 2, ""), ("video", 2, "--h3_caption_dropout_rate 0.1")],
+)
+def test_clip_packing_validation(tmp_path: Path, kind, batch_size, advanced) -> None:
+    config = _config(tmp_path)
+    config.h3_full_finetune.h3_pack_clips = True
+    config.h3_full_finetune.h3_advanced_options = advanced
+    config.dataset.datasets[0].type = kind
+    config.dataset.datasets[0].batch_size = batch_size
+    errors = validate_full_finetune_config(config)["field_errors"]
+    assert "h3_full_finetune.h3_pack_clips" in errors
+    assert "h3_full_finetune.h3_multi_timestep_per_clip" not in errors
+
+
 def test_h3_fft_options_and_persistence(tmp_path: Path) -> None:
     config = _config(tmp_path)
     t = config.h3_full_finetune
@@ -375,3 +408,27 @@ def test_h3_deferred_writeback_requires_ring(tmp_path: Path) -> None:
     assert "--h3_defer_ring_writeback" not in build_full_finetune_cmd(config)
     config.h3_full_finetune.h3_defer_ring_writeback = True
     assert "h3_full_finetune.h3_defer_ring_writeback" in validate_full_finetune_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [
+        ("h3_block_sparse_kv_fraction", 0.5),
+        ("h3_block_sparse_threshold", 0.5),
+        ("h3_sparse_router", "router.pt"),
+        ("h3_sparse_teacher_loss_weight", 0.1),
+        ("h3_miowtion_predictor", "predictor.pt"),
+        ("h3_int8_attention", "train"),
+    ],
+)
+def test_packing_attention_validation(tmp_path, monkeypatch, name, value):
+    from musubi_tuner.gui_dashboard import h3_fft_advanced
+
+    config = _config(tmp_path)
+    config.dataset.datasets[0].batch_size = 2
+    config.h3_full_finetune.h3_pack_clips = True
+    config.h3_full_finetune.h3_advanced_options = f"--{name} {value}"
+    assert "h3_full_finetune.h3_advanced_options" in validate_full_finetune_config(config)["field_errors"]
+    # Exercise the packing guard independently of the advanced flag allowlist.
+    monkeypatch.setattr(h3_fft_advanced, "parse_h3_fft_advanced", lambda raw: ([], {name: value}))
+    assert "h3_full_finetune.h3_pack_clips" in validate_full_finetune_config(config)["field_errors"]

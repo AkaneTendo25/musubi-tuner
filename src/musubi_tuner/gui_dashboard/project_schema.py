@@ -1430,6 +1430,9 @@ class H3FullFinetuneConfig(BaseModel):
     h3_short_batch_swap: int = 0
     h3_short_batch_max_latent_frames: int = 0
     h3_multi_timestep_per_clip: bool = False
+    h3_sequential_draws: int = Field(default=0, ge=0)
+    h3_pack_clips: bool = False
+    h3_pack_tokens: int = Field(default=0, ge=0)
     h3_immiscible: bool = False
     mem_eff_save: bool = True
     skip_final_save: bool = False

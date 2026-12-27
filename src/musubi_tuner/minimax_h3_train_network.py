@@ -10464,7 +10464,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
 
         # A bucket pool supplies a uniform draw per item. Only an unpooled
         # ordinary batch can share the sampled sigma.
-        per_item_sigma = independent or batch["timesteps"] is not None
+        packing = getattr(args, "h3_pack_clips", False)
+        sequential = getattr(args, "h3_sequential_draws", 0)
+        per_item_sigma = independent or packing or batch["timesteps"] is not None
         base_sigma = None
         inputs_items = []
         modalities = []
@@ -10536,7 +10538,15 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             padded_to = count if latent_rows > _BATCHED_MASKLESS_ROW_LIMIT else max_tokens
             groups.setdefault((padded_to, modalities[index]), []).append(index)
 
+        if packing or sequential:
+            groups = {(max_tokens, ""): list(range(batch_size))}
+
         def run_group(indices: list[int], padded_to: int):
+            if packing or sequential:
+                with accelerator.autocast(), h3_profile_scope("h3.forward.group"):
+                    return self.backend.predict_training_group(
+                        transformer, calls, pack_tokens=args.h3_pack_tokens if packing else None
+                    )
             padding = tuple(padded_to - token_counts[index] for index in indices)
             with accelerator.autocast(), h3_profile_scope("h3.forward.batched"), batched_text_padding(padding):
                 selected = [calls[index] for index in indices]
@@ -10592,6 +10602,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             try:
                 group_predictions = run_group(indices, padded_to)
             except ValueError as error:
+                if packing or sequential:
+                    raise
                 if independent:
                     raise ValueError("multi-timestep clip requires a shared packed layout") from error
                 if not getattr(self, "_batched_layout_fallback_warned", False):
@@ -10729,6 +10741,41 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             guidance_scale = 0.5 * sum(guidance_scale_range) if accelerator is None else self._draw_guidance_scale(accelerator, 1)
         else:
             guidance_scale = args.h3_guidance_distillation_scale
+        if batch_size >= 2:
+            # One shared forward for the whole batch when the step is the plain
+            # data objective and the items pack onto one layout; anything else
+            # falls through to the per-item loop below. The returned loss is live,
+            # so backward_loss drives it in one call.
+            batched = self._try_batched_plain_step(
+                args,
+                accelerator,
+                transformer,
+                network,
+                batch,
+                latents,
+                noise,
+                noise_scheduler,
+                dit_dtype,
+                global_step,
+                recipe=recipe,
+            )
+            if batched is not None:
+                # The fast path itself decides whether the backward already ran
+                # (multi-group case) or the live loss still owes one.
+                return batched
+
+            if getattr(args, "h3_multi_timestep_per_clip", False):
+                raise ValueError("--h3_multi_timestep_per_clip requires the native plain batched objective")
+
+        if (
+            getattr(args, "h3_pack_clips", False)
+            and not self._batch_read_only
+            and (
+                batch_size >= 2 or not self._can_batch_plain_objective(args, False) or not ("latents" in batch or latents.ndim == 5)
+            )
+        ):
+            raise ValueError("--h3_pack_clips requires the native plain video objective")
+
         if batch_size == 1:
             loss, metrics = self._process_single_batch(
                 args,
@@ -10757,21 +10804,6 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 rollout_inactive_drawn_override=inactive_drawn,
             )
             return loss, metrics
-
-        # One shared forward for the whole batch when the step is the plain
-        # data objective and the items pack onto one layout; anything else
-        # falls through to the per-item loop below. The returned loss is live,
-        # so backward_loss drives it in one call.
-        batched = self._try_batched_plain_step(
-            args, accelerator, transformer, network, batch, latents, noise, noise_scheduler, dit_dtype, global_step, recipe=recipe
-        )
-        if batched is not None:
-            # The fast path itself decides whether the backward already ran
-            # (multi-group case) or the live loss still owes one.
-            return batched
-
-        if getattr(args, "h3_multi_timestep_per_clip", False):
-            raise ValueError("--h3_multi_timestep_per_clip requires the native plain batched objective")
 
         if not self._batch_read_only:
             self._check_multi_backward(args, f"Serial batch_size={batch_size}")

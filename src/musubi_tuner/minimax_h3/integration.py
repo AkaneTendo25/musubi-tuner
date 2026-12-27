@@ -1671,6 +1671,11 @@ class _NativeTrainingBackend:
     _BATCHED_STACKED_KEYS = ("video_hidden_states", "audio_hidden_states", "encoder_hidden_states", "token_tags")
     _BATCHED_SHARED_KEYS = ("timestep", "timestep_indices", "position_ids", "video_indices", "audio_indices", "text_indices")
 
+    def predict_training_group(self, transformer, calls, *, pack_tokens: int | None) -> list[H3ModelPrediction]:
+        prepared = [self._prepare_training_forward(transformer, **call) for call in calls]
+        outputs = transformer.forward_fused([(item.kwargs, None) for item in prepared], pack_tokens=pack_tokens)
+        return [item.decode(output) for item, output in zip(prepared, outputs, strict=True)]
+
     def predict_training_batched(
         self, transformer: torch.nn.Module, calls: Sequence[dict], text_rows_padded_to: int, *, independent_timesteps: bool = False
     ) -> list[H3ModelPrediction]:

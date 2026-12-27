@@ -2023,6 +2023,13 @@ def setup_fft_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         help="use separate H2D and D2H streams with displaced prefetch in the three-slot trainable ring",
     )
     parser.add_argument(
+        "--h3_sequential_draws", type=int, default=0, help="Draw K>=2 timesteps per clip in one cache-free block traversal"
+    )
+    parser.add_argument("--h3_pack_clips", action="store_true", help="Pack distinct video batch items with isolated attention")
+    parser.add_argument(
+        "--h3_pack_tokens", type=int, default=0, help="Fixed total token capacity for --h3_pack_clips (0 uses exact length)"
+    )
+    parser.add_argument(
         "--h3_multi_timestep_per_clip",
         action="store_true",
         help="train on two independent noise and timestep draws per clip in one update",

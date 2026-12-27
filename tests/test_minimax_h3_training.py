@@ -8688,7 +8688,8 @@ def test_native_h3_backend_batches_layout_homogeneous_items():
 @pytest.mark.parametrize(
     "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))]
 )
-def test_native_h3_independent_batch_timesteps(device):
+@pytest.mark.parametrize("layout", ["stacked", "sequential", "packed"])
+def test_native_h3_independent_batch_timesteps(device, layout):
     torch.manual_seed(3)
     config = MiniMaxH3TransformerConfig(
         num_attention_heads=2,
@@ -8710,9 +8711,10 @@ def test_native_h3_independent_batch_timesteps(device):
     backend = _NativeTrainingBackend(transformer)
 
     def item(seed: int, tokens: int, sigma: float):
-        generator = torch.Generator(device=device).manual_seed(101)
+        generator = torch.Generator(device=device).manual_seed(seed if layout == "packed" else 101)
         noise_generator = torch.Generator(device=device).manual_seed(seed)
-        video = torch.randn(1, 4, 2, 4, 4, generator=generator, device=device)
+        frames = 3 if layout == "packed" and seed == 202 else 2
+        video = torch.randn(1, 4, frames, 4, 4, generator=generator, device=device)
         audio = torch.randn(1, 2, 6, 3, generator=generator, device=device)
         video_noise = torch.randn(video.shape, generator=noise_generator, device=device)
         audio_noise = torch.randn(audio.shape, generator=noise_generator, device=device)
@@ -8730,9 +8732,12 @@ def test_native_h3_independent_batch_timesteps(device):
             "audio_timestep": inputs.audio_timestep,
         }, inputs
 
-    calls = [item(101, tokens=4, sigma=0.25)[0], item(202, tokens=4, sigma=0.875)[0]]
+    calls = [item(101, tokens=4, sigma=0.25)[0], item(202, tokens=6 if layout == "packed" else 4, sigma=0.875)[0]]
     solo = [backend.predict_training(transformer, **call) for call in calls]
-    batch = backend.predict_training_batched(transformer, calls, text_rows_padded_to=4, independent_timesteps=True)
+    if layout == "stacked":
+        batch = backend.predict_training_batched(transformer, calls, text_rows_padded_to=4, independent_timesteps=True)
+    else:
+        batch = backend.predict_training_group(transformer, calls, pack_tokens=64 if layout == "packed" else None)
     for merged, separate in zip(batch, solo, strict=True):
         torch.testing.assert_close(merged.video, separate.video, rtol=1e-5, atol=1e-6)
         torch.testing.assert_close(merged.audio, separate.audio, rtol=1e-5, atol=1e-6)
@@ -8746,6 +8751,8 @@ def test_native_h3_independent_batch_timesteps(device):
     for merged, separate in zip(batched_grads, sequential_grads, strict=True):
         torch.testing.assert_close(merged, separate, rtol=1e-4, atol=1e-6)
 
+    if layout != "stacked":
+        return
     with pytest.raises(ValueError, match="shared packed timestep"):
         backend.predict_training_batched(transformer, calls, text_rows_padded_to=4)
 
@@ -8970,8 +8977,8 @@ def test_batched_pool_focus_modality_and_gradients_match_serial(pooled, mixed):
     torch.testing.assert_close(run(True), run(False))
 
 
-@pytest.mark.parametrize("independent", [False, True])
-def test_batched_timestep_weights_and_optional_masks_reach_each_item(independent):
+@pytest.mark.parametrize(("independent", "packed"), [(False, False), (True, False), (True, True)])
+def test_batched_timestep_weights_and_optional_masks_reach_each_item(independent, packed):
     from unittest.mock import Mock
 
     residuals = torch.full((2,), 3.0, requires_grad=True)
@@ -8985,8 +8992,14 @@ def test_batched_timestep_weights_and_optional_masks_reach_each_item(independent
                 for value, call in zip(residuals, calls, strict=True)
             ]
 
+        def predict_training_group(self, transformer, calls, *, pack_tokens):
+            assert packed and pack_tokens == 64
+            return self.predict_training_batched(transformer, calls, None, independent_timesteps=True)
+
     args, trainer = _grouping_trainer(ConstantBackend())
-    args.h3_multi_timestep_per_clip = independent
+    args.h3_multi_timestep_per_clip = independent and not packed
+    args.h3_pack_clips = packed
+    args.h3_pack_tokens = 64 if packed else 0
     args.h3_loss_mask_normalization = "full"
     args.weighting_scheme = "sigma_sqrt"
     args.h3_sigma_sqrt_max_weight = 16.0
