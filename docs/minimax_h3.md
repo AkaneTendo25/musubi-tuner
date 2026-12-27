@@ -1978,14 +1978,7 @@ For dense training with the plain video objective, two optional modes share a si
 - `--h3_pack_clips` uses distinct items from a video batch with independent timesteps. Set dataset batch size to at least two and disable caption dropout. The dataset still buckets latent shapes together. Text lengths may differ. The model refines text separately and uses FlashAttention varlen for supported CUDA inputs or a quadratic block-diagonal SDPA mask otherwise, overriding the ordinary attention backend. Custom masks and pre-padded inputs are unsupported.
 - With clip packing, `--h3_pack_tokens` (for example, `3632` or `3712`) sets a fixed total row count for compiled blocks. Choose a capacity covering all media and text rows in the batch. Overflow raises an error. Spare rows form an isolated segment discarded before decoding. Zero uses the actual total. Keep clip count and timestep table shapes fixed for compilation.
 
-Step time and VRAM usage depend heavily on the GPU, host RAM, PCIe bandwidth, clip buckets, and software stack, so benchmark candidate flag combinations on the target machine before a long run. Common starting profiles:
-
-| Profile | Typical use | Key flags |
-| --- | --- | --- |
-| Lossless BF16 FFT | Long clips (single-clip batch) | Trainable ring (`ring 2`) with block swap, `--h3_linear_cache_blocks` + `--h3_linear_cache_max_ram_gib`, `--h3_attention_cache_blocks`, and `--h3_bf16_tma_dw` on SM120 |
-| Mixed-precision FFT *(exp.)* | Faster FFT on SM120 (validate convergence) | Trainable ring (`ring 2`) with block swap, `--h3_quartet2_ffn --h3_quartet2_mxfp8_tail 10`, `--h3_attention_mxfp8 forward_dx_dw`, `--h3_bf16_tma_dw`, `--h3_attention_cache_blocks` |
-| Packed FFT (BF16 or mixed) | Short clips (`batch >= 2`) | Trainable ring (`ring 3`) with `--h3_split_trainable_ring`, `--h3_pack_clips --h3_pack_tokens N`, and optional `--h3_bf16_tma_dw` / Quartet-II + MXFP8 |
-| LoRA NVFP4 | Memory-constrained LoRA | `--block_swap_h2d_only` (`ring 2`), `--h3_frozen_nvfp4`, `--h3_lora_triton_up_add`, `--h3_attention_cache_blocks` |
+Step time and VRAM usage depend heavily on the GPU, host RAM, PCIe bandwidth, clip buckets, and software stack, so benchmark candidate flag combinations on the target machine before a long run.
 
 Use the trainable ring rather than ordinary backward-capable block swap whenever host RAM and ring buffers fit; pair pinned swap with `PYTORCH_CUDA_ALLOC_CONF` / `PYTORCH_ALLOC_CONF` set to `expandable_segments:True,pinned_max_cached_size_mb:16` when allocator fragmentation is observed.
 
@@ -2652,7 +2645,7 @@ in **Advanced dense H3 options**.
 | Page | Controls |
 | --- | --- |
 | Caching | `--faster_check_samples`, `--debug_mode`, console settings (`console_*`) and `--disable_cudnn_backend`. |
-| Training | LoRA, LoKr or LoHa. LoKr factor, NoRA, LoRA+ ratio and SDS edit **Extra network args**. Switching families removes incompatible arguments. The summary bar includes presets for LoRA (**LoRA NVFP4**, **FL2VA Training Adapter**, **Ref2VA Omni**) and Full Fine-Tune (**Lossless BF16 5090**, **Fast Mixed Precision 5090**). |
+| Training | LoRA, LoKr or LoHa. LoKr factor, NoRA, LoRA+ ratio and SDS edit **Extra network args**. Switching families removes incompatible arguments. The summary bar includes task presets for LoRA (**LoRA NVFP4**, **FL2VA Training Adapter**, **Ref2VA Omni**). |
 | Adapter settings | Dedicated `--h3_lora_triton_up_add`, `--h3_token_refiner_lr_scale`, `--h3_lora_lr_multipliers`, `--h3_log_step_telemetry` and NaN guard (Automatic or Disabled via `--no_h3_nan_guard`), validation and shared training options. CFG-consistency needs empty guidance cached. |
 | Inference | Set a multiplier for each LoRA. For each of `--h3_text_visual_max_pixels` and `--h3_text_visual_max_tokens` choose **Inherit from caching**, `0` for uncapped, or a positive custom cap. |
 
