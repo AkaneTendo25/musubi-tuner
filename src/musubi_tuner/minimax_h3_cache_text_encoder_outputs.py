@@ -45,6 +45,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
     H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+    H3_TEXT_VISUAL_MAX_TOKENS_KEY,
     QWEN_CONTROL_FINGERPRINT_KEY,
     format_keyframe_visuals,
     logical_cache_key,
@@ -92,6 +93,10 @@ def _teacher_identity(item: ItemInfo, mode: str) -> torch.Tensor:
     return torch.tensor(list(digest.digest()), dtype=torch.uint8)
 
 
+def _valid_long_scalar(tensor, expected):
+    return isinstance(tensor, torch.Tensor) and tensor.ndim == 0 and tensor.dtype == torch.long and int(tensor) == expected
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = create_parser()
     args = parser.parse_args(argv)
@@ -105,6 +110,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         parser.error("--h3_image_mode requires --task fl2va")
     if args.h3_text_visual_max_pixels < 0:
         parser.error("--h3_text_visual_max_pixels must be non-negative")
+    if args.h3_text_visual_max_tokens < 0:
+        parser.error("--h3_text_visual_max_tokens must be non-negative")
     if args.h3_max_caption_tokens < 0:
         parser.error("--h3_max_caption_tokens must be non-negative")
     if args.h3_reference_route != "dual":
@@ -164,6 +171,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         reference_video_max_pixels=args.reference_video_max_pixels,
         reference_video_fps=args.reference_video_fps,
         text_visual_max_pixels=args.h3_text_visual_max_pixels,
+        text_visual_max_tokens=args.h3_text_visual_max_tokens,
         keyframe_visuals=keyframe_visuals,
         reference_route=args.h3_reference_route,
     )
@@ -361,11 +369,16 @@ def main(argv: Sequence[str] | None = None) -> None:
                 if H3_TEXT_VISUAL_MAX_PIXELS_KEY not in keys:
                     if args.h3_text_visual_max_pixels != 0:
                         return False
-                elif int(handle.get_tensor(H3_TEXT_VISUAL_MAX_PIXELS_KEY)) != args.h3_text_visual_max_pixels:
+                elif not _valid_long_scalar(handle.get_tensor(H3_TEXT_VISUAL_MAX_PIXELS_KEY), args.h3_text_visual_max_pixels):
+                    return False
+                if H3_TEXT_VISUAL_MAX_TOKENS_KEY not in keys:
+                    if args.h3_text_visual_max_tokens != 0:
+                        return False
+                elif not _valid_long_scalar(handle.get_tensor(H3_TEXT_VISUAL_MAX_TOKENS_KEY), args.h3_text_visual_max_tokens):
                     return False
                 if H3_MAX_CAPTION_TOKENS_KEY not in keys:
                     return args.h3_max_caption_tokens == 0
-                return int(handle.get_tensor(H3_MAX_CAPTION_TOKENS_KEY)) == args.h3_max_caption_tokens
+                return _valid_long_scalar(handle.get_tensor(H3_MAX_CAPTION_TOKENS_KEY), args.h3_max_caption_tokens)
         except (OSError, RuntimeError, ValueError):
             return False
 

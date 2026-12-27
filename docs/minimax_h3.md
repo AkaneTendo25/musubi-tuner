@@ -417,7 +417,9 @@ python minimax_h3_generate_video.py \
 | `--reference_image` / `--reference_video` / `--reference_audio` | Carry appearance or sound into a new scene with up to 9 images, 3 videos and 3 audio references (12 total); audio must accompany an image or video. A reference video's own soundtrack is included automatically, so do not also pass it as `--reference_audio`. Requires the Ref2VA checkpoint. |
 | `--reference_image_size_mode` | Ref2VA image sizing: `short_edge` keeps the released behavior; `target_area` preserves aspect ratio and uses approximately the target output area to reduce token count on small canvases. |
 | `--reference_image_short_edge` | Reference-image short edge in `short_edge` mode (default 2048). |
-| `--reference_image_max_pixels` | Optional pixel-area cap in `target_area` mode; `0` uses the target output area. |
+| `--reference_image_max_pixels` | Limit the target area before rounding to the nearest 32-pixel grid. The final image can slightly exceed this value. Use `0` for the output area. Applies only in `target_area` mode. |
+| `--h3_text_visual_max_pixels` | Limit each Qwen image or sampled video frame before the processor applies its own size rules. Default `0` leaves sizes unchanged. |
+| `--h3_text_visual_max_tokens` | Share a total Qwen visual token limit across all images and sampled video blocks in one presentation, including visual controls. Default `0` disables the limit. |
 | `--reference_video_short_edge` | Reference-video short edge (default 768, minimum 32). Lower values reduce Ref2VA reference rows, compute time, and VRAM. |
 | `--reference_video_max_pixels` | Maximum pixels per reference-video frame after aspect-preserving resize (default 768×1344, minimum 1024). The cap is enforced on the final 32-aligned dimensions, so extreme aspect ratios are downscaled rather than rounded back over it. |
 | `--reference_video_fps` | Subsample every reference video to this many frames per **source** second so the clip conditions the model beyond only its opening span. `0` (default) truncates the reference to the target's frame count. Frame `k` is source frame `floor(k × source_fps / F + 0.5)`, and the result is snapped to the nearest legal reference length (`1` or `17n+5`) within the target's frame budget, truncating or padding with the final frame to reach it. The paired soundtrack still covers only the clip's opening span. |
@@ -434,6 +436,12 @@ python minimax_h3_generate_video.py \
 | `--first_pass_lora` | Apply attached LoRAs to the first pass as well as the refinement; enable when the concept must shape the initial composition. |
 | `--h3_null_guidance_scale` | Try stronger prompt guidance if an adapter gives weak contrast. With `--lora_weight`, combine the base empty prompt and adapted prediction as `null + scale * (prompted - null)`. Default `0` disables guidance. `1.0` also skips the extra forward, as does a first pass without adapters. |
 
+For targets near 512×512, `--reference_image_size_mode target_area --reference_image_max_pixels 262144`,
+`--reference_video_short_edge 512 --reference_video_max_pixels 458752`, and `--h3_text_visual_max_pixels 262144` reduce Ref2VA
+tokens (keep `--reference_video_fps 0` when testing spatial changes). `--h3_text_visual_max_tokens` divides a shared merged
+32×32 Qwen visual token budget equally across all images and sampled frame pairs without changing VAE or audio rows (stock
+ComfyUI does not automatically reproduce this resize policy). Match both Qwen limits across text caching, training and
+inference, and rebuild the text cache when either changes.
 Cache identity depends on reference sizing and sampling. Match `--reference_video_short_edge`, `--reference_video_max_pixels` and `--reference_video_fps` across both cache stages and training. Rebuild both caches after changes.
 Inference reads media directly. Match training sizes, FPS and stride RoPE for comparable conditioning. Lower resolution saves memory at the cost of fine detail.
 Stride RoPE needs source rates in the latent cache. Rebuild without `--skip_existing` if missing. Above the source FPS, Qwen uses requested timestamps and DiT uses the effective source rate.
@@ -2595,7 +2603,7 @@ in **Advanced dense H3 options**.
 | Caching | `--faster_check_samples`, `--debug_mode`, console settings (`console_*`) and `--disable_cudnn_backend`. |
 | Training | LoRA, LoKr or LoHa. LoKr factor, NoRA, LoRA+ ratio and SDS edit **Extra network args**. Switching families removes incompatible arguments. |
 | Adapter settings | Dedicated `--h3_lora_triton_up_add`, `--h3_token_refiner_lr_scale`, `--h3_lora_lr_multipliers`, `--h3_log_step_telemetry` and NaN guard (Automatic or Disabled via `--no_h3_nan_guard`), validation and shared training options. CFG-consistency needs empty guidance cached. |
-| Inference | Set a multiplier for each LoRA. For `--h3_text_visual_max_pixels` choose **Inherit from caching**, `0` for uncapped, or a positive custom cap. |
+| Inference | Set a multiplier for each LoRA. For each of `--h3_text_visual_max_pixels` and `--h3_text_visual_max_tokens` choose **Inherit from caching**, `0` for uncapped, or a positive custom cap. |
 
 On **Full Fine-Tune**, select **MiniMax H3 (dense BF16)**. It shares dataset and cache settings but has separate
 training, output and resume settings. Dedicated fields cover `--h3_linear_cache_blocks`, `--h3_linear_cache_mode`,

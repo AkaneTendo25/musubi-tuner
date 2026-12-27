@@ -58,6 +58,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_CONDITIONING_TASK_KEY,
     H3_KEYFRAME_VIDEO_ROWS_KEY,
     H3_KEYFRAME_VISUALS_KEY,
+    H3_MAX_CAPTION_TOKENS_KEY,
     H3_QWEN_CONTROL_VISUALS_KEY,
     H3_REFERENCE_ALIGNED_KEY,
     H3_REFERENCE_IMAGE_MAX_PIXELS_KEY,
@@ -73,6 +74,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
     H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+    H3_TEXT_VISUAL_MAX_TOKENS_KEY,
     QWEN_CONTROL_FINGERPRINT_KEY,
     QWEN_CONTROL_ROLE,
     format_keyframe_visuals,
@@ -163,12 +165,17 @@ def test_h3_inference_validates_ref2va_qwen_visual_cap_metadata(tmp_path):
             "ss_h3_training_mode": "ref2va",
             "ss_h3_reference_image_short_edge": "2048",
             "ss_h3_text_visual_max_pixels": "65536",
+            "ss_h3_text_visual_max_tokens": "128",
         },
     )
 
     with pytest.raises(ValueError, match="trained with h3_text_visual_max_pixels=65536"):
         h3_integration._validate_inference_lora_metadata(path, "ref2va", 2048)
-    h3_integration._validate_inference_lora_metadata(path, "ref2va", 2048, text_visual_max_pixels=65_536)
+    with pytest.raises(ValueError, match="trained with h3_text_visual_max_tokens=128"):
+        h3_integration._validate_inference_lora_metadata(path, "ref2va", 2048, text_visual_max_pixels=65_536)
+    h3_integration._validate_inference_lora_metadata(
+        path, "ref2va", 2048, text_visual_max_pixels=65_536, text_visual_max_tokens=128
+    )
 
 
 def test_h3_inference_validates_ref2va_video_sizing_metadata(tmp_path):
@@ -2783,6 +2790,67 @@ def test_skip_existing_rejects_text_caches_encoded_for_another_task(monkeypatch,
     assert _text_cache_predicate(monkeypatch, ["--task", "i2va"])(item, cache) is False
     assert _text_cache_predicate(monkeypatch, ["--task", "t2va"])(item, cache) is False
     assert _text_cache_predicate(monkeypatch, ["--task", "t2va"])(item, legacy) is False
+
+
+def test_visual_budget_before_qwen_preserves_frames_and_original_inputs():
+    from musubi_tuner.minimax_h3.conditioning import _budget_visual_inputs
+    from PIL import Image
+    import numpy as np
+
+    images = [Image.new("RGB", (640, 320))] * 9
+    frames = [np.zeros((384, 640, 3), dtype=np.uint8) for _ in range(5)]
+    videos = [(frames, (0.0, 1.0, 2.0))]
+    assert _budget_visual_inputs(images, videos, 0)[0] is images
+    scaled, [(sampled, times)] = _budget_visual_inputs(images, videos, 240)
+    assert len(sampled) == 5 and times == videos[0][1] and len(scaled) == 9
+    assert sum(i.width * i.height for i in scaled) + 3 * np.prod(sampled[0].shape[:2]) <= 240 * 1024
+    assert images[0].size == (640, 320) and frames[0].shape == (384, 640, 3)
+    assert all(v % 32 == 0 for v in (*scaled[0].size, *sampled[0].shape[:2]))
+    with pytest.raises(ValueError, match="at least 12"):
+        _budget_visual_inputs(images, videos, 11)
+
+
+def test_visual_budget_mixed_qwen_processor_grids():
+    import numpy as np
+    from PIL import Image
+    from transformers import AutoProcessor
+    from musubi_tuner.minimax_h3 import conditioning as c
+
+    processor = AutoProcessor.from_pretrained(Path(c.__file__).parent / "assets/text_encoder", local_files_only=True, use_fast=True)
+    encoder = c.MiniMaxH3ConditioningEncoder(processor, None, torch.float32, "ref2va", text_visual_max_tokens=48)
+    image = c.H3PreparedReference(kind=c.H3ReferenceKind.IMAGE, image=Image.new("RGB", (512, 512)))
+    video = c.H3PreparedReference(kind=c.H3ReferenceKind.VIDEO, frames=np.zeros((3, 224, 448, 3), dtype=np.uint8), sample_fps=2.0)
+    job = encoder._build_presentation("A test", references=(image, video))
+    assert job["image_grid_thw"].tolist() == [[1, 8, 8]]
+    assert job["video_grid_thw"][0, 0] == 2
+    assert (job["pixel_values"].shape[0] + job["pixel_values_videos"].shape[0]) // 4 <= 48
+
+
+@pytest.mark.parametrize(
+    "key,option",
+    [
+        (H3_TEXT_VISUAL_MAX_PIXELS_KEY, "--h3_text_visual_max_pixels"),
+        (H3_TEXT_VISUAL_MAX_TOKENS_KEY, "--h3_text_visual_max_tokens"),
+        (H3_MAX_CAPTION_TOKENS_KEY, "--h3_max_caption_tokens"),
+    ],
+)
+def test_skip_existing_requires_long_scalar_limits(monkeypatch, tmp_path, key, option):
+    check = _text_cache_predicate(monkeypatch, ["--task", "fl2va", option, "1024"])
+    item = SimpleNamespace(caption="")
+    for i, value in enumerate(
+        (torch.tensor(1024), torch.tensor(1024.5), torch.tensor([1024]), torch.tensor(1024, dtype=torch.int32))
+    ):
+        path = _identity_text_cache(tmp_path / f"{i}.safetensors", tensors={key: value})
+        assert check(item, path) is (i == 0)
+
+
+def test_skip_existing_checks_total_visual_budget(monkeypatch, tmp_path):
+    capped = _identity_text_cache(tmp_path / "limited.safetensors", tensors={H3_TEXT_VISUAL_MAX_TOKENS_KEY: torch.tensor(128)})
+    legacy = _identity_text_cache(tmp_path / "legacy.safetensors")
+    item = SimpleNamespace(caption="")
+    check = _text_cache_predicate(monkeypatch, ["--task", "fl2va", "--h3_text_visual_max_tokens", "128"])
+    assert check(item, capped) and not check(item, legacy)
+    assert not _text_cache_predicate(monkeypatch, ["--task", "fl2va"])(item, capped)
 
 
 def test_skip_existing_rejects_text_caches_with_another_qwen_visual_cap(monkeypatch, tmp_path):

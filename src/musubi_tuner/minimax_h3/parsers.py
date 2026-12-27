@@ -35,6 +35,21 @@ from musubi_tuner.minimax_h3.options import (
 from musubi_tuner.training.text_cache_args import setup_parser_common as setup_text_cache_common
 
 
+def _add_visual_budget(parser: argparse.ArgumentParser) -> None:
+    def nonnegative(value: str) -> int:
+        budget = int(value)
+        if budget < 0:
+            raise argparse.ArgumentTypeError("visual token budget must be non-negative")
+        return budget
+
+    parser.add_argument(
+        "--h3_text_visual_max_tokens",
+        type=nonnegative,
+        default=0,
+        help="Total Qwen3-VL visual tokens per presentation, shared across images and temporal blocks before encoding. 0 disables the budget.",
+    )
+
+
 def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--block_swap_pin_pool_blocks",
@@ -247,6 +262,7 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         default=0,
         help="stream this many of the 50 frozen Qwen3-VL layers from CPU while encoding sample prompts (CUDA only)",
     )
+    _add_visual_budget(parser)
     parser.add_argument(
         "--h3_text_visual_max_pixels",
         type=int,
@@ -2249,6 +2265,7 @@ def create_inference_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--h3_image_frame_count", type=int, default=5)
     parser.add_argument("--h3_select_frame", type=int, default=0)
+    _add_visual_budget(parser)
     parser.add_argument("--h3_text_visual_max_pixels", type=int, default=0)
     parser.add_argument(
         "--keyframe",
@@ -2584,6 +2601,7 @@ def setup_text_cache_parser(parser: argparse.ArgumentParser) -> argparse.Argumen
             "training and inference"
         ),
     )
+    _add_visual_budget(parser)
     add_image_training_arguments(parser, text_visual=True)
     return parser
 

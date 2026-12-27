@@ -222,6 +222,7 @@ def generator_from_args(args: argparse.Namespace, request: H3GenerationRequest):
         reference_video_short_edge=args.reference_video_short_edge,
         reference_video_max_pixels=args.reference_video_max_pixels,
         text_visual_max_pixels=args.h3_text_visual_max_pixels,
+        text_visual_max_tokens=args.h3_text_visual_max_tokens,
     )
 
 
@@ -267,6 +268,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             raise ValueError("image-file output requires --frame_count 1 or --h3_image_mode first/first_last")
         if args.h3_text_visual_max_pixels < 0:
             raise ValueError("--h3_text_visual_max_pixels must be non-negative")
+        if args.h3_text_visual_max_tokens < 0:
+            raise ValueError("--h3_text_visual_max_tokens must be non-negative")
         inventory = inspect_checkpoint(args.model)
         if args.inspect:
             print(json.dumps({"mode": request.mode, "checkpoint": inventory.to_dict()}, indent=2))

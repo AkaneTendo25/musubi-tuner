@@ -376,7 +376,7 @@ h3_sparse_teacher_eval_only h3_sparse_teacher_loss_weight h3_sparse_teacher_only
 h3_spatial_density_jitter h3_swiglu_chunk_rows h3_target_noise_coupling h3_teacher_condition_sigma_max
 h3_teacher_condition_sigma_min h3_teacher_conditions h3_teacher_ema_decay h3_teacher_loss_dc_weight
 h3_teacher_loss_mag_weight h3_teacher_matching h3_teacher_preservation_weight h3_term_grad_every
-h3_text_encoder_blocks_to_stream h3_text_visual_max_pixels h3_timestep_focus_max h3_timestep_focus_min
+h3_text_encoder_blocks_to_stream h3_text_visual_max_pixels h3_text_visual_max_tokens h3_timestep_focus_max h3_timestep_focus_min
 h3_timestep_focus_probability h3_token_refiner_lr_scale h3_train_sigma_bins h3_training_mode h3_two_teacher_bare_weight
 h3_two_teacher_data_weight h3_two_teacher_loss_weight h3_two_teacher_multiplier h3_two_teacher_sigma_min
 h3_two_teacher_snapshot_step h3_two_teacher_weights h3_validate_ema h3_validate_without_overlay
@@ -425,7 +425,7 @@ TEXT_OPTIONS = set(
     """
 batch_size cache_guidance_empty dataset_config device faster_check faster_check_samples h3_dop_caption_mode
 h3_dop_class_prompt h3_dop_trigger h3_image_frame_count h3_image_mode h3_keyframe_visuals h3_max_caption_tokens
-h3_nvfp4_scaled_mm h3_qwen_control_dropout h3_reference_route h3_text_encoder_blocks_to_stream h3_text_visual_max_pixels
+h3_nvfp4_scaled_mm h3_qwen_control_dropout h3_reference_route h3_text_encoder_blocks_to_stream h3_text_visual_max_pixels h3_text_visual_max_tokens
 help keep_cache num_shards num_workers nvfp4_scaled_mm one_frame reference_image_max_pixels reference_image_short_edge
 reference_image_size_mode reference_video_fps reference_video_max_pixels reference_video_short_edge shard_index
 skip_existing task teacher_conditions text_encoder text_encoder_dtype text_encoder_quantization tokenizer
@@ -441,7 +441,7 @@ first_frame first_pass_lora first_pass_scale first_pass_steps fp8_base frame_cou
 guide_video h3_fused_qk_norm_rope h3_image_frame_count h3_image_mode h3_learned_context h3_learned_context_composition
 h3_learned_context_multiplier h3_null_guidance_scale h3_nvfp4_scaled_mm h3_reference_route
 h3_reference_video_stride_rope h3_select_frame h3_target_noise_coupling h3_text_encoder_blocks_to_stream
-h3_text_visual_max_pixels height help inductor_config inspect int8_convrot_base keyframe last_frame latent_upscale_scale
+h3_text_visual_max_pixels h3_text_visual_max_tokens height help inductor_config inspect int8_convrot_base keyframe last_frame latent_upscale_scale
 latent_upscaler lora_multiplier lora_weight model nvfp4_scaled_mm one_frame output prompt ratio reference_audio
 reference_image reference_image_max_pixels reference_image_short_edge reference_image_size_mode reference_video
 reference_video_fps reference_video_max_pixels reference_video_short_edge res-c2 res_c2 sampler sde-eta sde_eta
@@ -537,7 +537,7 @@ def test_training_external_auth_instructions():
 def test_training_routes():
     config = ProjectConfig()
     adapter = {a.dest for a in create_parser()._actions if a.help != argparse.SUPPRESS and a.dest.startswith("h3_")}
-    cache = {"h3_text_visual_max_pixels", "h3_text_encoder_blocks_to_stream", "h3_nvfp4_scaled_mm"}
+    cache = {"h3_text_visual_max_tokens", "h3_text_visual_max_pixels", "h3_text_encoder_blocks_to_stream", "h3_nvfp4_scaled_mm"}
     dense_only = {
         "h3_quartet2_ffn",
         "h3_quartet2_backward",
@@ -628,10 +628,13 @@ def test_inference_overrides(tmp_path, pixels, expected, mult, values):
     i = config.inference
     i.h3_model = "model"
     i.prompt = "test"
+    config.caching.h3_text_visual_max_tokens = 256
+    i.h3_text_visual_max_tokens = None if pixels is None else pixels // 16
     i.h3_text_visual_max_pixels = pixels
     i.lora_weight = '"one adapter" two'
     i.lora_multiplier = mult
     args = _parsed(config, build_inference_cmd, inference_parser)
+    assert args.h3_text_visual_max_tokens == (256 if pixels is None else pixels // 16)
     assert args.h3_text_visual_max_pixels == expected
     assert args.lora_weight == [Path("one adapter"), Path("two")] and args.lora_multiplier == values
 
@@ -685,7 +688,8 @@ def test_cache_inherited_options_and_identity(tmp_path):
     c.faster_check = True
     c.faster_check_samples = 13
     c.h3_text_visual_max_pixels = 123
-    c.cache_text_extra_args = "--h3_text_visual_max_pixels 2048"
+    c.h3_text_visual_max_tokens = 42
+    c.cache_text_extra_args = "--h3_text_visual_max_pixels 2048 --h3_text_visual_max_tokens 128"
     values = dict(debug_mode="console", console_back="BLUE", console_num_images=3, console_width=100, disable_cudnn_backend=True)
     for k, v in values.items():
         setattr(c, k, v)
@@ -693,6 +697,7 @@ def test_cache_inherited_options_and_identity(tmp_path):
     text = _parsed(config, build_cache_text_cmd, text_parser)
     assert latent.faster_check_samples == text.faster_check_samples == 13
     assert {k: getattr(latent, k) for k in values} == values
+    assert text.h3_text_visual_max_tokens == _parsed(config, build_training_cmd, create_parser).h3_text_visual_max_tokens == 128
     assert text.h3_text_visual_max_pixels == _parsed(config, build_training_cmd, create_parser).h3_text_visual_max_pixels == 2048
 
 

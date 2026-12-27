@@ -135,6 +135,7 @@ def _h3_cache_route_extra_args(raw: str | None, defaults: argparse.Namespace, *,
         parser.add_argument("--reference_image_max_pixels", type=int)
     if route == "cache":
         parser.add_argument("--h3_text_visual_max_pixels", type=int)
+        parser.add_argument("--h3_text_visual_max_tokens", type=int)
         parser.add_argument("--h3_keyframe_visuals")
         parser.add_argument("--teacher_conditions", choices=("first,last", "ref", "subject_ref"))
         parser.add_argument("--h3_dop_trigger")

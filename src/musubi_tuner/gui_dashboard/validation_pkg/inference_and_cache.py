@@ -282,6 +282,16 @@ def validate_cache_text_config(config: ProjectConfig) -> dict[str, Any]:
                     page="caching",
                 )
             )
+        if c.h3_text_visual_max_tokens < 0:
+            errors.append(
+                _make_issue(
+                    "error",
+                    "caching.h3_text_visual_max_tokens",
+                    "H3 text visual token cap must be non-negative.",
+                    label="H3 Text Visual Max Tokens",
+                    page="caching",
+                )
+            )
         if effective.h3_image_mode != "none" and effective.task != "fl2va":
             errors.append(
                 _make_issue(
@@ -832,6 +842,16 @@ def validate_inference_config(config: ProjectConfig) -> dict[str, Any]:
                     "inference.h3_text_visual_max_pixels",
                     "H3 text visual pixel cap must be non-negative.",
                     label="H3 Text Visual Max Pixels",
+                    page="inference",
+                )
+            )
+        if i.h3_text_visual_max_tokens is not None and i.h3_text_visual_max_tokens < 0:
+            errors.append(
+                _make_issue(
+                    "error",
+                    "inference.h3_text_visual_max_tokens",
+                    "H3 text visual token cap must be non-negative.",
+                    label="H3 Text Visual Max Tokens",
                     page="inference",
                 )
             )

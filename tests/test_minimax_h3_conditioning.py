@@ -21,6 +21,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
     H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+    H3_TEXT_VISUAL_MAX_TOKENS_KEY,
     QWEN_CONTROL_ROLE,
     qwen_control_dropout_key,
     reference_variant_key,
@@ -379,7 +380,9 @@ def test_ref2va_text_visual_cap_changes_only_qwen_reference_pixels():
 
 
 def test_ref2va_text_visual_cap_is_recorded_in_conditioning_cache(monkeypatch):
-    encoder = MiniMaxH3ConditioningEncoder(_RefProcessor(), _TextModel(), torch.bfloat16, "ref2va", text_visual_max_pixels=65_536)
+    encoder = MiniMaxH3ConditioningEncoder(
+        _RefProcessor(), _TextModel(), torch.bfloat16, "ref2va", text_visual_max_pixels=65_536, text_visual_max_tokens=32
+    )
     references = (H3PreparedReference(kind=H3ReferenceKind.IMAGE, image=Image.new("RGB", (64, 64))),)
     monkeypatch.setattr("musubi_tuner.minimax_h3.conditioning.prepare_references", lambda *_args, **_kwargs: references)
     item = SimpleNamespace(caption="reference", content=np.zeros((5, 4, 4, 3), dtype=np.uint8))
@@ -387,6 +390,7 @@ def test_ref2va_text_visual_cap_is_recorded_in_conditioning_cache(monkeypatch):
     cached = encoder.encode_conditioning([item])[0]
 
     assert int(cached[H3_TEXT_VISUAL_MAX_PIXELS_KEY]) == 65_536
+    assert int(cached[H3_TEXT_VISUAL_MAX_TOKENS_KEY]) == 32
 
 
 def test_ref2va_omni_conditioning_accepts_text_only_presentation():

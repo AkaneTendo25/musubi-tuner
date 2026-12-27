@@ -93,6 +93,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
     H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+    H3_TEXT_VISUAL_MAX_TOKENS_KEY,
     H3_VIDEO_GEOMETRY_KEY,
 )
 from musubi_tuner.minimax_h3.attn_vid_iso import (
@@ -7583,6 +7584,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             blocks_to_stream=args.h3_text_encoder_blocks_to_stream,
             nvfp4_scaled_mm=args.h3_nvfp4_scaled_mm,
             text_visual_max_pixels=args.h3_text_visual_max_pixels,
+            text_visual_max_tokens=args.h3_text_visual_max_tokens,
         )
         reference_route = getattr(args, "h3_reference_route", "dual")
         keep_dit = route_keeps_dit_rows(reference_route)
@@ -8026,6 +8028,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         text_visual_max_pixels = int(getattr(args, "h3_text_visual_max_pixels", 0) or 0)
         if text_visual_max_pixels:
             backend_kwargs["text_visual_max_pixels"] = text_visual_max_pixels
+        text_visual_max_tokens = int(getattr(args, "h3_text_visual_max_tokens", 0) or 0)
+        if text_visual_max_tokens:
+            backend_kwargs["text_visual_max_tokens"] = text_visual_max_tokens
         max_caption_tokens = int(getattr(args, "h3_max_caption_tokens", 0) or 0)
         if max_caption_tokens:
             backend_kwargs["max_caption_tokens"] = max_caption_tokens
@@ -9068,7 +9073,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # the primary cache carries them. One-frame, keyframe, reference and
         # Qwen-control visuals keys are deliberately omitted: the arm must stay a
         # pure [text | audio] layout even for image or reference training runs.
-        for key in (H3_MAX_CAPTION_TOKENS_KEY, H3_TEXT_VISUAL_MAX_PIXELS_KEY):
+        for key in (H3_MAX_CAPTION_TOKENS_KEY, H3_TEXT_VISUAL_MAX_PIXELS_KEY, H3_TEXT_VISUAL_MAX_TOKENS_KEY):
             if key in batch:
                 audio_batch[key] = batch[key]
 
@@ -13530,6 +13535,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_reference_video_fps": str(args.reference_video_fps),
             "ss_h3_reference_video_stride_rope": str(bool(getattr(args, "h3_reference_video_stride_rope", False))),
             "ss_h3_text_visual_max_pixels": str(args.h3_text_visual_max_pixels),
+            "ss_h3_text_visual_max_tokens": str(args.h3_text_visual_max_tokens),
             "ss_h3_max_caption_tokens": str(args.h3_max_caption_tokens),
             "ss_h3_extension_video_frames": str(args.h3_extension_video_frames),
             "ss_h3_extension_audio_latents": str(args.h3_extension_audio_latents),

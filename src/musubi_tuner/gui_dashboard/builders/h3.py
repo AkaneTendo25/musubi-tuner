@@ -143,6 +143,8 @@ def _build_h3_cache_text_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--h3_image_frame_count", str(c.h3_image_frame_count)]
     if pixels := identity.h3_text_visual_max_pixels:
         cmd += ["--h3_text_visual_max_pixels", str(pixels)]
+    if tokens := identity.h3_text_visual_max_tokens:
+        cmd += ["--h3_text_visual_max_tokens", str(tokens)]
     if identity.cache_guidance_empty:
         cmd.append("--cache_guidance_empty")
     if c.h3_dop_trigger and c.h3_dop_caption_mode == "bare":
@@ -251,6 +253,11 @@ def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
         pixels = _h3_cache_identity(c).h3_text_visual_max_pixels
     if pixels or s.h3_text_visual_max_pixels is not None:
         cmd += ["--h3_text_visual_max_pixels", str(pixels)]
+    tokens = s.h3_text_visual_max_tokens
+    if tokens is None:
+        tokens = _h3_cache_identity(c).h3_text_visual_max_tokens
+    if tokens or s.h3_text_visual_max_tokens is not None:
+        cmd += ["--h3_text_visual_max_tokens", str(tokens)]
     weights = _split_cli_args(s.lora_weight)
     multipliers = s.lora_multiplier if isinstance(s.lora_multiplier, list) else [s.lora_multiplier]
     for index, weight in enumerate(weights):
@@ -1081,6 +1088,8 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
         cmd += ["--vae_dtype", t.vae_dtype]
     if pixels := _h3_cache_identity(c).h3_text_visual_max_pixels:
         cmd += ["--h3_text_visual_max_pixels", str(pixels)]
+    if tokens := _h3_cache_identity(c).h3_text_visual_max_tokens:
+        cmd += ["--h3_text_visual_max_tokens", str(tokens)]
     if t.h3_nan_guard is False:
         cmd.append("--no_h3_nan_guard")
     cmd += extra_args
@@ -1165,6 +1174,8 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         cmd.append("--no_mem_eff_save")
     if "h3_text_visual_max_pixels" not in advanced and (pixels := _h3_cache_identity(c).h3_text_visual_max_pixels):
         cmd += ["--h3_text_visual_max_pixels", str(pixels)]
+    if "h3_text_visual_max_tokens" not in advanced and (tokens := _h3_cache_identity(c).h3_text_visual_max_tokens):
+        cmd += ["--h3_text_visual_max_tokens", str(tokens)]
     for name in (
         "h3_sequential_draws",
         "h3_pack_tokens",

@@ -106,6 +106,7 @@ class MiniMaxH3SliderTrainer(MiniMaxH3NetworkTrainer):
             blocks_to_stream=args.h3_text_encoder_blocks_to_stream,
             nvfp4_scaled_mm=args.h3_nvfp4_scaled_mm,
             text_visual_max_pixels=args.h3_text_visual_max_pixels,
+            text_visual_max_tokens=args.h3_text_visual_max_tokens,
             max_caption_tokens=args.h3_max_caption_tokens,
         )
         try:

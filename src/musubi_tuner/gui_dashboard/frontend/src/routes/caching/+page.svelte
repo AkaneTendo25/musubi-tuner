@@ -620,6 +620,7 @@
 								<FormField label="Blocks to stream" type="number" fieldPath="caching.h3_text_encoder_blocks_to_stream" value={caching.h3_text_encoder_blocks_to_stream ?? 0} oninput={(e) => updateCaching('h3_text_encoder_blocks_to_stream', Number(e.target.value))} min={0} max={50} tooltip="Stream this many Qwen3-VL blocks from CPU to reduce peak VRAM. 0 keeps all blocks resident." />
 								<FormToggle label="NVFP4 scaled GEMM" fieldPath="caching.h3_nvfp4_scaled_mm" checked={caching.h3_nvfp4_scaled_mm ?? false} onchange={(e) => updateCaching('h3_nvfp4_scaled_mm', e.target.checked)} disabled={caching.h3_text_encoder_quantization !== 'nvfp4_awq'} tooltip="Use scaled NVFP4 matrix multiplication for a compatible NVFP4/AWQ text encoder." />
 								<FormField label="Visual max pixels" type="number" fieldPath="caching.h3_text_visual_max_pixels" value={caching.h3_text_visual_max_pixels ?? 0} oninput={(e) => updateCaching('h3_text_visual_max_pixels', Number(e.target.value))} min={0} step={1024} tooltip="Cap pixels passed through Qwen3-VL visual conditioning. 0 uses the encoder default." />
+								<FormField label="Visual max tokens" type="number" fieldPath="caching.h3_text_visual_max_tokens" value={caching.h3_text_visual_max_tokens ?? 0} oninput={(e) => updateCaching('h3_text_visual_max_tokens', Number(e.target.value))} min={0} step={1} tooltip="Share this many Qwen visual tokens across all images and video blocks per presentation. 0 disables the total limit." />
 							</div>
 						</div>
 					</FormGroup>

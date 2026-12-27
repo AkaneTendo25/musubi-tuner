@@ -1402,6 +1402,11 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
                 advanced.get("h3_text_visual_max_pixels", effective_cache.h3_text_visual_max_pixels),
                 effective_cache.h3_text_visual_max_pixels,
             ),
+            (
+                "h3_text_visual_max_tokens",
+                advanced.get("h3_text_visual_max_tokens", effective_cache.h3_text_visual_max_tokens),
+                effective_cache.h3_text_visual_max_tokens,
+            ),
             ("reference_video_fps", c.h3_reference_video_fps, effective_cache.reference_video_fps),
         )
         for name, requested, cached in identity:
@@ -1409,6 +1414,8 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
                 error("h3_advanced_options", f"FFT {name}={requested!r} must match the configured text cache ({cached!r}).")
     if advanced.get("h3_text_visual_max_pixels", c.h3_text_visual_max_pixels) < 0:
         error("h3_advanced_options", "H3 text visual max pixels must be non-negative.")
+    if advanced.get("h3_text_visual_max_tokens", c.h3_text_visual_max_tokens) < 0:
+        error("h3_advanced_options", "H3 text visual max tokens must be non-negative.")
     if shared_rows and effective_cache is not None and advanced.get("h3_caption_dropout_rate", 0) > 0:
         if not effective_cache.cache_guidance_empty:
             error("h3_advanced_options", "Caption dropout requires text caches with empty guidance conditioning.")

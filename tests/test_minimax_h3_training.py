@@ -42,6 +42,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
     H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+    H3_TEXT_VISUAL_MAX_TOKENS_KEY,
     H3_VIDEO_GEOMETRY_KEY,
     qwen_control_dropout_key,
     reference_variant_key,
@@ -2146,17 +2147,27 @@ def test_native_h3_ref2va_rejects_mismatched_text_cache_reference_size():
         )
 
 
-def test_native_h3_ref2va_rejects_mismatched_qwen_visual_cap():
+@pytest.mark.parametrize(
+    ("option", "key", "requested", "cached"),
+    [
+        ("text_visual_max_pixels", H3_TEXT_VISUAL_MAX_PIXELS_KEY, 65_536, 131_072),
+        ("text_visual_max_tokens", H3_TEXT_VISUAL_MAX_TOKENS_KEY, 128, 256),
+        ("text_visual_max_tokens", H3_TEXT_VISUAL_MAX_TOKENS_KEY, 0, 256),
+        ("text_visual_max_tokens", H3_TEXT_VISUAL_MAX_TOKENS_KEY, 128, None),
+    ],
+)
+def test_native_h3_ref2va_rejects_mismatched_qwen_visual_cap(option, key, requested, cached):
     transformer = SimpleNamespace(config=SimpleNamespace(in_channels=4, audio_in_channels=6, text_dim=8))
-    backend = _NativeTrainingBackend(transformer, mode="ref2va", text_visual_max_pixels=65_536)
+    backend = _NativeTrainingBackend(transformer, mode="ref2va", **{option: requested})
     batch = {
         H3_TEXT_HIDDEN_KEY: [torch.randn(2, 8)],
         H3_TEXT_TOKEN_TAGS_KEY: [torch.ones(2, dtype=torch.long)],
         H3_CONDITIONING_TASK_KEY: [torch.tensor(H3_CONDITIONING_TASK_IDS["ref2va"])],
-        H3_TEXT_VISUAL_MAX_PIXELS_KEY: [torch.tensor(131_072)],
     }
+    if cached is not None:
+        batch[key] = [torch.tensor(cached)]
 
-    with pytest.raises(ValueError, match="different h3_text_visual_max_pixels"):
+    with pytest.raises(ValueError, match=f"different h3_{option}" if cached is not None else "legacy H3 text cache"):
         backend.predict_training(
             transformer,
             batch,

@@ -297,7 +297,7 @@ _GROUPS = {
         (
             "advanced",
             "conditioning",
-            "h3_text_visual_max_pixels h3_image_mode h3_image_frame_count h3_one_frame h3_condition_images "
+            "h3_text_visual_max_pixels h3_text_visual_max_tokens h3_image_mode h3_image_frame_count h3_one_frame h3_condition_images "
             "h3_one_frame_options h3_first_frame h3_last_frame h3_reference_image h3_reference_video "
             "h3_reference_audio h3_keyframes h3_reference_image_short_edge h3_reference_image_size_mode "
             "h3_reference_image_max_pixels h3_reference_video_short_edge h3_reference_video_max_pixels "
@@ -337,7 +337,7 @@ _GROUPS = {
         (
             "advanced",
             "conditioning",
-            "h3_text_visual_max_pixels h3_image_mode h3_image_frame_count h3_one_frame "
+            "h3_text_visual_max_pixels h3_text_visual_max_tokens h3_image_mode h3_image_frame_count h3_one_frame "
             "h3_reference_image_short_edge h3_reference_image_size_mode h3_reference_image_max_pixels "
             "h3_reference_video_short_edge h3_reference_video_max_pixels h3_reference_video_fps "
             "h3_max_caption_tokens h3_keyframe_visuals h3_reference_route h3_qwen_control_dropout",
@@ -561,6 +561,7 @@ _HINTS = {
     "h3_inductor_config": "Inductor compiler overrides.",
     "h3_fused_qk_norm_rope": "Combine query and key normalization with rotary embeddings.",
     "h3_text_visual_max_pixels": "Pixel budget for visual inputs to the text encoder.",
+    "h3_text_visual_max_tokens": "Total token budget for visual inputs to the text encoder.",
     "h3_image_frame_count": "Number of frames represented by an image.",
     "h3_first_frame": "Image to anchor the start of the clip.",
     "h3_last_frame": "Image to anchor the end of the clip.",

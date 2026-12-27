@@ -180,6 +180,7 @@ def create_conditioning_encoder(
     reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
     reference_video_fps: float = REFERENCE_VIDEO_FPS,
     text_visual_max_pixels: int = 0,
+    text_visual_max_tokens: int = 0,
     keyframe_visuals: tuple[int, ...] = (),
     reference_route: str = "dual",
 ) -> H3ConditioningEncoder:
@@ -198,6 +199,7 @@ def create_conditioning_encoder(
         **({} if blocks_to_stream == 0 else {"blocks_to_stream": blocks_to_stream}),
         **({} if not nvfp4_scaled_mm else {"nvfp4_scaled_mm": True}),
         **({} if text_visual_max_pixels == 0 else {"text_visual_max_pixels": text_visual_max_pixels}),
+        **({} if text_visual_max_tokens == 0 else {"text_visual_max_tokens": text_visual_max_tokens}),
         **_reference_short_edge_kwargs(reference_image_short_edge),
         **({} if max_caption_tokens == 0 else {"max_caption_tokens": max_caption_tokens}),
         **_reference_sizing_kwargs(reference_image_size_mode, reference_image_max_pixels),
@@ -266,6 +268,7 @@ def create_generator(
     reference_video_short_edge: int = REFERENCE_VIDEO_SHORT_EDGE,
     reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
     text_visual_max_pixels: int = 0,
+    text_visual_max_tokens: int = 0,
 ) -> H3Generator:
     """Load only the inference variant and components required by the request."""
     _validate_dtype(dtype)
@@ -324,6 +327,7 @@ def create_generator(
         inductor_config=inductor_config,
         fused_qk_norm_rope=fused_qk_norm_rope,
         **({} if text_visual_max_pixels == 0 else {"text_visual_max_pixels": text_visual_max_pixels}),
+        **({} if text_visual_max_tokens == 0 else {"text_visual_max_tokens": text_visual_max_tokens}),
         **_reference_short_edge_kwargs(reference_image_short_edge),
         **_reference_sizing_kwargs(reference_image_size_mode, reference_image_max_pixels),
         **_reference_video_sizing_kwargs(reference_video_short_edge, reference_video_max_pixels),
@@ -362,6 +366,7 @@ def create_training_backend(
     reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
     reference_video_fps: float = REFERENCE_VIDEO_FPS,
     text_visual_max_pixels: int = 0,
+    text_visual_max_tokens: int = 0,
     reference_video_stride_rope: bool = False,
 ) -> H3TrainingBackend:
     """Load only the transformer required for cache-backed LoRA training.
@@ -418,4 +423,5 @@ def create_training_backend(
         **_reference_video_fps_kwargs(reference_video_fps),
         **({"reference_video_stride_rope": True} if reference_video_stride_rope else {}),
         **({} if text_visual_max_pixels == 0 else {"text_visual_max_pixels": text_visual_max_pixels}),
+        **({} if text_visual_max_tokens == 0 else {"text_visual_max_tokens": text_visual_max_tokens}),
     )

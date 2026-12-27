@@ -44,6 +44,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
     H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+    H3_TEXT_VISUAL_MAX_TOKENS_KEY,
     qwen_control_assets,
     qwen_control_dropout_key,
     reference_variant_key,
@@ -88,6 +89,27 @@ def _cap_image_pixels(image: Image.Image, max_pixels: int) -> Image.Image:
     scale = (max_pixels / (image.width * image.height)) ** 0.5
     size = (max(32, int(image.width * scale) // 32 * 32), max(32, int(image.height * scale) // 32 * 32))
     return image.resize(size, Image.Resampling.LANCZOS)
+
+
+def _budget_visual_inputs(images, sampled, max_tokens: int):
+    """Divide the merged patch budget equally among images and temporal blocks."""
+    blocks = len(images) + sum(len(times) for _, times in sampled)
+    if not blocks or not max_tokens:
+        return images, sampled
+    share = max_tokens // blocks
+    if share < 1:
+        raise ValueError(f"--h3_text_visual_max_tokens needs at least {blocks} tokens for this presentation")
+
+    def resize(image: Image.Image) -> Image.Image:
+        # A merged Qwen3-VL token covers 2x2 patches of 16x16 pixels.
+        scale = min(1.0, (share * 32**2 / (image.width * image.height)) ** 0.5)
+        w, h = (min(share, max(1, int(edge * scale) // 32)) for edge in image.size)
+        size = (w * 32, h * 32)
+        return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
+
+    return [resize(image) for image in images], [
+        ([np.asarray(resize(Image.fromarray(frame))) for frame in frames], times) for frames, times in sampled
+    ]
 
 
 def _cap_reference_visuals(references: tuple[H3PreparedReference, ...], max_pixels: int) -> tuple[H3PreparedReference, ...]:
@@ -398,6 +420,8 @@ _MAX_VISUAL_ROWS = 65536
 
 
 class MiniMaxH3ConditioningEncoder:
+    text_visual_max_tokens: int = 0
+
     def __init__(
         self,
         processor: Any,
@@ -414,6 +438,7 @@ class MiniMaxH3ConditioningEncoder:
         max_caption_tokens: int = 0,
         keyframe_visuals: tuple[int, ...] = (),
         reference_route: str = "dual",
+        text_visual_max_tokens: int = 0,
     ) -> None:
         self.processor = processor
         self.tokenizer = processor.tokenizer
@@ -423,6 +448,7 @@ class MiniMaxH3ConditioningEncoder:
         self.reference_image_short_edge = reference_image_short_edge
         self.max_caption_tokens = max_caption_tokens
         self.text_visual_max_pixels = text_visual_max_pixels
+        self.text_visual_max_tokens = text_visual_max_tokens
         self.reference_image_size_mode = reference_image_size_mode
         self.reference_image_max_pixels = reference_image_max_pixels
         self.reference_video_short_edge = reference_video_short_edge
@@ -547,29 +573,34 @@ class MiniMaxH3ConditioningEncoder:
                     reference.block_timestamps = list(timestamps)
         if vision_key is None or vision_key not in vision_cache:
             cached_timestamps: list[list[float]] = []
-            if prepared_images or control_images:
+            if any(reference.frames is None for reference in (*videos, *control_videos)):
+                raise ValueError("H3 prepared video reference has no frames")
+            sampled = [
+                sample_reference_video_frames(reference.frames, reference.sample_fps) for reference in (*videos, *control_videos)
+            ]
+            images_to_encode, sampled = _budget_visual_inputs(
+                [*prepared_images, *control_images], sampled, self.text_visual_max_tokens
+            )
+            # Avoid a processor minimum-area upscale undoing the explicit budget.
+            resize_options = {"do_resize": False} if self.text_visual_max_tokens else {}
+            if images_to_encode:
                 # One processor call keeps the flattened patch tensor in the same
                 # order the vision spans are emitted in: primaries first, controls
                 # after them.
-                vision = self.processor.image_processor(images=[*prepared_images, *control_images], return_tensors="pt")
+                vision = self.processor.image_processor(images=images_to_encode, return_tensors="pt", **resize_options)
                 pixel_values = vision["pixel_values"]
                 image_grid_thw = vision["image_grid_thw"]
                 counts = [int(grid.prod()) // merge_size for grid in image_grid_thw]
                 image_token_counts = counts[: len(prepared_images)]
                 control_image_token_counts = counts[len(prepared_images) :]
             if videos or control_videos:
-                if any(reference.frames is None for reference in (*videos, *control_videos)):
-                    raise ValueError("H3 prepared video reference has no frames")
-                sampled = [
-                    sample_reference_video_frames(reference.frames, reference.sample_fps)
-                    for reference in (*videos, *control_videos)
-                ]
                 for reference, (_, timestamps) in zip((*videos, *control_videos), sampled):
                     reference.block_timestamps = timestamps
                 cached_timestamps = [list(timestamps) for _, timestamps in sampled]
                 vision = self.processor.video_processor(
                     videos=[np.stack(frames) for frames, _ in sampled],
                     do_sample_frames=False,
+                    **resize_options,
                     return_tensors="pt",
                 )
                 pixel_values_videos = vision["pixel_values_videos"]
@@ -580,6 +611,15 @@ class MiniMaxH3ConditioningEncoder:
                 for reference, grid in zip((*videos, *control_videos), video_grid_thw):
                     if int(grid[0]) != len(reference.block_timestamps):
                         raise ValueError("H3 reference video timestamps do not match Qwen3-VL vision blocks")
+            if self.text_visual_max_tokens:
+                total = sum(
+                    int(grid.prod()) // merge_size
+                    for grids in (image_grid_thw, video_grid_thw)
+                    if grids is not None
+                    for grid in grids
+                )
+                if total > self.text_visual_max_tokens:
+                    raise ValueError("Qwen3-VL processor exceeded --h3_text_visual_max_tokens")
             if vision_key is not None:
                 vision_cache[vision_key] = (
                     pixel_values,
@@ -1093,6 +1133,8 @@ class MiniMaxH3ConditioningEncoder:
                 tensors[H3_MAX_CAPTION_TOKENS_KEY] = torch.tensor(self.max_caption_tokens, dtype=torch.long)
             if self.text_visual_max_pixels:
                 tensors[H3_TEXT_VISUAL_MAX_PIXELS_KEY] = torch.tensor(self.text_visual_max_pixels, dtype=torch.long)
+            if self.text_visual_max_tokens:
+                tensors[H3_TEXT_VISUAL_MAX_TOKENS_KEY] = torch.tensor(self.text_visual_max_tokens, dtype=torch.long)
             if qwen_controls:
                 # The marker is what lets T2VA training accept a presentation that
                 # carries vision rows: the tags themselves cannot tell a control

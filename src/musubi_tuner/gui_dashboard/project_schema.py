@@ -166,6 +166,7 @@ class CachingConfig(BaseModel):
     h3_text_encoder_blocks_to_stream: int = 0
     h3_nvfp4_scaled_mm: bool = False
     h3_text_visual_max_pixels: int = 0
+    h3_text_visual_max_tokens: int = 0
     h3_image_mode: Literal["none", "first", "first_last"] = "none"
     h3_image_frame_count: Optional[int] = None
     h3_one_frame: bool = False
@@ -1470,6 +1471,7 @@ class InferenceConfig(BaseModel):
     h3_text_encoder_blocks_to_stream_inherit: Optional[bool] = None
     h3_nvfp4_scaled_mm: bool = False
     h3_text_visual_max_pixels: int | None = Field(default=None, ge=0)
+    h3_text_visual_max_tokens: int | None = Field(default=None, ge=0)
     h3_image_mode: Literal["none", "first", "first_last"] = "none"
     h3_image_frame_count: int = 5
     h3_one_frame: bool = False

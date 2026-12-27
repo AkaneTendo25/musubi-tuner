@@ -15,6 +15,7 @@ H3_FFT_ADVANCED_FLAGS = (
     "--h3_reference_video_stride_rope",
     "--h3_max_caption_tokens",
     "--h3_text_visual_max_pixels",
+    "--h3_text_visual_max_tokens",
     "--h3_target_noise_coupling",
     "--h3_loss_mask_normalization",
     "--h3_video_loss_weight",
@@ -167,6 +168,7 @@ def effective_h3_text_cache(c, *, apply_overrides=True):
         h3_reference_route=c.h3_reference_route,
         h3_max_caption_tokens=c.h3_max_caption_tokens,
         h3_text_visual_max_pixels=c.h3_text_visual_max_pixels,
+        h3_text_visual_max_tokens=c.h3_text_visual_max_tokens,
         reference_video_fps=c.h3_reference_video_fps,
         cache_guidance_empty=c.h3_cache_guidance_empty,
     )

@@ -76,6 +76,7 @@ from musubi_tuner.minimax_h3.cache import (
     H3_TEXT_HIDDEN_KEY,
     H3_TEXT_TOKEN_TAGS_KEY,
     H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+    H3_TEXT_VISUAL_MAX_TOKENS_KEY,
     H3_VIDEO_GEOMETRY_KEY,
     format_keyframe_visuals,
     qwen_control_dropout_key,
@@ -176,6 +177,7 @@ def _validate_inference_lora_metadata(
     reference_video_short_edge: int = REFERENCE_VIDEO_SHORT_EDGE,
     reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
     text_visual_max_pixels: int = 0,
+    text_visual_max_tokens: int = 0,
 ) -> None:
     with safe_open(path, framework="pt") as handle:
         metadata = handle.metadata() or {}
@@ -190,6 +192,10 @@ def _validate_inference_lora_metadata(
         saved_text_visual_max_pixels = int(metadata.get("ss_h3_text_visual_max_pixels", "0"))
     except ValueError as exc:
         raise ValueError(f"invalid ss_h3_text_visual_max_pixels metadata in {path}") from exc
+    try:
+        saved_text_visual_max_tokens = int(metadata.get("ss_h3_text_visual_max_tokens", "0"))
+    except ValueError as exc:
+        raise ValueError(f"invalid ss_h3_text_visual_max_tokens metadata in {path}") from exc
     try:
         saved_video_short_edge = int(metadata.get("ss_h3_reference_video_short_edge", str(REFERENCE_VIDEO_SHORT_EDGE)))
         saved_video_max_pixels = int(metadata.get("ss_h3_reference_video_max_pixels", str(REFERENCE_VIDEO_MAX_PIXELS)))
@@ -215,6 +221,11 @@ def _validate_inference_lora_metadata(
             raise ValueError(
                 f"H3 LoRA {path} was trained with h3_text_visual_max_pixels={saved_text_visual_max_pixels}, "
                 f"but inference requested {text_visual_max_pixels}"
+            )
+        if saved_text_visual_max_tokens != text_visual_max_tokens:
+            raise ValueError(
+                f"H3 LoRA {path} was trained with h3_text_visual_max_tokens={saved_text_visual_max_tokens}, "
+                f"but inference requested {text_visual_max_tokens}"
             )
         if saved_video_short_edge != reference_video_short_edge or saved_video_max_pixels != reference_video_max_pixels:
             raise ValueError(
@@ -340,6 +351,7 @@ def create_conditioning_encoder(
     max_caption_tokens: int = 0,
     keyframe_visuals: tuple[int, ...] = (),
     reference_route: str = "dual",
+    text_visual_max_tokens: int = 0,
 ):
     """Load the released understanding encoder and adapt its hidden-state output to Musubi."""
     from musubi_tuner.minimax_h3.conditioning import MiniMaxH3ConditioningEncoder, load_text_conditioner
@@ -361,6 +373,7 @@ def create_conditioning_encoder(
         task,
         reference_image_short_edge=reference_image_short_edge,
         text_visual_max_pixels=text_visual_max_pixels,
+        text_visual_max_tokens=text_visual_max_tokens,
         reference_image_size_mode=reference_image_size_mode,
         reference_image_max_pixels=reference_image_max_pixels,
         reference_video_short_edge=reference_video_short_edge,
@@ -430,6 +443,7 @@ def create_generator(
     reference_video_short_edge: int = REFERENCE_VIDEO_SHORT_EDGE,
     reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
     text_visual_max_pixels: int = 0,
+    text_visual_max_tokens: int = 0,
 ):
     """Create a sequentially-loaded native FL2VA or Ref2VA generator."""
     del adaln_rank  # AdaLN pruning is a training-time approximation; inference loads the checkpoint as stored.
@@ -490,6 +504,7 @@ def create_generator(
         reference_video_short_edge=reference_video_short_edge,
         reference_video_max_pixels=reference_video_max_pixels,
         text_visual_max_pixels=text_visual_max_pixels,
+        text_visual_max_tokens=text_visual_max_tokens,
     )
 
 
@@ -544,6 +559,7 @@ class _NativeGenerator:
         reference_video_short_edge: int = REFERENCE_VIDEO_SHORT_EDGE,
         reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
         text_visual_max_pixels: int = 0,
+        text_visual_max_tokens: int = 0,
         first_pass_scale: float = 0.0,
         first_pass_steps: int = 0,
         second_pass_strength: float = 0.5,
@@ -636,6 +652,7 @@ class _NativeGenerator:
         self.reference_video_short_edge = reference_video_short_edge
         self.reference_video_max_pixels = reference_video_max_pixels
         self.text_visual_max_pixels = text_visual_max_pixels
+        self.text_visual_max_tokens = text_visual_max_tokens
         self.mode = mode
 
     def _measure(self, name: str, operation, metrics: dict[str, dict]):
@@ -687,6 +704,7 @@ class _NativeGenerator:
             reference_video_short_edge=self.reference_video_short_edge,
             reference_video_max_pixels=self.reference_video_max_pixels,
             text_visual_max_pixels=self.text_visual_max_pixels,
+            text_visual_max_tokens=self.text_visual_max_tokens,
         )
         try:
             conditioning = (
@@ -884,6 +902,7 @@ class _NativeGenerator:
                 self.reference_video_short_edge,
                 self.reference_video_max_pixels,
                 self.text_visual_max_pixels,
+                self.text_visual_max_tokens,
             )
             weights = load_file(weights_path)
             if lora_minimax_h3.is_foreign_lora(weights):
@@ -1421,6 +1440,7 @@ def create_training_backend(
     reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
     reference_video_fps: float = REFERENCE_VIDEO_FPS,
     text_visual_max_pixels: int = 0,
+    text_visual_max_tokens: int = 0,
     max_caption_tokens: int = 0,
     reference_video_stride_rope: bool = False,
 ):
@@ -1467,6 +1487,7 @@ def create_training_backend(
         text_visual_max_pixels,
         max_caption_tokens,
         reference_video_stride_rope,
+        text_visual_max_tokens,
     )
 
 
@@ -1601,6 +1622,7 @@ class _NativeTrainingBackend:
         text_visual_max_pixels: int = 0,
         max_caption_tokens: int = 0,
         reference_video_stride_rope: bool = False,
+        text_visual_max_tokens: int = 0,
     ):
         self.transformer = transformer
         self.mode = mode
@@ -1615,6 +1637,7 @@ class _NativeTrainingBackend:
         if reference_video_stride_rope and not reference_video_fps:
             raise ValueError("H3 reference-video stride RoPE requires a positive --reference_video_fps")
         self.text_visual_max_pixels = text_visual_max_pixels
+        self.text_visual_max_tokens = text_visual_max_tokens
         # One warning per run: keyframe anchors and cached keyframe visuals are
         # independent, so a divergence is reported once and never repeated.
         self._keyframe_visual_mismatch_warned = False
@@ -1868,6 +1891,17 @@ class _NativeTrainingBackend:
                 or int(cached_text_visual_max_pixels) != self.text_visual_max_pixels
             ):
                 raise ValueError("H3 text cache uses a different h3_text_visual_max_pixels value; re-cache conditioning")
+        cached_text_visual_max_tokens = batch.get(H3_TEXT_VISUAL_MAX_TOKENS_KEY)
+        if cached_text_visual_max_tokens is None:
+            if self.text_visual_max_tokens:
+                raise ValueError("legacy H3 text cache lacks Qwen visual-token identity; re-cache conditioning")
+        else:
+            cached_text_visual_max_tokens = self._one_conditioning_item(batch, H3_TEXT_VISUAL_MAX_TOKENS_KEY, expected_ndim=0)
+            if (
+                cached_text_visual_max_tokens.dtype != torch.long
+                or int(cached_text_visual_max_tokens) != self.text_visual_max_tokens
+            ):
+                raise ValueError("H3 text cache uses a different h3_text_visual_max_tokens value; re-cache conditioning")
         # The Qwen3-VL half of the route is baked into the text cache, so the
         # cache records it and training must request the same route.
         reference_route = self.reference_route
@@ -2155,6 +2189,7 @@ class _NativeTrainingBackend:
             H3_CONDITIONING_TASK_KEY,
             H3_MAX_CAPTION_TOKENS_KEY,
             H3_TEXT_VISUAL_MAX_PIXELS_KEY,
+            H3_TEXT_VISUAL_MAX_TOKENS_KEY,
             H3_REFERENCE_ROUTE_KEY,
             H3_REFERENCE_IMAGE_SHORT_EDGE_KEY,
             H3_REFERENCE_IMAGE_SIZE_MODE_KEY,
@@ -2183,6 +2218,7 @@ class _NativeTrainingBackend:
             self.reference_route,
             self.max_caption_tokens,
             self.text_visual_max_pixels,
+            self.text_visual_max_tokens,
             self.reference_image_short_edge,
             self.reference_image_size_mode,
             self.reference_image_max_pixels,

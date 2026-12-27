@@ -421,10 +421,13 @@ def test_dense_advanced_conflicts(tmp_path, raw):
 def test_dense_visual_identity_without_sampling(tmp_path):
     config = _config(tmp_path)
     config.caching.h3_text_visual_max_pixels = 262144
-    config.caching.cache_text_extra_args = "--h3_text_visual_max_pixels 2048"
+    config.caching.cache_text_extra_args = "--h3_text_visual_max_pixels 2048 --h3_text_visual_max_tokens 12"
+    assert _args(config).h3_text_visual_max_tokens == 12
     assert _args(config).h3_text_visual_max_pixels == 2048
     assert validate_full_finetune_config(config)["ok"]
     t = config.h3_full_finetune
+    t.h3_advanced_options = "--h3_text_visual_max_tokens 0"
+    assert "h3_full_finetune.h3_advanced_options" in validate_full_finetune_config(config)["field_errors"]
     t.h3_advanced_options = "--h3_text_visual_max_pixels 0"
     assert "h3_full_finetune.h3_advanced_options" in validate_full_finetune_config(config)["field_errors"]
     t.h3_advanced_options = "--h3_attention_cache_blocks 2"
