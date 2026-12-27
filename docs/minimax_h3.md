@@ -845,6 +845,12 @@ it applies decay only where the pre-step parameter and Adam update direction agr
 and moments are unchanged. It has the same defaults and non-fused implementation limits as `CAdamW` above; set
 `weight_decay=0` in `--optimizer_args` to disable decay. Resume with the same optimizer selection.
 
+`--optimizer_type CMuon` uses one momentum buffer per 2D LoRA weight and orthogonalizes the update in FP32 on
+CPU and CUDA to limit rounding in the Newton–Schulz iterations. Scalars, vectors, singleton matrices and higher-rank
+tensors use AdamW. Set `--optimizer_args orth_interval=4 rowwise_rms=True cautious=False` to orthogonalize on steps
+1, 5, 9, … (default every step), normalize each row (default off) and disable the gradient agreement mask (default on).
+Intermediate steps use RMS-normalized momentum. CMuon is non-fused. Resume with the same optimizer.
+
 ### LoRA targets
 
 Without target-selection options, adapters target attention and feed-forward projections; norms and timestep/modality

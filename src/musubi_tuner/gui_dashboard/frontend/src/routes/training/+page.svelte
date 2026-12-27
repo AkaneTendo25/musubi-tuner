@@ -85,6 +85,7 @@
 		'Automagic3',
 		'CAdamW',
 		'AdamWCWD',
+		'CMuon',
 		'adamw8bit',
 		'adamw',
 		'adafactor',
