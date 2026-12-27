@@ -166,7 +166,11 @@ def create_generator(*args, **kwargs):
 
 def generator_from_args(args: argparse.Namespace, request: H3GenerationRequest):
     """Create one reusable H3 generator from validated CLI arguments."""
+    from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression
+
+    compression = RefVisualCompression.from_args(args)
     return create_generator(
+        **({"ref_compression": compression} if compression.enabled else {}),
         model=args.model,
         text_encoder=args.text_encoder,
         tokenizer=args.tokenizer,

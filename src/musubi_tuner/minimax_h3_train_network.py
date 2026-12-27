@@ -29,6 +29,7 @@ from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import load as load_safetensors, load_file, save as save_safetensors, save_file
 
+from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression
 from musubi_tuner.minimax_h3.parsers import create_network_parser as create_parser
 from musubi_tuner.minimax_h3.parsers import setup_network_parser as setup_parser  # noqa: F401 - public CLI API
 from musubi_tuner.minimax_h3.options import (
@@ -5026,6 +5027,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         return bool(getattr(args, "fused_backward_pass", False) or getattr(args, "h3_log_step_telemetry", False))
 
     def handle_model_specific_args(self, args: argparse.Namespace):
+        compression = RefVisualCompression.from_args(args)
+        if compression.enabled:
+            if getattr(args, "h3_pack_clips", False):
+                raise ValueError("Ref2VA visual token compression is incompatible with --h3_pack_clips")
+            if getattr(args, "h3_sparse_router", None) is not None:
+                raise ValueError("Ref2VA visual token compression is incompatible with --h3_sparse_router")
+            if args.h3_training_mode not in ("ref2va", "ref2va_omni"):
+                raise ValueError("Visual token compression requires Ref2VA or Ref2VA omni")
         self._h3_nan_guard_enabled = self._resolve_h3_nan_guard_enabled(args)
         self._validate_fused_precision(args)
         if getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4":
@@ -7768,6 +7777,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                     transformer,
                     conditioning,
                     references,
+                    ref_compression=getattr(getattr(self, "backend", None), "ref_compression", None),
                     reference_route=sample_parameter.get("reference_route", "dual"),
                     reserved_reference_time=sample_parameter.get("_h3_reserved_reference_time", 0.0),
                     **common_denoise,
@@ -8057,6 +8067,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             backend_kwargs["base_lora_weights"] = base_lora_weights
             backend_kwargs["base_lora_multipliers"] = base_lora_multipliers
         self.backend = create_training_backend(**backend_kwargs)
+        compression = RefVisualCompression.from_args(args)
+        if compression.enabled:
+            self.backend.ref_compression = compression
         reference_route = getattr(args, "h3_reference_route", "dual")
         if reference_route != "dual":
             self.backend.reference_route = reference_route
@@ -13446,6 +13459,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         return {
             "ss_minimax_h3_one_frame": str(bool(getattr(args, "one_frame", False))),
             **self._target_slot_metadata(args),
+            **RefVisualCompression.from_args(args).metadata(),
             **({"ss_h3_frozen_nvfp4": "True"} if getattr(args, "h3_frozen_nvfp4", False) else {}),
             **(
                 {"ss_h3_frozen_nvfp4_file": _nvfp4_identity(args.h3_frozen_nvfp4_file)}

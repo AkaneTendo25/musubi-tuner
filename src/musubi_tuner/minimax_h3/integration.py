@@ -116,6 +116,7 @@ from musubi_tuner.minimax_h3.one_frame import (
     target_slot_output_paths,
     validate_reference_route,
 )
+from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression, compress_ref2va
 from musubi_tuner.minimax_h3.packing import (
     AUDIO_CHANNELS,
     MiniMaxH3GuideGeometry,
@@ -158,8 +159,11 @@ H3_TEACHER_REFERENCE_VIDEO_KEY = "mmh3_teacher_reference_video"
 H3_TEACHER_REFERENCE_AUDIO_KEY = "mmh3_teacher_reference_audio"
 
 
-def _add_condition_video_noise(rows: torch.Tensor) -> torch.Tensor:
-    noise = torch.randn(rows.shape, device=rows.device, dtype=torch.float32)
+def _add_condition_video_noise(rows: torch.Tensor, *, original_shape=None) -> torch.Tensor:
+    # Preserve the RNG stream for subsequent guides when references shrink.
+    noise = torch.randn(original_shape or rows.shape, device=rows.device, dtype=torch.float32)
+    if original_shape is not None:
+        noise = noise[: rows.shape[0]]
     return (0.999 * rows.float() + 0.001 * noise).to(dtype=rows.dtype)
 
 
@@ -446,6 +450,7 @@ def create_generator(
     reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
     text_visual_max_pixels: int = 0,
     text_visual_max_tokens: int = 0,
+    ref_compression: RefVisualCompression | None = None,
 ):
     """Create a sequentially-loaded native FL2VA or Ref2VA generator."""
     del adaln_rank  # AdaLN pruning is a training-time approximation; inference loads the checkpoint as stored.
@@ -507,10 +512,13 @@ def create_generator(
         reference_video_max_pixels=reference_video_max_pixels,
         text_visual_max_pixels=text_visual_max_pixels,
         text_visual_max_tokens=text_visual_max_tokens,
+        ref_compression=ref_compression,
     )
 
 
 class _NativeGenerator:
+    ref_compression: RefVisualCompression | None = None
+
     def __init__(
         self,
         *,
@@ -562,6 +570,7 @@ class _NativeGenerator:
         reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
         text_visual_max_pixels: int = 0,
         text_visual_max_tokens: int = 0,
+        ref_compression: RefVisualCompression | None = None,
         first_pass_scale: float = 0.0,
         first_pass_steps: int = 0,
         second_pass_strength: float = 0.5,
@@ -654,6 +663,7 @@ class _NativeGenerator:
         self.reference_video_short_edge = reference_video_short_edge
         self.reference_video_max_pixels = reference_video_max_pixels
         self.text_visual_max_pixels = text_visual_max_pixels
+        self.ref_compression = ref_compression
         self.text_visual_max_tokens = text_visual_max_tokens
         self.mode = mode
 
@@ -1254,6 +1264,8 @@ class _NativeGenerator:
                 set_adapter=lambda on, nets=networks: self._set_lora_multiplier(nets, None if on else 0.0),
             )
         if references is not None:
+            if self.ref_compression is not None:
+                base_kwargs["ref_compression"] = self.ref_compression
             base_kwargs.update(references=references, keyframe_rows=keyframe_rows, keyframe_anchors=anchors)
             if guides is not None:
                 base_kwargs.update(
@@ -1612,6 +1624,7 @@ class _NativeTrainingBackend:
     # --h3_reference_route; the trainer overrides it on the instance. ``dual`` is
     # the released presentation and leaves every packed row unchanged.
     reference_route = "dual"
+    ref_compression: RefVisualCompression | None = None
 
     def __init__(
         self,
@@ -1718,6 +1731,10 @@ class _NativeTrainingBackend:
         """
         if not calls:
             return []
+        # Salience is item-specific, so even equally sized references can
+        # produce different rotary coordinates. A shared grid would be wrong.
+        if self.ref_compression is not None and len(calls) > 1:
+            return [self.predict_training(transformer, **call, text_rows_padded_to=text_rows_padded_to) for call in calls]
         prepared = [
             self._prepare_training_forward(transformer, **call, text_rows_padded_to=int(text_rows_padded_to)) for call in calls
         ]
@@ -2421,12 +2438,32 @@ class _NativeTrainingBackend:
                 one_frame_target_indices=one_frame_target_indices,
                 **({"reserved_reference_time": reserved_reference_time} if reserved_reference_time else {}),
             )
+            original_shape = None
+            if self.ref_compression is not None:
+                original_shape = reference_video.shape
+                if getattr(transformer, "reference_sparse_config", None) is not None:
+                    raise ValueError("Reference sparse attention cannot use compressed Ref2VA rows")
+                if per_presentation_tags is not None and self.ref_compression.qwen < 1:
+                    visual = text_tags == int(MiniMaxH3TokenTag.VIDEO)
+                    if any(not torch.equal(tags == int(MiniMaxH3TokenTag.VIDEO), visual) for tags in per_presentation_tags):
+                        raise H3PairedConditioningUnsupportedError("Different visual spans require sequential teachers")
+                # The static entry belongs to the original geometry. Recompute
+                # choices from fresh payloads even when that entry is reused.
+                device_layout, text_hidden, reference_video, text_ids = compress_ref2va(
+                    device_layout, text_hidden, reference_video, references, patch_size, self.ref_compression, cpu_layout=layout
+                )
+                layout = device_layout
+                if text_ids is not None:
+                    if text_rows_padded_to is not None:
+                        text_rows_padded_to -= text_tags.numel() - text_ids.numel()
+                    if per_presentation_tags is not None:
+                        per_presentation_tags = [tags[text_ids.to(tags.device)] for tags in per_presentation_tags]
             condition_video_timestep = torch.maximum(
                 video_timestep.reshape(1).to(model_device, torch.float32),
                 torch.tensor([0.999], device=model_device),
             )
             if reference_video.numel():
-                reference_video = _add_condition_video_noise(reference_video)
+                reference_video = _add_condition_video_noise(reference_video, original_shape=original_shape)
                 video_rows = torch.cat((reference_video[None], video_rows), dim=1)
             if condition_video_anchors:
                 if extension_video_context is None:

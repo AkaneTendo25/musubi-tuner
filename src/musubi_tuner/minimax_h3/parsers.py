@@ -35,6 +35,24 @@ from musubi_tuner.minimax_h3.options import (
 from musubi_tuner.training.text_cache_args import setup_parser_common as setup_text_cache_common
 
 
+def _add_ref_compression(parser):
+    def ratio(value):
+        value = float(value)
+        if not 0 < value <= 1:
+            raise argparse.ArgumentTypeError("keep ratio must be in (0, 1]")
+        return value
+
+    parser.add_argument(
+        "--h3_ref_visual_token_keep_ratio",
+        type=ratio,
+        default=1.0,
+        help="Ref2VA LoRA/preview only. Fraction of encoded visual rows to retain (1 disables).",
+    )
+    parser.add_argument("--h3_ref_qwen_visual_keep_ratio", type=ratio, help="Override the Qwen visual fraction")
+    parser.add_argument("--h3_ref_vae_visual_keep_ratio", type=ratio, help="Override the VAE reference fraction")
+    parser.add_argument("--h3_ref_visual_token_compress_mode", choices=("drop", "merge"), default="merge")
+
+
 def _add_visual_budget(parser: argparse.ArgumentParser) -> None:
     def nonnegative(value: str) -> int:
         budget = int(value)
@@ -262,6 +280,7 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         default=0,
         help="stream this many of the 50 frozen Qwen3-VL layers from CPU while encoding sample prompts (CUDA only)",
     )
+    _add_ref_compression(parser)
     _add_visual_budget(parser)
     parser.add_argument(
         "--h3_text_visual_max_pixels",
@@ -2269,6 +2288,7 @@ def create_inference_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--h3_image_frame_count", type=int, default=5)
     parser.add_argument("--h3_select_frame", type=int, default=0)
+    _add_ref_compression(parser)
     _add_visual_budget(parser)
     parser.add_argument("--h3_text_visual_max_pixels", type=int, default=0)
     parser.add_argument(

@@ -462,6 +462,35 @@ For `minimax_h3_generate_video.py`, `--dtype` selects `bfloat16` (default), `flo
 For memory limits, see [Memory and speed](#memory-and-speed). H3 inference accepts `--block_swap_h2d_only`
 with `--blocks_to_swap` and does not require gradient checkpointing.
 
+### VIVA post-encoder visual compression
+
+**[NON-DENSE / SPARSE-ROUTING OPT-IN]** Ref2VA LoRA, including omni, and native
+Ref2VA previews only. Dense FFT rejects these settings. Stock ComfyUI cannot
+reproduce the compressed layout. To compare previews, use the same seed and
+add `--h3_ref_visual_token_keep_ratio 0.15 --h3_ref_visual_token_compress_mode merge`
+to the second run. Training previews inherit the training settings.
+
+The shared ratio defaults to `1.0` (off). `--h3_ref_qwen_visual_keep_ratio` and
+`--h3_ref_vae_visual_keep_ratio` override it independently. Each ratio is in
+`(0, 1]`. `--h3_text_visual_max_tokens` limits inputs before Qwen
+encoding. VIVA works on those cached features after packing, so changing only
+VIVA needs no new cache. It retains the original rotary coordinates.
+
+Each Qwen VIDEO span and each visual VAE reference keeps the rounded-up
+fraction of rows. Selection combines coverage with distance from the mean.
+Qwen spans keep both endpoints when at least two rows fit. VAE video coverage
+includes every frame when the budget permits. Text, padding, audio, aligned
+guides, keyframe rows and targets remain intact. `drop` selects rows directly.
+The default `merge` assigns each discarded row to its closest retained row by
+cosine similarity within the segment and computes
+`(kept + sum(assigned)) / (1 + count(assigned))` in FP32. Both modes are lossy.
+
+Miowtion (`--h3_miowtion_predictor`) and block-sparse attention see a
+shorter protected prefix. With 14,586 target video rows, 414 audio rows, two
+4,096-row visual segments and 10% target attention, estimated density falls
+from 64.40% to 27.31% at 0.15 before tile rounding. Avoid `--h3_pack_clips`
+and reference sparse routing (`--h3_sparse_router`), which require other layouts.
+
 ### Use a learned context
 
 Pass the saved file to `minimax_h3_generate_video.py`:

@@ -272,6 +272,7 @@ def create_generator(
     reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
     text_visual_max_pixels: int = 0,
     text_visual_max_tokens: int = 0,
+    ref_compression=None,
 ) -> H3Generator:
     """Load only the inference variant and components required by the request."""
     _validate_dtype(dtype)
@@ -279,6 +280,7 @@ def create_generator(
     from musubi_tuner.minimax_h3.integration import create_generator as create_integrated_generator
 
     return create_integrated_generator(
+        **({"ref_compression": ref_compression} if ref_compression is not None else {}),
         model=model,
         text_encoder=text_encoder,
         tokenizer=tokenizer,

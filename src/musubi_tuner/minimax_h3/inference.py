@@ -43,7 +43,9 @@ from musubi_tuner.minimax_h3.architecture import (
 )
 from musubi_tuner.minimax_h3.cache import H3_TEXT_HIDDEN_KEY, H3_TEXT_TOKEN_TAGS_KEY
 from musubi_tuner.minimax_h3.component_loader import load_audio_vae_encoder, load_video_vae_encoder
+from musubi_tuner.minimax_h3.model import MiniMaxH3TokenTag
 from musubi_tuner.minimax_h3.one_frame import couple_target_slot_noise, route_keeps_dit_rows
+from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression, compress_ref2va
 from musubi_tuner.minimax_h3.packing import (
     MiniMaxH3GuideGeometry,
     MiniMaxH3ReferenceGeometry,
@@ -718,11 +720,12 @@ def _augment_reference_video_rows(
     references: tuple[MiniMaxH3ReferenceGeometry, ...],
     patch_size: tuple[int, int, int],
     generator: torch.Generator,
+    compression: RefVisualCompression | None = None,
 ) -> torch.Tensor:
     augmented = []
     cursor = 0
     for reference in references:
-        count = reference.num_video_rows(patch_size)
+        count = reference.num_video_rows(patch_size) if compression is None else compression.video_count(reference, patch_size)
         if not count:
             continue
         reference_rows = rows[cursor : cursor + count]
@@ -1021,6 +1024,7 @@ def denoise_ref2va(
     target_noise_coupling: str = "independent",
     reference_route: str = "dual",
     reserved_reference_time: float = 0.0,
+    ref_compression: RefVisualCompression | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Generate joint AV latents with ordered Ref2VA image, video, and audio context.
 
@@ -1128,11 +1132,29 @@ def denoise_ref2va(
         guide_audio_rows = guide_audio_rows.to(device)
     elif guide_audio_rows is not None:
         raise ValueError("MiniMax H3 guide audio rows require audio guide geometry")
+    reference_video = references.video_rows
+    if ref_compression is not None:
+        paired = ref_compression.qwen < 1 and null_guidance is not None and null_guidance.scale != 1
+        if paired:
+            null_tags = null_guidance.null_token_tags
+            visual = int(MiniMaxH3TokenTag.VIDEO)
+            if null_tags is not None and not torch.equal(null_tags.cpu() == visual, text_tags.cpu() == visual):
+                raise ValueError("Ref2VA null guidance requires matching Qwen visual spans for compression")
+            text_hidden = torch.stack((text_hidden, null_guidance.null_text_hidden.reshape_as(text_hidden).to(text_hidden)))
+        layout, text_hidden, reference_video, text_ids = compress_ref2va(
+            layout, text_hidden, reference_video, references.geometries, patch_size, ref_compression
+        )
+        if paired:
+            text_hidden, null_hidden = text_hidden.unbind()
+            if null_tags is not None and text_ids is not None:
+                null_tags = null_tags[text_ids.to(null_tags.device)]
+            null_guidance = dataclass_replace(null_guidance, null_text_hidden=null_hidden, null_token_tags=null_tags)
     reference_video = _augment_reference_video_rows(
-        references.video_rows,
+        reference_video,
         references.geometries,
         patch_size,
         generator,
+        ref_compression,
     ).to(device)
     reference_audio = references.audio_rows.to(device)
     text_hidden = text_hidden[None].to(device)

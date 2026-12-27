@@ -179,6 +179,10 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         return not getattr(args, "skip_final_save", False)
 
     def _validate_full_finetune_args(self, args: argparse.Namespace) -> None:
+        from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression
+
+        if RefVisualCompression.from_args(args) != RefVisualCompression():
+            raise ValueError("Ref2VA visual token compression is non-dense and LoRA/inference-only, forbidden in FFT")
         if getattr(args, "h3_adapter_ema_decay", 0.0) > 0 or getattr(args, "h3_validate_ema", False):
             raise ValueError("--h3_adapter_ema_decay and --h3_validate_ema require LoRA adapters, unavailable in dense FFT")
         self._validate_fused_precision(args)
