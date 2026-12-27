@@ -416,7 +416,7 @@ validation_timestep_bins wandb_api_key wandb_run_name weighting_scheme xformers
 DENSE_ADDITIONS = set(
     """
 block_swap_trainable_ring full_bf16 h3_apollo_mini h3_attention_mxfp8 h3_bf16_tma_dw h3_defer_ring_writeback
-h3_freeze_blocks h3_freeze_params h3_immiscible h3_multi_timestep_per_clip h3_sequential_draws h3_pack_clips h3_pack_tokens h3_short_batch_swap h3_split_trainable_ring
+h3_freeze_blocks h3_freeze_params h3_immiscible h3_multi_timestep_per_clip h3_sequential_draws h3_pack_clips h3_pack_tokens h3_block_stationary_batch h3_short_batch_swap h3_split_trainable_ring
 mem_eff_save no_mem_eff_save skip_final_save
 """.split()
 )

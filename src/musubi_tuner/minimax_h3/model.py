@@ -1143,7 +1143,9 @@ class MiniMaxH3TransformerBlock(nn.Module):
                 if attn.attention_cache_enabled or attn.opaque_attention:
                     query, key, value = attn.project_qkv(norm_hidden_states, rotary_emb)
                     if attn.attention_cache_enabled:
-                        attention = cached_attention(attn, query, key, value, attention_mask)
+                        attention = cached_attention(
+                            attn, query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata
+                        )
                     else:
                         attention = attn._attention_core_opaque(
                             query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata
@@ -2002,8 +2004,8 @@ class MiniMaxH3Transformer(nn.Module):
         if not arms:
             raise ValueError("MiniMax H3 fused forward needs at least one arm")
         if pack_tokens is not None:
-            if any(context is not None for _, context in arms) or any(b.attn.attention_cache_enabled for b in self.blocks):
-                raise ValueError("Clip packing requires ordinary training arms with attention caching disabled")
+            if any(context is not None for _, context in arms):
+                raise ValueError("Clip packing requires ordinary training arms without custom contexts")
         contexts = [context if context is not None else nullcontext for _, context in arms]
         states = []
         for (kwargs, _), context in zip(arms, contexts):

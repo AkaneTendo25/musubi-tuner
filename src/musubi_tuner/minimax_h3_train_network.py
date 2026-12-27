@@ -5730,6 +5730,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 int8_base=args.int8_convrot_base,
                 convrot_int8=args.h3_convrot_int8,
             )
+            if args.blocks_to_swap == 0 and args.h3_adaln_rank is None:
+                logger.warning(
+                    "Using --h3_frozen_nvfp4 with --blocks_to_swap 0 and full-rank BF16 AdaLN (~24.2 GiB + ~10.1 GiB NVFP4); "
+                    "add --h3_adaln_rank 16 to fit all 50 blocks comfortably in 32 GiB VRAM."
+                )
         if args.h3_convrot_int8 and (args.fp8_base or args.int8_convrot_base):
             raise ValueError("--h3_convrot_int8 quantizes the BF16 checkpoint itself; drop --fp8_base/--int8_convrot_base")
         convrot_int8_active = args.h3_convrot_int8 or args.int8_convrot_base
@@ -10485,7 +10490,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         # ordinary batch can share the sampled sigma.
         packing = getattr(args, "h3_pack_clips", False)
         sequential = getattr(args, "h3_sequential_draws", 0)
-        per_item_sigma = independent or packing or batch["timesteps"] is not None
+        block_stationary = getattr(args, "h3_block_stationary_batch", False)
+        per_item_sigma = independent or packing or block_stationary or batch["timesteps"] is not None
         base_sigma = None
         inputs_items = []
         modalities = []
@@ -10557,11 +10563,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             padded_to = count if latent_rows > _BATCHED_MASKLESS_ROW_LIMIT else max_tokens
             groups.setdefault((padded_to, modalities[index]), []).append(index)
 
-        if packing or sequential:
+        if packing or sequential or block_stationary:
             groups = {(max_tokens, ""): list(range(batch_size))}
 
         def run_group(indices: list[int], padded_to: int):
-            if packing or sequential:
+            if packing or sequential or block_stationary:
                 with accelerator.autocast(), h3_profile_scope("h3.forward.group"):
                     return self.backend.predict_training_group(
                         transformer, calls, pack_tokens=args.h3_pack_tokens if packing else None
@@ -10621,7 +10627,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             try:
                 group_predictions = run_group(indices, padded_to)
             except ValueError as error:
-                if packing or sequential:
+                if packing or sequential or block_stationary:
                     raise
                 if independent:
                     raise ValueError("multi-timestep clip requires a shared packed layout") from error

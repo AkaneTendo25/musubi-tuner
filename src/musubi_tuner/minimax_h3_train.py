@@ -190,6 +190,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         self._validate_fused_precision(args)
         draws = getattr(args, "h3_sequential_draws", 0)
         packing = getattr(args, "h3_pack_clips", False)
+        block_stationary = getattr(args, "h3_block_stationary_batch", False)
         capacity = getattr(args, "h3_pack_tokens", 0)
         if capacity < 0 or (capacity and not packing):
             raise ValueError("--h3_pack_tokens requires --h3_pack_clips and a nonnegative capacity")
@@ -204,10 +205,15 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             or getattr(args, "h3_int8_attention", "off") == "train"
         ):
             raise ValueError("--h3_pack_clips is incompatible with sparse attention and --h3_int8_attention train")
-        if draws or packing:
+        if block_stationary:
+            if packing or draws or getattr(args, "h3_multi_timestep_per_clip", False):
+                raise ValueError("--h3_block_stationary_batch cannot be combined with --h3_pack_clips or repeated timesteps")
+            if args.block_swap_trainable_ring and args.block_swap_ring_size < 3:
+                raise ValueError("--h3_block_stationary_batch requires --block_swap_ring_size >= 3")
+        if draws or packing or block_stationary:
             if getattr(args, "h3_checkpoint_keep", "none") != "none":
                 raise ValueError("Grouped training requires --h3_checkpoint_keep none")
-            if getattr(args, "h3_attention_cache_blocks", 0) or getattr(args, "h3_linear_cache_blocks", 0):
+            if getattr(args, "h3_linear_cache_blocks", 0) or (draws and getattr(args, "h3_attention_cache_blocks", 0)):
                 raise ValueError("Grouped training requires attention and linear caches disabled")
             if packing and (draws or getattr(args, "h3_multi_timestep_per_clip", False)):
                 raise ValueError("--h3_pack_clips requires distinct clips, not repeated timesteps")

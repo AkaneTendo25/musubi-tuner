@@ -2085,6 +2085,11 @@ def setup_fft_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--h3_pack_tokens", type=int, default=0, help="Fixed total token capacity for --h3_pack_clips (0 uses exact length)"
     )
     parser.add_argument(
+        "--h3_block_stationary_batch",
+        action="store_true",
+        help="Run distinct batch items through one block-stationary forward_fused traversal to amortize weight H2D",
+    )
+    parser.add_argument(
         "--h3_multi_timestep_per_clip",
         action="store_true",
         help="train on two independent noise and timestep draws per clip in one update",

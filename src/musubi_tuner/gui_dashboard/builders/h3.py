@@ -1185,6 +1185,7 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         "h3_defer_ring_writeback",
         "h3_multi_timestep_per_clip",
         "h3_pack_clips",
+        "h3_block_stationary_batch",
         "h3_immiscible",
         "skip_final_save",
         "save_state",

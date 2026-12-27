@@ -294,3 +294,155 @@ def test_cuda_native_flash_checkpoint_parity_and_replay(compiled, monkeypatch):
         if not compiled:
             assert counter.counts["aten::_scaled_dot_product_flash_attention"] == 1
             assert counter.counts["aten::_scaled_dot_product_flash_attention_backward"] == 1
+
+
+@pytest.mark.parametrize("capacity", [0, "exact", 32])
+def test_varlen_clip_packing_cache_parity_and_skips_forward(capacity):
+    """Packed clips (--h3_pack_clips) reuse cached O+LSE on replay with exact parity and isolation."""
+    from test_minimax_h3_grouped import _clip
+
+    torch.manual_seed(31)
+    base = MiniMaxH3Transformer(_tiny_config())
+    base.enable_gradient_checkpointing()
+    cached = MiniMaxH3Transformer(_tiny_config())
+    cached.load_state_dict(base.state_dict())
+    cached.enable_gradient_checkpointing()
+    cached.set_attention_cache_blocks(len(cached.blocks))
+
+    clips_base = [_clip(2), _clip(3)]
+    clips_cached = [
+        {k: (v.detach().clone().requires_grad_(v.requires_grad) if torch.is_tensor(v) else v) for k, v in c.items()}
+        for c in clips_base
+    ]
+    pack_tokens = sum(c["token_tags"].numel() for c in clips_base) if capacity == "exact" else capacity
+
+    out_base = base.forward_fused([(c, None) for c in clips_base], pack_tokens=pack_tokens)
+    loss_base = sum(o.video.square().mean() + o.audio.square().mean() for o in out_base) / len(out_base)
+    loss_base.backward()
+
+    counter = _OpCounter()
+    with counter:
+        out_cached = cached.forward_fused([(c, None) for c in clips_cached], pack_tokens=pack_tokens)
+        loss_cached = sum(o.video.square().mean() + o.audio.square().mean() for o in out_cached) / len(out_cached)
+        loss_cached.backward()
+
+    torch.testing.assert_close(loss_cached, loss_base, atol=2e-6, rtol=2e-5)
+    for got, want in zip(out_cached, out_base):
+        torch.testing.assert_close(got.video, want.video, atol=2e-6, rtol=2e-5)
+        torch.testing.assert_close(got.audio, want.audio, atol=2e-6, rtol=2e-5)
+    for p_got, p_want in zip(cached.parameters(), base.parameters()):
+        torch.testing.assert_close(p_got.grad, p_want.grad, atol=2e-6, rtol=2e-5)
+
+    # Each clip runs 1 checkpointed text-refiner layer (without attention cache -> 2 fwd, 1 bwd per clip),
+    # while every main block segment runs forward attention exactly once (0 main-block replays).
+    expected_segments = 3 if isinstance(pack_tokens, int) and pack_tokens > sum(c["token_tags"].numel() for c in clips_base) else 2
+    expected_block_calls = len(cached.blocks) * expected_segments
+    refiner_bwd = len(clips_cached)
+    fwd_calls = counter.counts["aten::_scaled_dot_product_flash_attention_for_cpu"]
+    bwd_calls = counter.counts["aten::_scaled_dot_product_flash_attention_for_cpu_backward"]
+    assert bwd_calls == refiner_bwd + expected_block_calls
+    assert fwd_calls == 2 * refiner_bwd + expected_block_calls
+
+    # Verify strict clip isolation under varlen attention cache.
+    def first_clip_result():
+        y = cached.forward_fused([(c, None) for c in clips_cached], pack_tokens=pack_tokens)[0].video
+        return y, torch.autograd.grad(y.sum(), clips_cached[0]["video_hidden_states"])[0]
+
+    before = first_clip_result()
+    clips_cached[1]["encoder_hidden_states"].add_(10.0)
+    torch.testing.assert_close(before, first_clip_result(), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("compiled", [False, True])
+def test_varlen_cuda_clip_segments_attention_cache_parity(compiled):
+    """CUDA _ClipSegments varlen cache uses aten._flash_attention_forward once and matches uncached grads."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from torch.utils.checkpoint import checkpoint
+
+    from musubi_tuner.minimax_h3.model import _ClipSegments
+
+    torch.manual_seed(37)
+    q = torch.randn(1, 24, 4, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn_like(q, requires_grad=True)
+    v = torch.randn_like(q, requires_grad=True)
+    cu = torch.tensor([0, 10, 24], device="cuda", dtype=torch.int32)
+    meta = _ClipSegments(offsets=cu, maximum=14, mask=None)
+
+    ref_out = (
+        torch.ops.aten._flash_attention_forward(q[0], k[0], v[0], cu, cu, 14, 14, 0.0, False, return_debug_mask=False)[0]
+        .unsqueeze(0)
+        .flatten(2, 3)
+    )
+    # Reference grads via uncached autograd wrapper.
+    q_ref = q.detach().clone().requires_grad_(True)
+    k_ref = k.detach().clone().requires_grad_(True)
+    v_ref = v.detach().clone().requires_grad_(True)
+    dummy_attn = SimpleNamespace(
+        attention_mode="torch",
+        int8_attention=False,
+        attn_autotune=False,
+        block_sparse_config=None,
+        miowtion_bundle=None,
+        reference_sparse_layout=None,
+        _attention_core=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not fall back")),
+    )
+    ref_cache = ac.AttentionCache()
+    with ac.attention_cache_context(ref_cache):
+        expected = ac.cached_attention(dummy_attn, q_ref, k_ref, v_ref, None, False, meta)
+    torch.testing.assert_close(expected, ref_out, rtol=0, atol=0)
+    ref_grads = torch.autograd.grad(expected.float().square().mean(), (q_ref, k_ref, v_ref))
+    assert ref_cache.state is None
+
+    def block(query, key, value):
+        return ac.cached_attention(dummy_attn, query, key, value, None, False, meta)
+
+    if compiled:
+        torch._dynamo.reset()
+        block = torch.compile(block, backend="eager")
+
+    cache = ac.AttentionCache()
+
+    def checkpointed(query, key, value):
+        with ac.attention_cache_context(cache):
+            return block(query, key, value)
+
+    counter = _OpCounter()
+    with nullcontext() if compiled else counter:
+        actual = checkpoint(checkpointed, q, k, v, use_reentrant=False)
+        grads = torch.autograd.grad(actual.float().square().mean(), (q, k, v))
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for got, want in zip(grads, ref_grads):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    assert cache.state is None
+    if not compiled:
+        assert counter.counts["aten::_flash_attention_forward"] == 1
+        assert counter.counts["aten::_flash_attention_backward"] == 1
+
+
+def test_varlen_cache_rejects_multi_batch_input():
+    from types import SimpleNamespace
+
+    q = torch.randn(2, 8, 4, 16, requires_grad=True)
+    k = torch.randn(2, 8, 4, 16, requires_grad=True)
+    v = torch.randn(2, 8, 4, 16, requires_grad=True)
+    meta = SimpleNamespace(
+        offsets=torch.tensor([0, 4, 8], dtype=torch.int32),
+        maximum=4,
+        mask=None,
+    )
+    dummy_attn = SimpleNamespace(
+        attention_mode="torch",
+        int8_attention=False,
+        attn_autotune=False,
+        block_sparse_config=None,
+        miowtion_bundle=None,
+        reference_sparse_layout=None,
+    )
+    cache = ac.AttentionCache()
+    with ac.attention_cache_context(cache):
+        with pytest.raises(ValueError, match="packed batch size 1"):
+            ac.cached_attention(dummy_attn, q, k, v, None, False, meta)

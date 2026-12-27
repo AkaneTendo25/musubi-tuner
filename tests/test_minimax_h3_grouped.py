@@ -129,3 +129,82 @@ def test_rank_zero_replay_keeps_pending_update():
     ring._phase = "forward"
     ring.wait_for_checkpoint(4)
     assert calls == [4]
+
+
+def test_packing_allows_attention_cache_and_rejects_linear_cache():
+    trainer = MiniMaxH3Trainer()
+    args = create_parser().parse_args(["--sdpa", "--h3_pack_clips", "--h3_attention_cache_blocks", "2"])
+    trainer._validate_full_finetune_args(args)
+    assert args.h3_batched_microbatch
+    args_lin = create_parser().parse_args(["--sdpa", "--h3_pack_clips", "--h3_linear_cache_blocks", "1"])
+    with pytest.raises(ValueError, match="caches disabled"):
+        trainer._validate_full_finetune_args(args_lin)
+
+
+def test_block_stationary_batch_options_and_fused_attention_cache_parity():
+    from test_minimax_h3_attention_cache import _OpCounter
+
+    trainer = MiniMaxH3Trainer()
+    args = create_parser().parse_args(["--sdpa", "--h3_block_stationary_batch", "--h3_attention_cache_blocks", "2"])
+    trainer._validate_full_finetune_args(args)
+    assert args.h3_batched_microbatch
+
+    args.blocks_to_swap = 1
+    args.block_swap_trainable_ring = True
+    with pytest.raises(ValueError, match="ring_size"):
+        trainer._validate_full_finetune_args(args)
+    args.block_swap_ring_size = 3
+    trainer._validate_full_finetune_args(args)
+
+    for bad_flags, pattern in [
+        (["--sdpa", "--h3_block_stationary_batch", "--h3_pack_clips"], "cannot be combined"),
+        (["--sdpa", "--h3_block_stationary_batch", "--h3_sequential_draws", "2"], "cannot be combined"),
+        (["--sdpa", "--h3_block_stationary_batch", "--h3_multi_timestep_per_clip"], "cannot be combined"),
+        (["--sdpa", "--h3_block_stationary_batch", "--h3_linear_cache_blocks", "1"], "caches disabled"),
+    ]:
+        with pytest.raises(ValueError, match=pattern):
+            trainer._validate_full_finetune_args(create_parser().parse_args(bad_flags))
+
+    # End-to-end parity for K=2 distinct clips of different lengths with per-arm AttentionCache enabled.
+    torch.manual_seed(43)
+    base = MiniMaxH3Transformer(_tiny_config())
+    base.enable_gradient_checkpointing()
+    fused = MiniMaxH3Transformer(_tiny_config())
+    fused.load_state_dict(base.state_dict())
+    fused.enable_gradient_checkpointing()
+    fused.set_attention_cache_blocks(len(fused.blocks))
+
+    clips_base = [_clip(2), _clip(4)]
+    clips_fused = [
+        {k: (v.detach().clone().requires_grad_(v.requires_grad) if torch.is_tensor(v) else v) for k, v in c.items()}
+        for c in clips_base
+    ]
+
+    counter_base = _OpCounter()
+    with counter_base:
+        out_base = [base(**c) for c in clips_base]
+        loss_base = sum(o.video.square().mean() + o.audio.square().mean() for o in out_base) / 2
+        loss_base.backward()
+
+    counter = _OpCounter()
+    with counter:
+        out_fused = fused.forward_fused([(c, None) for c in clips_fused], pack_tokens=None)
+        loss_fused = sum(o.video.square().mean() + o.audio.square().mean() for o in out_fused) / 2
+        loss_fused.backward()
+
+    torch.testing.assert_close(loss_fused, loss_base, atol=2e-6, rtol=2e-5)
+    for got, want in zip(out_fused, out_base):
+        torch.testing.assert_close(got.video, want.video, atol=2e-6, rtol=2e-5)
+        torch.testing.assert_close(got.audio, want.audio, atol=2e-6, rtol=2e-5)
+    for p_got, p_want in zip(fused.parameters(), base.parameters()):
+        torch.testing.assert_close(p_got.grad, p_want.grad, atol=2e-6, rtol=2e-5)
+
+    # Uncached base replays every checkpointed layer (refiner + main blocks -> fwd == 2 * bwd);
+    # cached fused eliminates all 2 * len(blocks) main-block replays while keeping bwd identical.
+    fwd_base = counter_base.counts["aten::_scaled_dot_product_flash_attention_for_cpu"]
+    bwd_base = counter_base.counts["aten::_scaled_dot_product_flash_attention_for_cpu_backward"]
+    fwd_cached = counter.counts["aten::_scaled_dot_product_flash_attention_for_cpu"]
+    bwd_cached = counter.counts["aten::_scaled_dot_product_flash_attention_for_cpu_backward"]
+    assert fwd_base == 2 * bwd_base
+    assert bwd_cached == bwd_base
+    assert fwd_cached == fwd_base - 2 * len(fused.blocks)

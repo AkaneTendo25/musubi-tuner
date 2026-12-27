@@ -1444,6 +1444,7 @@ class H3FullFinetuneConfig(BaseModel):
     h3_sequential_draws: int = Field(default=0, ge=0)
     h3_pack_clips: bool = False
     h3_pack_tokens: int = Field(default=0, ge=0)
+    h3_block_stationary_batch: bool = False
     h3_async_sample_vae_device: str = ""
     h3_sample_vae_queue_dir: str = ""
     h3_immiscible: bool = False

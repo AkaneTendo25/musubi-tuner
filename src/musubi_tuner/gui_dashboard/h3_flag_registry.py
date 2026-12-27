@@ -263,7 +263,11 @@ _GROUPS = {
         ("research", "optimization", "optimizer_args h3_apollo_mini"),
         ("advanced", "optimization", "lr_scheduler lr_warmup_steps adafactor_triton"),
         ("advanced", "runtime", "full_bf16 h3_attention_mxfp8"),
-        ("research", "objectives", "h3_multi_timestep_per_clip h3_sequential_draws h3_pack_clips h3_pack_tokens h3_immiscible"),
+        (
+            "research",
+            "objectives",
+            "h3_multi_timestep_per_clip h3_sequential_draws h3_pack_clips h3_pack_tokens h3_block_stationary_batch h3_immiscible",
+        ),
         ("advanced", "output", "mem_eff_save skip_final_save save_state resume resume_from_huggingface autoresume"),
         ("basic", "output", "output_dir output_name save_every_n_steps"),
         ("advanced", "sampling", "sample_prompts h3_async_sample_vae_device h3_sample_vae_queue_dir"),

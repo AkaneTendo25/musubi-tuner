@@ -428,8 +428,10 @@ def load_transformer(
     if detected_int8 != int8_convrot:
         expected = "an INT8 ConvRot" if int8_convrot else "a non-INT8"
         raise CheckpointInspectionError(f"MiniMax H3 loader expected {expected} checkpoint: {checkpoint_path.name}")
-    if frozen_nvfp4 and (blocks_to_swap <= 0 or not block_swap_h2d_only):
-        raise ValueError("frozen NVFP4 requires H2D-only whole-block streaming")
+    if frozen_nvfp4 and blocks_to_swap < 0:
+        raise ValueError("frozen NVFP4 requires nonnegative blocks_to_swap")
+    if frozen_nvfp4 and blocks_to_swap > 0 and not block_swap_h2d_only:
+        raise ValueError("frozen NVFP4 requires H2D-only whole-block streaming when block swapping is enabled")
     if frozen_nvfp4 and (int8_convrot or fp8_scaled or convrot_int8):
         raise ValueError("frozen NVFP4 cannot be combined with FP8 or ConvRot INT8")
     if int8_convrot and fp8_scaled:

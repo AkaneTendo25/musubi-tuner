@@ -1549,10 +1549,20 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         error("h3_pack_clips", "Clip packing is incompatible with sparse attention and --h3_int8_attention train.")
     if t.h3_pack_clips and repeated:
         error("h3_pack_clips", "Clip packing requires distinct clips.")
-    if (t.h3_pack_clips or t.h3_sequential_draws) and (
-        t.h3_linear_cache_blocks or advanced.get("h3_attention_cache_blocks", 0) or t.h3_checkpoint_keep != "none"
+    if t.h3_block_stationary_batch:
+        if t.h3_pack_clips or t.h3_sequential_draws or t.h3_multi_timestep_per_clip:
+            error(
+                "h3_block_stationary_batch",
+                "Block-stationary batch cannot be combined with clip packing or repeated timesteps.",
+            )
+        if t.block_swap_trainable_ring and t.block_swap_ring_size < 3:
+            error("block_swap_ring_size", "Block-stationary batch requires ring size >= 3 with trainable ring.")
+    if (t.h3_pack_clips or t.h3_sequential_draws or t.h3_block_stationary_batch) and (
+        t.h3_linear_cache_blocks
+        or (t.h3_sequential_draws and advanced.get("h3_attention_cache_blocks", 0))
+        or t.h3_checkpoint_keep != "none"
     ):
-        error("h3_advanced_options", "Disable checkpoint retention and attention and linear caches for grouped training.")
+        error("h3_advanced_options", "Disable checkpoint retention and unsupported caches for grouped training.")
     if repeated and (t.h3_immiscible or t.gradient_accumulation_steps != 1):
         error("h3_multi_timestep_per_clip", "Two timesteps per clip require accumulation 1 and cannot use immiscible noise.")
     if use_shared_training and repeated and any(entry.batch_size != 1 for entry in config.dataset.datasets):

@@ -208,7 +208,7 @@ def test_streamed_load_rejects_missing_and_invalid_shape(tmp_path):
 @pytest.mark.parametrize(
     "change",
     [
-        {"blocks_to_swap": 0},
+        {"blocks_to_swap": -1},
         {"h2d_only": False},
         {"granularity": "layer"},
         {"fp8_base": True},
@@ -219,6 +219,8 @@ def test_streamed_load_rejects_missing_and_invalid_shape(tmp_path):
 def test_unsupported_streaming_and_precision_options(change):
     options = dict(blocks_to_swap=2, h2d_only=True, granularity="block", fp8_base=False, int8_base=False, convrot_int8=False)
     validate_options(**options)
+    # Resident mode (blocks_to_swap=0) is valid regardless of h2d_only/granularity.
+    validate_options(blocks_to_swap=0, h2d_only=False, granularity="block", fp8_base=False, int8_base=False, convrot_int8=False)
     options.update(change)
     with pytest.raises(ValueError):
         validate_options(**options)
@@ -356,3 +358,37 @@ def test_frozen_linear_cuda_fullgraph_compile_uses_triton():
     assert torch.equal(y_cmp, y_ref)
     assert torch.equal(x_cmp.grad, x_ref.grad)
     assert perf_telemetry.get_fallback_counts() == {}
+
+
+def test_resident_zero_swap_mode_skips_payload_clone(monkeypatch):
+    """In resident mode (blocks_to_swap=0, streamed=False), _FrozenLinear reuses payload without cloning."""
+    validate_options(blocks_to_swap=0, h2d_only=False, granularity="block", fp8_base=False, int8_base=False, convrot_int8=False)
+    torch.manual_seed(41)
+    lin = nn.Linear(32, 24, bias=True, dtype=torch.bfloat16)
+    payload = pack_weight(lin.weight.detach())
+    decoded_ref = decode_weight(payload, 24, 32, torch.bfloat16)
+    bias_ref = lin.bias.detach().clone()
+    prepare_linear(lin, payload)
+    assert not getattr(lin, "_musubi_h2d_streamed_weight", False)
+
+    clone_calls = 0
+    orig_clone = torch.Tensor.clone
+
+    def _counting_clone(self, *args, **kwargs):
+        nonlocal clone_calls
+        if self.data_ptr() == payload.data_ptr():
+            clone_calls += 1
+        return orig_clone(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "clone", _counting_clone)
+    x = torch.randn(3, 32, dtype=torch.bfloat16, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    y = lin(x)
+    y.float().square().mean().backward()
+
+    y_ref = F.linear(x_ref, decoded_ref, bias_ref)
+    y_ref.float().square().mean().backward()
+
+    assert clone_calls == 0
+    torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, x_ref.grad, rtol=0, atol=0)

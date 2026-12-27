@@ -25,8 +25,10 @@ _CHUNK_ELEMENTS = 16 * 1024 * 1024
 def validate_options(*, blocks_to_swap, h2d_only, granularity, fp8_base, int8_base, convrot_int8):
     if fp8_base or int8_base or convrot_int8:
         raise ValueError("frozen NVFP4 cannot be combined with FP8 or ConvRot INT8")
-    if not (blocks_to_swap and h2d_only and granularity == "block"):
-        raise ValueError("frozen NVFP4 requires H2D-only whole-block streaming; layer streaming is unsupported")
+    if blocks_to_swap < 0:
+        raise ValueError("frozen NVFP4 requires nonnegative blocks_to_swap")
+    if blocks_to_swap and not (h2d_only and granularity == "block"):
+        raise ValueError("frozen NVFP4 requires H2D-only whole-block streaming when block swapping is enabled")
 
 
 @torch.no_grad()
