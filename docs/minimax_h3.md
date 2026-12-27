@@ -486,10 +486,9 @@ cosine similarity within the segment and computes
 `(kept + sum(assigned)) / (1 + count(assigned))` in FP32. Both modes are lossy.
 
 Miowtion (`--h3_miowtion_predictor`) and block-sparse attention see a
-shorter protected prefix. With 14,586 target video rows, 414 audio rows, two
-4,096-row visual segments and 10% target attention, estimated density falls
-from 64.40% to 27.31% at 0.15 before tile rounding. Avoid `--h3_pack_clips`
-and reference sparse routing (`--h3_sparse_router`), which require other layouts.
+shorter protected reference prefix, reducing effective attention density
+alongside sparse target routing. Avoid `--h3_pack_clips` and reference
+sparse routing (`--h3_sparse_router`), which require other layouts.
 
 ### Use a learned context
 
@@ -1253,8 +1252,7 @@ python -m musubi_tuner.minimax_h3_calibrate_nvfp4 \
 | [Dense FFT](#full-parameter-bf16-options) | Trainable weights | Backward-capable block swap or trainable ring | Updated weights transfer back to the host (D2H). |
 
 For activation memory, see [checkpointing and offload](#activation-checkpointing-and-offload). For frozen weights use H2D-only swap when possible. Backward-capable swap also transfers weights back to the host.
-Pinned block-level H2D-only swap automatically splits transfers to reduce allocation padding. With power-of-two rounding, 38 BF16 blocks use 47.5 GiB, versus 52 GiB with `--block_swap_pin_pool_blocks 3` (one transfer per block).
-There was no measurable step-time difference on an RTX 5090 (38 blocks, 20 timed steps per layout at 448×256×22 and 864×480×56, allocator rounding disabled).
+Pinned block-level H2D-only swap automatically splits transfers to reduce host allocation padding compared with setting `--block_swap_pin_pool_blocks` to keep one transfer per block.
 Allow extra RAM for the trainer and OS. Omit `--use_pinned_memory_for_block_swap` if host RAM is tight.
 
 To train against the released pre-quantized transformer instead, pass it with `--int8_convrot_base`:
@@ -1972,7 +1970,7 @@ An interrupted dense save retains `h3_dense_state.incomplete`; `--resume` and `-
 | `--no_mem_eff_save` | Switch from streaming to ordinary safetensors output. | Enough host RAM for a contiguous checkpoint. |
 | `--skip_final_save` | Omit final weights and state for timing runs or when periodic checkpoints suffice. | Includes dashboard stop. Periodic and manual saves still run. Explicit save-and-stop takes priority. |
 
-With `--h3_quartet2_ffn`, the first blocks use NVFP4, followed by the MXFP8 blocks and then the BF16 blocks. On a 50-block model, the two counts can total at most 49. To switch the last ten FFNs from BF16 to MXFP8, set `--h3_quartet2_mxfp8_tail 10 --h3_quartet2_bf16_tail 0`. Setting the counts to 3 and 7 instead selects MXFP8 for blocks 40–42 and BF16 for 43–49. The ten-block MXFP8 configuration was tested over 200 steps. Other MXFP8 splits are experimental. Resume with both counts unchanged. Evaluation and sampling use the ordinary BF16 projections.
+With `--h3_quartet2_ffn`, the first blocks use NVFP4, followed by the MXFP8 blocks and then the BF16 blocks. On a 50-block model, the two counts can total at most 49. To switch the last ten FFNs from BF16 to MXFP8, set `--h3_quartet2_mxfp8_tail 10 --h3_quartet2_bf16_tail 0`. Setting the counts to 3 and 7 instead selects MXFP8 for blocks 40–42 and BF16 for 43–49. MXFP8 tail splits are experimental; validate quality and loss before long runs. Resume with both counts unchanged. Evaluation and sampling use the ordinary BF16 projections.
 
 For dense training with the plain video objective, two optional modes share a single block traversal and average item losses before one backward pass. Disable attention and linear caches for either mode. Both are off by default.
 
@@ -1980,24 +1978,16 @@ For dense training with the plain video objective, two optional modes share a si
 - `--h3_pack_clips` uses distinct items from a video batch with independent timesteps. Set dataset batch size to at least two and disable caption dropout. The dataset still buckets latent shapes together. Text lengths may differ. The model refines text separately and uses FlashAttention varlen for supported CUDA inputs or a quadratic block-diagonal SDPA mask otherwise, overriding the ordinary attention backend. Custom masks and pre-padded inputs are unsupported.
 - With clip packing, `--h3_pack_tokens` (for example, `3632` or `3712`) sets a fixed total row count for compiled blocks. Choose a capacity covering all media and text rows in the batch. Overflow raises an error. Spare rows form an isolated segment discarded before decoding. Zero uses the actual total. Keep clip count and timestep table shapes fixed for compilation.
 
-Historical reference measurements on one H100 80 GB (batch 1, 39 frames, 640x640 buckets, T2VA captions, FL2VA checkpoint, Adafactor with
-`--adafactor_triton`, gradient checkpointing; `peak allocated` and `peak reserved` from the trainer's own dense-step log):
+Step time and VRAM usage depend heavily on the GPU, host RAM, PCIe bandwidth, clip buckets, and software stack, so benchmark candidate flag combinations on the target machine before a long run. Common starting profiles:
 
-| Swap | Scheme | Step time | Peak allocated | Peak reserved |
-| --- | --- | --- | --- | --- |
-| 8 | trainable ring, ring size 2 | 2.6 s | 56.6 GiB | 58.7 GiB |
-| 48 (maximum) | trainable ring, ring size 2 | 3.7 s | 8.5 GiB | 10.4 GiB |
-| 48 | ordinary backward-capable swap | 9-10 s | 8.5 GiB | 10.5 GiB |
+| Profile | Typical use | Key flags |
+| --- | --- | --- |
+| Lossless BF16 FFT | Long clips (single-clip batch) | Trainable ring (`ring 2`) with block swap, `--h3_linear_cache_blocks` + `--h3_linear_cache_max_ram_gib`, `--h3_attention_cache_blocks`, and `--h3_bf16_tma_dw` on SM120 |
+| Mixed-precision FFT *(exp.)* | Faster FFT on SM120 (validate convergence) | Trainable ring (`ring 2`) with block swap, `--h3_quartet2_ffn --h3_quartet2_mxfp8_tail 10`, `--h3_attention_mxfp8 forward_dx_dw`, `--h3_bf16_tma_dw`, `--h3_attention_cache_blocks` |
+| Packed FFT (BF16 or mixed) | Short clips (`batch >= 2`) | Trainable ring (`ring 3`) with `--h3_split_trainable_ring`, `--h3_pack_clips --h3_pack_tokens N`, and optional `--h3_bf16_tma_dw` / Quartet-II + MXFP8 |
+| LoRA NVFP4 | Memory-constrained LoRA | `--block_swap_h2d_only` (`ring 2`), `--h3_frozen_nvfp4`, `--h3_lora_triton_up_add`, `--h3_attention_cache_blocks` |
 
-Reference measurements on one RTX 5090 32 GiB (`sm_120`, warm Inductor cache, FL2VA BF16, `--h3_adaln_rank 16 --compile --h3_varlen_padding`, pinned block swap with `PYTORCH_CUDA_ALLOC_CONF` and `PYTORCH_ALLOC_CONF` set to `expandable_segments:True,pinned_max_cached_size_mb:16`):
-
-| Profile | Clip & batch | Key flags | Step / clip | Peak alloc / res |
-| --- | --- | --- | --- | --- |
-| Lossless BF16 FFT | 864×480×56 (1) | `swap=44 trainable ring 2`, `--h3_linear_cache_blocks 44 --h3_linear_cache_mode all --h3_linear_cache_max_ram_gib 28`, `--h3_bf16_tma_dw`, `--h3_attention_cache_blocks 46` | 6.50 s | 27.3 / 30.6 GiB |
-| Mixed-precision FFT *(exp.)* | 864×480×56 (1) | `swap=44 trainable ring 2`, `--h3_quartet2_ffn --h3_quartet2_mxfp8_tail 10`, `--h3_attention_mxfp8 forward_dx_dw`, `--h3_bf16_tma_dw`, `--h3_attention_cache_blocks 46` | 4.02 s | 25.6 / 28.0 GiB |
-| Lossless BF16 FFT packed | 640×384×22 (2) | `swap=44 trainable ring 3 --h3_split_trainable_ring`, `--h3_bf16_tma_dw`, `--h3_pack_clips --h3_pack_tokens 3632` | 3.52 s / 1.76 s | 10.8 / 11.1 GiB |
-| Mixed-precision FFT packed *(exp.)* | 640×384×22 (2) | `swap=44 trainable ring 3 --h3_split_trainable_ring`, `--h3_quartet2_ffn --h3_quartet2_mxfp8_tail 10`, `--h3_attention_mxfp8 forward_dx_dw`, `--h3_bf16_tma_dw`, `--h3_pack_clips --h3_pack_tokens 3632` | 2.05 s / 1.03 s | 10.9 / 11.4 GiB |
-| LoRA NVFP4 (`rank=16`) | 864×480×56 (1) | `swap=24 --block_swap_h2d_only ring 2`, `--h3_frozen_nvfp4`, `--h3_lora_triton_up_add`, `--h3_attention_cache_blocks 46` | 6.42 s | 21.9 / 24.6 GiB |
+Use the trainable ring rather than ordinary backward-capable block swap whenever host RAM and ring buffers fit; pair pinned swap with `PYTORCH_CUDA_ALLOC_CONF` / `PYTORCH_ALLOC_CONF` set to `expandable_segments:True,pinned_max_cached_size_mb:16` when allocator fragmentation is observed.
 
 For Ref2VA, use the Ref2VA BF16 checkpoint, a `ref2va`
 conditioning cache plus reference latents, and `--h3_training_mode ref2va`.
