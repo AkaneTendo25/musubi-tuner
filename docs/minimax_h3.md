@@ -1246,10 +1246,12 @@ to disable it during previews while retaining the learned LoRA. Training and dat
 `--h3_validate_without_overlay` (requires `--h3_overlay_training_only`) also disables it for the whole validation pass.
 `--h3_overlay_weights_multiplier` (default `1.0`, negative allowed) scales its delta. Incompatible with full fine-tuning.
 
-Add `--gradient_checkpointing_cpu_offload` when sequence length would otherwise exceed VRAM. Set
-`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to reduce fragmentation (on torch builds that warn it is deprecated,
-also set the alias `PYTORCH_ALLOC_CONF` — some builds read only one spelling, so setting both is the safe form). On hosts whose CPU also stages block-swap
-transfers, `KMP_BLOCKTIME=0 OMP_WAIT_POLICY=PASSIVE` keeps idle worker threads from spinning against the loader threads.
+Add `--gradient_checkpointing_cpu_offload` when sequence length would otherwise exceed VRAM. Set both
+`PYTORCH_CUDA_ALLOC_CONF` and `PYTORCH_ALLOC_CONF` to `expandable_segments:True,pinned_max_cached_size_mb:16` (some PyTorch
+builds read only one spelling, and capping cached pinned memory prevents host RAM exhaustion under trainable rings or linear
+caches). With `--compile`, set `TORCHINDUCTOR_FX_GRAPH_CACHE=1` and a persistent `TORCHINDUCTOR_CACHE_DIR` to reuse compiled
+graphs across runs. On hosts whose CPU also stages block-swap transfers, `KMP_BLOCKTIME=0 OMP_WAIT_POLICY=PASSIVE` keeps idle
+worker threads from spinning against the loader threads.
 
 For limited VRAM on a host with enough RAM for the BF16 checkpoint and swapped blocks, the loader can reduce and quantize
 weights while placing swapped blocks on CPU:
@@ -1950,6 +1952,16 @@ Historical reference measurements on one H100 80 GB (batch 1, 39 frames, 640x640
 | 48 (maximum) | trainable ring, ring size 2 | 3.7 s | 8.5 GiB | 10.4 GiB |
 | 48 | ordinary backward-capable swap | 9-10 s | 8.5 GiB | 10.5 GiB |
 
+Reference measurements on one RTX 5090 32 GiB (`sm_120`, warm Inductor cache, FL2VA BF16, `--h3_adaln_rank 16 --compile --h3_varlen_padding`, pinned block swap with `PYTORCH_CUDA_ALLOC_CONF` and `PYTORCH_ALLOC_CONF` set to `expandable_segments:True,pinned_max_cached_size_mb:16`):
+
+| Profile | Clip & batch | Key flags | Step / clip | Peak alloc / res |
+| --- | --- | --- | --- | --- |
+| Lossless BF16 FFT | 864×480×56 (1) | `swap=44 trainable ring 2`, `--h3_linear_cache_blocks 44 --h3_linear_cache_mode all --h3_linear_cache_max_ram_gib 28`, `--h3_bf16_tma_dw`, `--h3_attention_cache_blocks 46` | 6.50 s | 27.3 / 30.6 GiB |
+| Mixed-precision FFT *(exp.)* | 864×480×56 (1) | `swap=44 trainable ring 2`, `--h3_quartet2_ffn --h3_quartet2_mxfp8_tail 10`, `--h3_attention_mxfp8 forward_dx_dw`, `--h3_bf16_tma_dw`, `--h3_attention_cache_blocks 46` | 4.02 s | 25.6 / 28.0 GiB |
+| Lossless BF16 FFT packed | 640×384×22 (2) | `swap=44 trainable ring 3 --h3_split_trainable_ring`, `--h3_bf16_tma_dw`, `--h3_pack_clips --h3_pack_tokens 3632` | 3.52 s / 1.76 s | 10.8 / 11.1 GiB |
+| Mixed-precision FFT packed *(exp.)* | 640×384×22 (2) | `swap=44 trainable ring 3 --h3_split_trainable_ring`, `--h3_quartet2_ffn --h3_quartet2_mxfp8_tail 10`, `--h3_attention_mxfp8 forward_dx_dw`, `--h3_bf16_tma_dw`, `--h3_pack_clips --h3_pack_tokens 3632` | 2.05 s / 1.03 s | 10.9 / 11.4 GiB |
+| LoRA NVFP4 (`rank=16`) | 864×480×56 (1) | `swap=24 --block_swap_h2d_only ring 2`, `--h3_frozen_nvfp4`, `--h3_lora_triton_up_add`, `--h3_attention_cache_blocks 46` | 6.42 s | 21.9 / 24.6 GiB |
+
 For Ref2VA, use the Ref2VA BF16 checkpoint, a `ref2va`
 conditioning cache plus reference latents, and `--h3_training_mode ref2va`.
 
@@ -2613,7 +2625,7 @@ in **Advanced dense H3 options**.
 | Page | Controls |
 | --- | --- |
 | Caching | `--faster_check_samples`, `--debug_mode`, console settings (`console_*`) and `--disable_cudnn_backend`. |
-| Training | LoRA, LoKr or LoHa. LoKr factor, NoRA, LoRA+ ratio and SDS edit **Extra network args**. Switching families removes incompatible arguments. |
+| Training | LoRA, LoKr or LoHa. LoKr factor, NoRA, LoRA+ ratio and SDS edit **Extra network args**. Switching families removes incompatible arguments. The summary bar includes presets for LoRA (**LoRA NVFP4**, **FL2VA Training Adapter**, **Ref2VA Omni**) and Full Fine-Tune (**Lossless BF16 5090**, **Fast Mixed Precision 5090**). |
 | Adapter settings | Dedicated `--h3_lora_triton_up_add`, `--h3_token_refiner_lr_scale`, `--h3_lora_lr_multipliers`, `--h3_log_step_telemetry` and NaN guard (Automatic or Disabled via `--no_h3_nan_guard`), validation and shared training options. CFG-consistency needs empty guidance cached. |
 | Inference | Set a multiplier for each LoRA. For each of `--h3_text_visual_max_pixels` and `--h3_text_visual_max_tokens` choose **Inherit from caching**, `0` for uncapped, or a positive custom cap. |
 

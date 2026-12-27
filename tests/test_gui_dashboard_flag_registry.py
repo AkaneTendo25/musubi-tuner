@@ -99,8 +99,15 @@ def test_training_visibility():
 
 
 def test_presets_apply_and_validate(tmp_path):
-    assert len(H3_PRESETS) == 4
-    assert {p["id"] for p in H3_PRESETS} == {"lossless_bf16_5090", "lora_nvfp4", "fl2va_adapter", "ref2va_omni"}
+    assert len(H3_PRESETS) == 5
+    assert {p["id"] for p in H3_PRESETS} == {
+        "lossless_bf16_5090",
+        "fast_mixed_5090",
+        "lora_nvfp4",
+        "fl2va_adapter",
+        "ref2va_omni",
+    }
+    by_id = {p["id"]: p for p in H3_PRESETS}
     for preset in H3_PRESETS:
         assert preset["label"] and preset["description"]
         surface = preset["target_surface"]
@@ -121,6 +128,17 @@ def test_presets_apply_and_validate(tmp_path):
         target.dataset_config = "dataset.toml"
         report = validate_process_config(surface, config)
         assert report["ok"], report["errors"]
+
+    # Switching between the two dense 5090 presets must clear incompatible options cleanly.
+    data = ProjectConfig(project_dir=str(tmp_path)).model_dump()
+    for preset_id in ("lossless_bf16_5090", "fast_mixed_5090", "lossless_bf16_5090"):
+        for section, patch in by_id[preset_id]["patch"].items():
+            data[section].update(patch)
+        config = ProjectConfig.model_validate(data)
+        config.h3_full_finetune.h3_model = "checkpoint.safetensors"
+        config.h3_full_finetune.dataset_config = "dataset.toml"
+        report = validate_process_config("full_finetune", config)
+        assert report["ok"], f"{preset_id}: {report['errors']}"
 
 
 def test_metadata_endpoints():
