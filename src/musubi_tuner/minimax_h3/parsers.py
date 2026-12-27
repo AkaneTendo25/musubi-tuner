@@ -1557,6 +1557,10 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         help="evaluate DOP only on steps whose shifted video sigma is at least this value (0 = every step); not rescaled",
     )
     parser.add_argument(
+        "--h3_frozen_nvfp4_file",
+        help="precalibrated frozen NVFP4 safetensors for this exact dense base",
+    )
+    parser.add_argument(
         "--h3_frozen_nvfp4",
         action="store_true",
         help="experimental frozen NVFP4 block weights for H2D-only whole-block LoRA streaming",

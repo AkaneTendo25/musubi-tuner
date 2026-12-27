@@ -298,6 +298,11 @@ def validate_h3_training_options(
         error("h3_soar_weight", "SOAR requires the plain data objective without auxiliary conditioning or replacement losses.")
     if args.h3_fp8_scaled_mm and (not args.fp8_base or args.h3_fp8_quantization_mode != "tensor"):
         error("h3_fp8_scaled_mm", "FP8 scaled GEMM requires FP8 base and tensor-scale quantization.")
+    if args.h3_frozen_nvfp4_file:
+        if not args.h3_frozen_nvfp4 or args.base_weights:
+            error("h3_frozen_nvfp4_file", "Requires frozen NVFP4 without a base adapter merge.")
+        elif not Path(args.h3_frozen_nvfp4_file).is_file():
+            error("h3_frozen_nvfp4_file", "Calibrated weights file does not exist.")
     if args.h3_frozen_nvfp4 and (
         not args.blocks_to_swap
         or not args.block_swap_h2d_only

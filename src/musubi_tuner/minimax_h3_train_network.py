@@ -908,6 +908,11 @@ H3_PROFILE_WAIT_STEPS = 2
 H3_PROFILE_WARMUP_STEPS = 1
 
 
+def _nvfp4_identity(path):
+    stat = os.stat(path)
+    return f"{os.path.basename(path)}:{stat.st_size}:{stat.st_mtime_ns}"
+
+
 def h3_profile_category(name: str) -> str:
     for candidate, pattern in H3_PROFILE_CATEGORIES:
         if pattern.search(name):
@@ -2301,6 +2306,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         }
         if getattr(args, "h3_frozen_nvfp4", False):
             identity["h3_frozen_nvfp4"] = True
+            if path := getattr(args, "h3_frozen_nvfp4_file", None):
+                identity["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
         if getattr(args, "h3_overlay_weights", None):
             identity["composition"] = self._reamplify_overlay_identity_bound or self._reamplify_overlay_identity(args)
             identity["composition_mode"] = "external" if int(args.h3_reamplify_after) == 0 else "overlay+snapshot"
@@ -4046,6 +4053,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         }
         if getattr(args, "h3_frozen_nvfp4", False):
             fingerprint["h3_frozen_nvfp4"] = "True"
+            if path := getattr(args, "h3_frozen_nvfp4_file", None):
+                fingerprint["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
         return fingerprint
 
     def _reamplify_field_fingerprint(self, args) -> dict[str, object]:
@@ -5696,6 +5705,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 raise ValueError("--h3_dop_loss_weight requires --h3_dop_trigger and --h3_dop_class_prompt")
             if args.h3_training_mode in {"ref2va", "ref2va_omni"}:
                 raise ValueError("H3 DOP is not supported for Ref2VA")
+        if path := getattr(args, "h3_frozen_nvfp4_file", None):
+            from musubi_tuner.minimax_h3.frozen_nvfp4 import validate_calibrated_file
+
+            validate_calibrated_file(path, args.h3_frozen_nvfp4, args.base_weights)
         if getattr(args, "h3_frozen_nvfp4", False):
             from musubi_tuner.minimax_h3.frozen_nvfp4 import validate_options
 
@@ -6447,6 +6460,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         }
         if getattr(args, "h3_frozen_nvfp4", False):
             identity["precision"]["h3_frozen_nvfp4"] = True
+            if path := getattr(args, "h3_frozen_nvfp4_file", None):
+                identity["precision"]["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
         if getattr(args, "h3_overlay_weights", None):
             identity["overlay"] = self._reamplify_overlay_identity(args)
         if self._runtime_base_specs:
@@ -7430,6 +7445,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         }
         if getattr(args, "h3_frozen_nvfp4", False):
             configuration["h3_frozen_nvfp4"] = True
+            if path := getattr(args, "h3_frozen_nvfp4_file", None):
+                configuration["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
 
         def identity():
             current = []
@@ -8007,6 +8024,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         )
         if getattr(args, "h3_frozen_nvfp4", False):
             backend_kwargs["frozen_nvfp4"] = True
+            if path := getattr(args, "h3_frozen_nvfp4_file", None):
+                backend_kwargs["frozen_nvfp4_file"] = path
         reference_image_short_edge = int(getattr(args, "reference_image_short_edge", REFERENCE_IMAGE_SHORT_EDGE))
         if reference_image_short_edge != REFERENCE_IMAGE_SHORT_EDGE:
             backend_kwargs["reference_image_short_edge"] = reference_image_short_edge
@@ -13428,6 +13447,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_minimax_h3_one_frame": str(bool(getattr(args, "one_frame", False))),
             **self._target_slot_metadata(args),
             **({"ss_h3_frozen_nvfp4": "True"} if getattr(args, "h3_frozen_nvfp4", False) else {}),
+            **(
+                {"ss_h3_frozen_nvfp4_file": _nvfp4_identity(args.h3_frozen_nvfp4_file)}
+                if getattr(args, "h3_frozen_nvfp4_file", None)
+                else {}
+            ),
             "ss_h3_training_mode": args.h3_training_mode,
             "ss_h3_lora_token_refiner": str(args.h3_lora_token_refiner),
             "ss_h3_lora_targets": str(args.h3_lora_targets or "default"),

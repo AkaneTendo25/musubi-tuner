@@ -1849,6 +1849,7 @@
 					{/if}
 					<div class="grid grid-cols-2 xl:grid-cols-4 gap-2">
 						<FormToggle label="Frozen NVFP4 base" fieldPath="training.h3_frozen_nvfp4" checked={t.h3_frozen_nvfp4 ?? false} onchange={(e) => update('h3_frozen_nvfp4', e.target.checked)} tooltip="Requires H2D-only whole-block swap and no FP8 or ConvRot base." />
+						<FormField label="Calibrated NVFP4 weights" fieldPath="training.h3_frozen_nvfp4_file" value={t.h3_frozen_nvfp4_file || ''} oninput={(e) => update('h3_frozen_nvfp4_file', e.target.value.trim() || null)} placeholder="Optional .safetensors path" tooltip="Use weights calibrated from the same dense checkpoint. Leave empty for load-time packing." invalid={fieldInvalid('training.h3_frozen_nvfp4_file')} error={fieldError('training.h3_frozen_nvfp4_file')} />
 						<FormToggle label="FP8 scaled GEMM" fieldPath="training.h3_fp8_scaled_mm" checked={t.h3_fp8_scaled_mm ?? false} onchange={(e) => update('h3_fp8_scaled_mm', e.target.checked)} tooltip="Requires FP8 base and tensor-scale quantization." />
 						{#if research}
 						<FormToggle label="Fused ConvRot BF16 dequant" fieldPath="training.h3_convrot_int8_fused_bf16_dequant" checked={t.h3_convrot_int8_fused_bf16_dequant ?? false} onchange={(e) => update('h3_convrot_int8_fused_bf16_dequant', e.target.checked)} tooltip="Requires online ConvRot INT8 with INT8 forward and BF16 backward." />

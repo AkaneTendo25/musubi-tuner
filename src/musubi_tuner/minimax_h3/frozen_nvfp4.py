@@ -1,7 +1,12 @@
 """Experimental frozen NVFP4 weights for H3 LoRA block streaming."""
 
+import logging
+import math
 import os
 import types
+from contextlib import nullcontext
+
+from safetensors import safe_open
 
 import torch
 from torch import nn
@@ -10,6 +15,8 @@ from tqdm import tqdm
 
 from musubi_tuner.minimax_h3.comfy_quant import quantize_nvfp4_weight, unswizzle_nvfp4_scales
 from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, TensorWeightAdapter
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 16
 _CHUNK_ELEMENTS = 16 * 1024 * 1024
@@ -111,11 +118,23 @@ def prepare_linear(module, payload):
     return module
 
 
+PROJECTIONS = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
+
+
+def validate_calibrated_file(path, enabled, base_weights):
+    if path:
+        if not enabled or base_weights:
+            raise ValueError("--h3_frozen_nvfp4_file requires --h3_frozen_nvfp4 and excludes --base_weights")
+        if not os.path.isfile(path):
+            raise ValueError(f"missing --h3_frozen_nvfp4_file: {path}")
+
+
 class FrozenNvfp4Quantizer:
     """Quantize selected model Linear weights as safetensors are streamed."""
 
-    def __init__(self, model):
-        suffixes = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
+    def __init__(self, model, calibrated_file=None):
+        self.calibrated_file = calibrated_file
+        suffixes = PROJECTIONS
         self.modules = {}
         for name, module in model.named_modules():
             parts = name.split(".", 2)
@@ -139,6 +158,47 @@ class FrozenNvfp4Quantizer:
         weight_transform_hooks=None,
         placement_fn=None,
     ):
+        context = safe_open(self.calibrated_file, framework="pt") if self.calibrated_file else nullcontext()
+        with context as calibrated:
+            if calibrated is not None:
+                if set(calibrated.keys()) != self.modules.keys():
+                    raise ValueError("calibrated NVFP4 projection keys do not match model")
+                for key, module in self.modules.items():
+                    view = calibrated.get_slice(key)
+                    size = module.in_features * module.out_features
+                    if view.get_dtype() != "U8" or view.get_shape() != [4 + size // 2 + size // 16]:
+                        raise ValueError(f"invalid calibrated NVFP4 payload: {key}")
+                    scale = view[:4].view(torch.float32).item()
+                    if not (math.isfinite(scale) and scale > 0):
+                        raise ValueError(f"invalid calibrated NVFP4 scale: {key}")
+                meta = calibrated.metadata() or {}
+                if meta.get("format") != "h3-frozen-nvfp4-v1":
+                    raise ValueError("invalid calibrated NVFP4 metadata format")
+                checkpoint = meta.get("checkpoint")
+                if checkpoint and checkpoint not in {os.path.basename(str(f)) for f in model_files}:
+                    logger.warning("Calibrated NVFP4 checkpoint %s does not match the base model filenames", checkpoint)
+            return self._load(
+                model_files,
+                calc_device,
+                move_to_device,
+                weight_hook,
+                disable_numpy_memmap,
+                weight_transform_hooks,
+                placement_fn,
+                calibrated,
+            )
+
+    def _load(
+        self,
+        model_files,
+        calc_device,
+        move_to_device,
+        weight_hook,
+        disable_numpy_memmap,
+        weight_transform_hooks,
+        placement_fn,
+        calibrated,
+    ):
         state = {}
         for model_file in model_files:
             with MemoryEfficientSafeOpen(model_file, disable_numpy_memmap=disable_numpy_memmap) as original:
@@ -146,6 +206,13 @@ class FrozenNvfp4Quantizer:
                 for key in tqdm(source.keys(), desc=f"Loading {os.path.basename(model_file)}", unit="key"):
                     if key in state:
                         raise ValueError(f"duplicate checkpoint key: {key}")
+                    if calibrated is not None and key in self.modules:
+                        target = calc_device if move_to_device and calc_device is not None else torch.device("cpu")
+                        if placement_fn is not None:
+                            target = placement_fn(key, target)
+                        state[key] = calibrated.get_tensor(key).to(target)
+                        self.packed_keys.add(key)
+                        continue
                     value = source.get_tensor(key)
                     original_device = value.device
                     if weight_hook is not None:

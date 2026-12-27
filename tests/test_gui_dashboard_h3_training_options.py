@@ -54,6 +54,7 @@ def test_training_options_persist_and_reach_the_active_parser(tmp_path: Path, me
         "h3_soar_aux_points": 2,
         "h3_soar_rollout_steps": 10,
         "h3_frozen_nvfp4": True,
+        "h3_frozen_nvfp4_file": "calibrated.safetensors",
         "h3_convrot_int8_fused_bf16_dequant": True,
         "h3_fp8_scaled_mm": True,
         "h3_activation_offload_growth_mib": 4,
@@ -335,6 +336,7 @@ def test_effective_extra_cli_overrides_are_validated(tmp_path: Path, method: str
         ("h3_audio_preservation_frames", 6, "h3_audio_preservation_frames"),
         ("h3_soar_aux_points", 0, "h3_soar_aux_points"),
         ("h3_frozen_nvfp4", True, "h3_frozen_nvfp4"),
+        ("h3_frozen_nvfp4_file", "missing.safetensors", "h3_frozen_nvfp4_file"),
         ("h3_convrot_int8_fused_bf16_dequant", True, "h3_convrot_int8_fused_bf16_dequant"),
         ("h3_activation_offload_growth_mib", 4, "h3_activation_offload_growth_mib"),
         ("h3_miowtion_predictor", "predictor.pt", "h3_miowtion_predictor"),
@@ -382,6 +384,16 @@ def test_ltx_manifest_and_new_h3_options_do_not_change_ltx_command(tmp_path: Pat
     after = build_training_cmd(config)
     assert before == after
     assert "--dataset_manifest" in after
+
+
+def test_calibrated_weights_path_trims_whitespace(tmp_path):
+    config = _config(tmp_path)
+    config.training.h3_frozen_nvfp4_file = "   "
+    assert "--h3_frozen_nvfp4_file" not in build_training_cmd(config)
+    assert "training.h3_frozen_nvfp4_file" not in validate_training_config(config)["field_errors"]
+    config.training.h3_frozen_nvfp4_file = "  calibrated weights.safetensors  "
+    command = build_training_cmd(config)
+    assert command[command.index("--h3_frozen_nvfp4_file") + 1] == "calibrated weights.safetensors"
 
 
 def test_training_controls_are_visible() -> None:

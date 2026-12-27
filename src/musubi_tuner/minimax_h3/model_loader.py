@@ -406,6 +406,7 @@ def load_transformer(
     fp8_quantization_mode: str = "block",
     convrot_int8: bool = False,
     frozen_nvfp4: bool = False,
+    frozen_nvfp4_file: str | None = None,
     convrot_int8_bwd: str = "bf16",
     convrot_int8_fwd: str = "int8",
     target_device: str | torch.device | None = None,
@@ -415,6 +416,10 @@ def load_transformer(
     base_lora_weights: list[dict[str, torch.Tensor]] | None = None,
     base_lora_multipliers: list[float] | None = None,
 ) -> MiniMaxH3Transformer:
+    if frozen_nvfp4_file:
+        from musubi_tuner.minimax_h3.frozen_nvfp4 import validate_calibrated_file
+
+        validate_calibrated_file(frozen_nvfp4_file, frozen_nvfp4, base_lora_weights)
     checkpoint_path = resolve_transformer_checkpoint(source, mode, int8_convrot=int8_convrot)
     config = infer_transformer_config(checkpoint_path)
     actual = {tensor.name: tensor for tensor in tensor_metadata(checkpoint_path)}
@@ -521,7 +526,7 @@ def load_transformer(
         if frozen_nvfp4:
             from musubi_tuner.minimax_h3.frozen_nvfp4 import FrozenNvfp4Quantizer
 
-            quantizer = FrozenNvfp4Quantizer(model)
+            quantizer = FrozenNvfp4Quantizer(model, frozen_nvfp4_file)
         state_dict = load_safetensors_with_lora_and_fp8(
             model_files=str(checkpoint_path),
             lora_weights_list=base_lora_weights,

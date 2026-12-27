@@ -1194,6 +1194,18 @@ the model checkpoint. Requests received during gradient accumulation wait for th
 | `--h3_convrot_int8_fused_bf16_dequant` | Opt-in fused INT8-to-BF16 dequantization for input gradients. Requires online `--h3_convrot_int8`, INT8 forward and BF16 backward. Uses the regular dequantization for unsupported tensors or without CUDA/Triton. |
 | `--h3_convrot_int8_lora_fused` | Fuse LoRA application into supported ConvRot INT8 linear calls. Requires an INT8 ConvRot base (online or pre-quantized), `--h3_convrot_int8_fwd int8`, `--h3_convrot_int8_bwd int8`, and Triton. |
 | `--h3_adaln_rank 16` | Replace full AdaLN projections with rank-16 factors. Use to reduce weight residency with BF16, FP8 or online ConvRot. Incompatible with a pre-quantized `--int8_convrot_base`. |
+| `--h3_frozen_nvfp4_file PATH` | Load offline-calibrated NVFP4 projections (~10.8 GB) for `--h3_frozen_nvfp4` instead of load-time packing. All 200 projections must match the dense base; incompatible with `--base_weights`. |
+
+To build a calibrated NVFP4 file (experimental; stores temporary activation shards in `--calibration_dir`), run with the same dense DiT, dataset, mode, batch size 1, and H2D streaming (`--lambda_dx 0` for forward-only, `--no_four_over_six` for max/6 only):
+
+```bash
+python -m musubi_tuner.minimax_h3_calibrate_nvfp4 \
+  --dit /models/H3/diffusion_models/minimax_h3_fl2va_bf16.safetensors --dataset_config dataset.toml \
+  --h3_training_mode fl2va --seed 42 --network_module networks.lora_minimax_h3 --network_dim 16 --network_alpha 16 \
+  --optimizer_type AdamW --learning_rate 1e-4 --sdpa --mixed_precision bf16 --gradient_checkpointing \
+  --blocks_to_swap 46 --block_swap_h2d_only --calibration_dir calibration/rows \
+  --calibration_output calibration/base.safetensors --calibration_batches 2 --bins 8 --lambda_dx 0.3
+```
 
 #### Block swap and activation checkpointing chooser
 
