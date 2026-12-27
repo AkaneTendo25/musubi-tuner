@@ -297,6 +297,10 @@ class TrainingConfig(BaseModel):
     resume_as_new_shard: bool = False
     # None leaves the option absent. The H3 trainer distinguishes omitted and explicit defaults.
     h3_reference_route: Optional[Literal["dual", "qwen_image_only", "dit_latent_only", "text_only"]] = None
+    h3_ref_visual_token_compress_mode: Literal["merge", "drop"] = "merge"
+    h3_ref_visual_token_keep_ratio: float = Field(default=1.0, strict=True, gt=0, le=1)
+    h3_ref_qwen_visual_keep_ratio: Optional[float] = Field(default=None, strict=True, gt=0, le=1)
+    h3_ref_vae_visual_keep_ratio: Optional[float] = Field(default=None, strict=True, gt=0, le=1)
     h3_target_noise_coupling: Optional[Literal["independent", "shared"]] = None
     h3_image_timestep_sampling: Optional[
         Literal["auto", "inherit", "sigma", "uniform", "sigmoid", "shift", "logsnr", "krea2_shift"]
@@ -1527,6 +1531,10 @@ class InferenceConfig(BaseModel):
     h3_res_c2: Optional[float] = None
     h3_target_noise_coupling: Optional[Literal["independent", "shared"]] = None
     h3_reference_route: Optional[Literal["dual", "qwen_image_only", "dit_latent_only", "text_only"]] = None
+    h3_ref_visual_token_compress_mode: Literal["merge", "drop"] = "merge"
+    h3_ref_visual_token_keep_ratio: float = Field(default=1.0, strict=True, gt=0, le=1)
+    h3_ref_qwen_visual_keep_ratio: Optional[float] = Field(default=None, strict=True, gt=0, le=1)
+    h3_ref_vae_visual_keep_ratio: Optional[float] = Field(default=None, strict=True, gt=0, le=1)
     h3_learned_contexts: str = ""
     h3_learned_context_composition: Optional[Literal["prepend", "replace"]] = None
     h3_learned_context_multipliers: str = ""

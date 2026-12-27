@@ -170,6 +170,18 @@ def _build_h3_cache_text_cmd(config: ProjectConfig) -> list[str]:
     return cmd
 
 
+def _append_ref_compression(cmd: list[str], settings) -> None:
+    for name, default in (
+        ("h3_ref_visual_token_compress_mode", "merge"),
+        ("h3_ref_visual_token_keep_ratio", 1.0),
+        ("h3_ref_qwen_visual_keep_ratio", None),
+        ("h3_ref_vae_visual_keep_ratio", None),
+    ):
+        value = getattr(settings, name)
+        if value != default:
+            cmd += [f"--{name}", str(value)]
+
+
 def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
     from musubi_tuner.gui_dashboard.h3_inference_args import h3_inference_output_mode
 
@@ -203,6 +215,7 @@ def _build_h3_inference_cmd(config: ProjectConfig) -> list[str]:
     ]
     if s.prompt:
         cmd += ["--prompt", s.prompt]
+    _append_ref_compression(cmd, s)
     if s.from_file:
         cmd += ["--from_file", s.from_file]
     for field, flag in (
@@ -983,6 +996,8 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
         if value is not None and value != default and value != "":
             cmd += [f"--{name}", str(value)]
     # H3-specific advanced controls. Each field maps one-to-one to its public parser flag.
+    if method == "lora":
+        _append_ref_compression(cmd, t)
     h3_values = (
         (
             ("h3_lora_targets", None),

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from musubi_tuner.gui_dashboard.h3_fft_advanced import H3_FFT_ADVANCED_FLAGS
+from musubi_tuner.gui_dashboard.h3_fft_advanced import H3_FFT_ADVANCED_FLAGS, parse_h3_fft_advanced
 from musubi_tuner.minimax_h3_train import create_parser as dense_parser
 from musubi_tuner.minimax_h3_generate_video import create_parser as inference_parser
 from musubi_tuner.minimax_h3_cache_latents import create_parser as latent_parser
@@ -369,6 +369,7 @@ h3_mask_mode h3_mask_probability h3_max_caption_tokens h3_measured_variance_weig
 h3_miowtion_backend h3_miowtion_predictor h3_null_anchor_reuse_empty h3_null_anchor_shared_draws h3_nvfp4_scaled_mm h3_observed_modality
 h3_overlay_training_only h3_overlay_weights h3_overlay_weights_multiplier h3_profile_steps h3_projection_scale
 h3_quartet2_backward h3_quartet2_bf16_tail h3_quartet2_ffn h3_quartet2_mxfp8_tail h3_qwen_control_dropout_rate h3_reamplify_after
+h3_ref_visual_token_compress_mode h3_ref_visual_token_keep_ratio h3_ref_qwen_visual_keep_ratio h3_ref_vae_visual_keep_ratio
 h3_reamplify_probability h3_reamplify_scale h3_reference_route h3_reference_video_stride_rope h3_repair_caption_anchors
 h3_repair_caption_probability h3_repair_null_anchor_weight h3_repair_preservation_probability h3_repair_reference
 h3_repair_reference_weight h3_repair_scale h3_repair_sigma_weight h3_repair_target_multiplier
@@ -448,6 +449,7 @@ block_swap_ring_size blocks_to_swap compile compile_auto_cache_size_limit compil
 compile_dynamic compile_fallback_to_eager compile_fullgraph compile_mode condition_image device dtype duration
 first_frame first_pass_lora first_pass_scale first_pass_steps fp8_base frame_count from_file guide_audio guide_image
 guide_video h3_fused_qk_norm_rope h3_image_frame_count h3_image_mode h3_learned_context h3_learned_context_composition
+h3_ref_visual_token_compress_mode h3_ref_visual_token_keep_ratio h3_ref_qwen_visual_keep_ratio h3_ref_vae_visual_keep_ratio
 h3_learned_context_multiplier h3_null_guidance_scale h3_nvfp4_scaled_mm h3_reference_route
 h3_reference_video_stride_rope h3_select_frame h3_target_noise_coupling h3_text_encoder_blocks_to_stream
 h3_text_visual_max_pixels h3_text_visual_max_tokens height help inductor_config inspect int8_convrot_base keyframe last_frame latent_upscale_scale
@@ -605,6 +607,59 @@ def _parsed(config, builder, factory):
     cmd = builder(restored)
     script = next(i for i, value in enumerate(cmd) if value.endswith(".py") and "minimax_h3_" in value)
     return factory().parse_args(cmd[script + 1 :])
+
+
+@pytest.mark.parametrize(
+    ("section", "builder", "factory"),
+    [("training", build_training_cmd, create_parser), ("inference", build_inference_cmd, inference_parser)],
+)
+def test_ref_visual_compression_round_trip(tmp_path, section, builder, factory):
+    config = _config(tmp_path)
+    config.training.h3_training_mode = "ref2va"
+    config.inference.h3_model = "model"
+    config.inference.prompt = "test"
+    assert not any(arg.startswith("--h3_ref_") for arg in builder(config))
+    settings = getattr(config, section)
+    settings.h3_ref_visual_token_compress_mode = "drop"
+    settings.h3_ref_visual_token_keep_ratio = 0.5
+    settings.h3_ref_qwen_visual_keep_ratio = 1.0
+    settings.h3_ref_vae_visual_keep_ratio = 0.25
+    args = _parsed(config, builder, factory)
+    assert args.h3_ref_visual_token_compress_mode == "drop"
+    assert args.h3_ref_visual_token_keep_ratio == 0.5
+    assert args.h3_ref_qwen_visual_keep_ratio == 1.0
+    assert args.h3_ref_vae_visual_keep_ratio == 0.25
+
+
+def test_ref_visual_compression_training_constraints(tmp_path):
+    config = _config(tmp_path)
+    t = config.training
+    t.h3_ref_visual_token_keep_ratio = 0.5
+    assert "training.h3_training_mode" in validate_training_config(config)["field_errors"]
+    t.h3_training_mode = "ref2va_omni"
+    assert "training.h3_training_mode" not in validate_training_config(config)["field_errors"]
+    t.h3_training_mode = "ref2va"
+    t.h3_sparse_router = "router.pt"
+    errors = validate_training_config(config)["field_errors"]
+    assert "training.h3_training_mode" not in errors
+    assert "training.h3_sparse_router" in errors
+    t.h3_ref_qwen_visual_keep_ratio = 1.0
+    t.h3_ref_vae_visual_keep_ratio = 1.0
+    assert "training.h3_sparse_router" not in validate_training_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "--h3_ref_visual_token_compress_mode drop",
+        "--h3_ref_visual_token_keep_ratio 0.5",
+        "--h3_ref_qwen_visual_keep_ratio 1",
+        "--h3_ref_vae_visual_keep_ratio 1",
+    ],
+)
+def test_dense_rejects_ref_visual_compression(option):
+    with pytest.raises(ValueError, match="unsupported H3 FFT advanced flag"):
+        parse_h3_fft_advanced(option)
 
 
 @pytest.mark.parametrize(("guard", "expected"), [(None, None), (True, None), (False, False)])

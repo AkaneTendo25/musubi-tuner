@@ -75,6 +75,23 @@ def validate_dense_options(t, advanced, error) -> None:
 def _validate_adapter_options(args, method, error) -> None:
     from musubi_tuner.minimax_h3.options import _parse_h3_lora_targets, _parse_lora_lr_multipliers
 
+    from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression
+
+    try:
+        compression = RefVisualCompression.from_args(args)
+    except ValueError as exc:
+        error("extra_args", str(exc))
+    else:
+        if method != "lora" and compression != RefVisualCompression():
+            error("extra_args", "Reference compression requires LoRA training.")
+        elif compression.enabled:
+            if args.h3_training_mode not in ("ref2va", "ref2va_omni"):
+                error("h3_training_mode", "Visual token compression requires Ref2VA or Ref2VA omni.")
+            if args.h3_sparse_router is not None:
+                error("h3_sparse_router", "Visual token compression is incompatible with a sparse router.")
+            if getattr(args, "h3_pack_clips", False):
+                error("extra_args", "Visual token compression is incompatible with clip packing.")
+
     if args.h3_linear_cache_blocks or args.h3_linear_cache_max_ram_gib:
         error("extra_args", "Linear caching requires dense full fine-tuning.")
     if args.h3_lora_triton_up_add:

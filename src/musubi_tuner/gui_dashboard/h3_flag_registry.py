@@ -160,6 +160,8 @@ _GROUPS = {
         (
             "advanced",
             "conditioning",
+            "h3_ref_visual_token_compress_mode h3_ref_visual_token_keep_ratio "
+            "h3_ref_qwen_visual_keep_ratio h3_ref_vae_visual_keep_ratio "
             "h3_one_frame h3_reference_route h3_target_noise_coupling h3_image_timestep_sampling "
             "h3_caption_dropout_rate h3_observed_modality h3_image_flow_shift h3_extension_video_frames "
             "h3_extension_audio_latents h3_extension_route h3_extension_probability h3_keyframe_anchors "
@@ -368,6 +370,8 @@ _GROUPS = {
             "h3_reference_audio h3_keyframes h3_reference_image_short_edge h3_reference_image_size_mode "
             "h3_reference_image_max_pixels h3_reference_video_short_edge h3_reference_video_max_pixels "
             "h3_reference_video_fps h3_reference_video_stride_rope h3_guide_images h3_guide_videos "
+            "h3_ref_visual_token_compress_mode h3_ref_visual_token_keep_ratio "
+            "h3_ref_qwen_visual_keep_ratio h3_ref_vae_visual_keep_ratio "
             "h3_guide_audios h3_target_noise_coupling h3_reference_route",
         ),
         (
