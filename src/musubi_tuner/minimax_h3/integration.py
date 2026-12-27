@@ -309,6 +309,7 @@ def create_latent_encoder(
     reference_video_fps: float = REFERENCE_VIDEO_FPS,
     loss_mask_pooling: str = "max",
     cache_dtype: str | None = None,
+    video_vae_chunk_cache_dir: Path | None = None,
 ):
     """Load the released video VAE and the optional target/reference audio VAE."""
     target_device = torch.device(device or "cpu")
@@ -328,6 +329,7 @@ def create_latent_encoder(
         reference_video_max_pixels,
         reference_video_fps,
         loss_mask_pooling=loss_mask_pooling,
+        **({"video_vae_chunk_cache_dir": video_vae_chunk_cache_dir} if video_vae_chunk_cache_dir is not None else {}),
     )
 
 
@@ -3206,7 +3208,12 @@ class _NativeLatentEncoder:
         reference_video_max_pixels: int = REFERENCE_VIDEO_MAX_PIXELS,
         reference_video_fps: float = REFERENCE_VIDEO_FPS,
         loss_mask_pooling: str = "max",
+        video_vae_chunk_cache_dir: Path | None = None,
     ) -> None:
+        if video_encoder is not None and video_vae_chunk_cache_dir is not None:
+            from musubi_tuner.minimax_h3.video_vae_chunk_cache import VideoVAEChunkCache
+
+            video_encoder.chunk_cache = VideoVAEChunkCache(video_vae_chunk_cache_dir)
         self.video_encoder = video_encoder
         self.audio_encoder = audio_encoder
         self.output_dtype = output_dtype

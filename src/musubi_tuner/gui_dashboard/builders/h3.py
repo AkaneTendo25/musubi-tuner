@@ -93,6 +93,8 @@ def _build_h3_cache_latents_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--h3_image_mode", c.h3_image_mode]
     if c.h3_image_frame_count is not None:
         cmd += ["--h3_image_frame_count", str(c.h3_image_frame_count)]
+    if c.h3_video_vae_chunk_cache_dir:
+        cmd += ["--h3_video_vae_chunk_cache_dir", c.h3_video_vae_chunk_cache_dir]
     if c.h3_loss_mask_pooling != "max":
         cmd += ["--h3_loss_mask_pooling", c.h3_loss_mask_pooling]
     if c.h3_reference_video_fps:

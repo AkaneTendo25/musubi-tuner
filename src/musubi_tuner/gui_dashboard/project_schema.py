@@ -180,6 +180,7 @@ class CachingConfig(BaseModel):
     h3_reference_video_short_edge: int = 768
     h3_reference_video_max_pixels: int = 1032192
     h3_reference_video_fps: float = 0.0
+    h3_video_vae_chunk_cache_dir: str = ""
     h3_loss_mask_pooling: Literal["max", "average", "nearest"] = "max"
     h3_max_caption_tokens: int = 0
     h3_keyframe_visuals: str = ""

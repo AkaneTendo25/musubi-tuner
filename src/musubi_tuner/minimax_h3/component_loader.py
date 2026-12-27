@@ -143,6 +143,8 @@ def load_video_vae_encoder(source: Path, device: str | torch.device) -> MiniMaxH
     )
     model.latents_mean = torch.tensor(metadata["latents_mean"], dtype=torch.float32, device=device)
     model.latents_std = torch.tensor(metadata["latents_std"], dtype=torch.float32, device=device)
+    stat = path.stat()
+    model.checkpoint_identity = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino)
     return model
 
 

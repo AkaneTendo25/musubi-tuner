@@ -132,6 +132,12 @@ def setup_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="H3 audio VAE checkpoint or Comfy model directory (required whenever a target or reference includes audio)",
     )
     parser.add_argument(
+        "--h3_video_vae_chunk_cache_dir",
+        type=Path,
+        default=None,
+        help="Reuse video VAE moments for identical 17-frame clips and 5-frame tails in this directory",
+    )
+    parser.add_argument(
         "--h3_loss_mask_pooling",
         choices=("max", "average", "nearest"),
         default="max",
@@ -223,6 +229,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if dataset_adapter.requires_audio and args.audio_vae is None:
         parser.error("--audio_vae is required for H3 audio targets or references")
 
+    cache_dir = args.h3_video_vae_chunk_cache_dir
     encoder = create_latent_encoder(
         video_vae=Path(args.vae) if args.vae is not None else None,
         audio_vae=args.audio_vae,
@@ -236,6 +243,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         reference_video_fps=args.reference_video_fps,
         loss_mask_pooling=args.h3_loss_mask_pooling,
         cache_dtype=args.latent_cache_dtype,
+        **({"video_vae_chunk_cache_dir": cache_dir} if cache_dir is not None else {}),
     )
 
     def encode(batch: list[ItemInfo]) -> None:

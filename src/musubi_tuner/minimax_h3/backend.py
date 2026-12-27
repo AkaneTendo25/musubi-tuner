@@ -138,6 +138,7 @@ def create_latent_encoder(
     reference_video_fps: float = REFERENCE_VIDEO_FPS,
     loss_mask_pooling: str = "max",
     cache_dtype: str | None = None,
+    video_vae_chunk_cache_dir: Path | None = None,
 ) -> H3LatentEncoder:
     """Load the video VAE and, for video datasets, the audio VAE used by latent caching."""
     _validate_dtype(dtype)
@@ -148,6 +149,8 @@ def create_latent_encoder(
 
     pooling_kwargs = {} if loss_mask_pooling == "max" else {"loss_mask_pooling": loss_mask_pooling}
     cache_kwargs = {} if cache_dtype is None else {"cache_dtype": cache_dtype}
+    if video_vae_chunk_cache_dir is not None:
+        cache_kwargs["video_vae_chunk_cache_dir"] = video_vae_chunk_cache_dir
     return create_integrated_latent_encoder(
         video_vae=video_vae,
         audio_vae=audio_vae,

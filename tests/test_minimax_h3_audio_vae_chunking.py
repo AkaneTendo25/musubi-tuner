@@ -31,26 +31,28 @@ def test_audio_encoder_production_receptive_field_parity(monkeypatch: pytest.Mon
     monkeypatch.delenv("MUSUBI_TUNER_H3_AUDIO_VAE_CHUNK_STEPS", raising=False)
     torch.manual_seed(7)
     model = _narrow_production_encoder()
-    # 35 steps + partial tail -> multiple internal seams across 12-step core chunks with default halo=12.
-    waveform = torch.randn(2, 1, 35 * 800 + 123, dtype=torch.float32)
+    assert model.min_chunk_halo_steps == model.default_chunk_halo_steps == 12
     with torch.no_grad():
-        full = model.encode(waveform)
-        chunked = model.encode(waveform, chunk_core_steps=12)
-    assert chunked.shape == full.shape
-    torch.testing.assert_close(chunked, full, atol=1e-5, rtol=1e-5)
+        for length in (35 * 800 + 123, 11 * 800, 12 * 800, 13 * 800, 24 * 800):
+            waveform = torch.randn(2, 1, length, dtype=torch.float32)
+            full = model.encode(waveform)
+            chunked = model.encode(waveform, chunk_core_steps=12)
+            assert chunked.shape == full.shape
+            torch.testing.assert_close(chunked, full, atol=1e-5, rtol=1e-5)
 
 
 def test_audio_decoder_production_receptive_field_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MUSUBI_TUNER_H3_AUDIO_VAE_CHUNK_STEPS", raising=False)
     torch.manual_seed(11)
     model = _narrow_production_decoder()
-    # 75 steps -> 3 chunks with internal seams using exact production halo=32.
-    latents = torch.randn(1, 2, 32, 75, dtype=torch.float32)
+    assert model.min_chunk_halo_steps == model.default_chunk_halo_steps == 32
     with torch.no_grad():
-        full = model.decode(latents)
-        chunked = model.decode(latents, chunk_core_steps=25)
-    assert chunked.shape == full.shape
-    torch.testing.assert_close(chunked, full, atol=1e-5, rtol=1e-5)
+        for length in (75, 24, 25, 26):
+            latents = torch.randn(1, 2, 32, length, dtype=torch.float32)
+            full = model.decode(latents)
+            chunked = model.decode(latents, chunk_core_steps=25)
+            assert chunked.shape == full.shape
+            torch.testing.assert_close(chunked, full, atol=1e-5, rtol=1e-5)
 
 
 def test_audio_chunk_auto_env_triggers_multi_chunk_path(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -591,6 +591,7 @@
 					<FormGroup title="Cache Latents CLI">
 						<div class="space-y-2 pt-2">
 							{#if caching.model_type === 'minimax_h3'}
+								<FormField fieldPath="caching.h3_video_vae_chunk_cache_dir" value={caching.h3_video_vae_chunk_cache_dir || ''} oninput={(e) => updateCaching('h3_video_vae_chunk_cache_dir', e.target.value)} placeholder="Disabled" tooltip="Directory for reusing video VAE moments across matching clips and tails." />
 								<div class="grid grid-cols-2 gap-2">
 									<FormSelect fieldPath="caching.h3_loss_mask_pooling" value={caching.h3_loss_mask_pooling || 'max'} options={['max', 'average', 'nearest']} onchange={(e) => updateCaching('h3_loss_mask_pooling', e.target.value)} tooltip="Pooling used to reduce pixel loss masks to H3 latent resolution." />
 									<FormField type="number" fieldPath="caching.h3_reference_video_fps" value={caching.h3_reference_video_fps ?? 0} oninput={(e) => updateH3ReferenceVideoSizing('fps', Number(e.target.value))} min={0} step="0.1" tooltip="Reference-video sampling FPS. 0 keeps released truncation behavior." />

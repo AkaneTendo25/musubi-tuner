@@ -18,10 +18,14 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+if TYPE_CHECKING:
+    from musubi_tuner.minimax_h3.video_vae_chunk_cache import VideoVAEChunkCache
 
 
 def _process_tiles(tiles: list[torch.Tensor], process: nn.Module, sample_batch_size: int) -> list[torch.Tensor]:
@@ -292,6 +296,8 @@ class MiniMaxH3VideoEncoderModel(nn.Module):
     temporal_compression_ratio = 4
     clip_length = 17
     token_drop = 3
+    chunk_cache: VideoVAEChunkCache | None = None
+    checkpoint_identity: tuple[str, int, int, int] | None = None
 
     def __init__(self, latents_mean: tuple[float, ...], latents_std: tuple[float, ...]) -> None:
         super().__init__()
@@ -389,14 +395,17 @@ class MiniMaxH3VideoEncoderModel(nn.Module):
         if num_frames % self.clip_length:
             pad = pixels[:, :, -1:].repeat(1, 1, (-num_frames) % self.clip_length, 1, 1)
             pixels = torch.cat((pixels, pad), dim=2)
-        moments = torch.cat(
-            [
-                self._encode_clip(pixels[:, :, start : start + self.clip_length])
-                for start in range(0, pixels.shape[2], self.clip_length)
-            ],
-            dim=2,
-        )
-        return moments[:, :, : -self.token_drop] if self.token_drop else moments
+        chunks = []
+        short_tail = False
+        for start in range(0, pixels.shape[2], self.clip_length):
+            clip = pixels[:, :, start : start + self.clip_length]
+            if self.chunk_cache is None:
+                chunks.append(self._encode_clip(clip))
+            else:
+                short_tail = self.clip_length == 17 and num_frames - start == 5 and self.token_drop == 3
+                chunks.append(self.chunk_cache.encode_clip(self, clip, short_tail=short_tail))
+        moments = torch.cat(chunks, dim=2)
+        return moments[:, :, : -self.token_drop] if self.token_drop and not short_tail else moments
 
     def encode(self, pixels: torch.Tensor) -> torch.Tensor:
         moments = self.encode_moments(pixels)

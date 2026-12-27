@@ -254,6 +254,7 @@ python minimax_h3_cache_latents.py \
 ```
 
 - Keep `--audio_vae` when any target or reference includes audio; keep it for `--one_frame` too. Otherwise omit it for image-only and video-only data.
+- Set `--h3_video_vae_chunk_cache_dir DIR` to reuse video VAE moments on disk for identical 17-frame clips and 5-frame tails, including matching 5-frame prefixes of cached clips. Disabled by default.
 - To reduce convolution memory for long audio, set `MUSUBI_TUNER_H3_AUDIO_VAE_CHUNK_STEPS=auto` (200 latent steps per encoder chunk, 256 per decoder chunk) or set one positive chunk size for both. Encoder attention still spans the full clip.
 - To decode and resize Ref2VA references on the CPU while the GPU encodes target videos, set `MUSUBI_TUNER_H3_LATENT_PREFETCH_WORKERS=auto` (up to four workers) or specify a positive worker count. One-frame targets encode after prefetch.
 - Omit `--vae` only for audio-only targets with no visual references.

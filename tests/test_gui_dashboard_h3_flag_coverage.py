@@ -268,6 +268,14 @@ def test_h3_fused_kernel_auto_and_explicit_opt_out(tmp_path: Path) -> None:
         assert f"--no_{field}" not in command
 
 
+def test_h3_video_chunk_cache_directory(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.caching.model_type = "minimax_h3"
+    assert "--h3_video_vae_chunk_cache_dir" not in build_cache_latents_cmd(config)
+    config.caching.h3_video_vae_chunk_cache_dir = str(tmp_path / "vae chunks")
+    assert _parsed(config, build_cache_latents_cmd, latent_parser).h3_video_vae_chunk_cache_dir == tmp_path / "vae chunks"
+
+
 def test_h3_latent_cache_dtype_is_independent_of_vae_dtype(tmp_path: Path) -> None:
     config = _config(tmp_path)
     config.caching.model_type = "minimax_h3"
@@ -414,7 +422,7 @@ mem_eff_save no_mem_eff_save skip_final_save
 LATENT_OPTIONS = set(
     """
 audio_vae batch_size console_back console_num_images console_width dataset_config debug_mode device
-disable_cudnn_backend faster_check faster_check_samples h3_image_frame_count h3_image_mode h3_loss_mask_pooling help
+disable_cudnn_backend faster_check faster_check_samples h3_image_frame_count h3_image_mode h3_loss_mask_pooling h3_video_vae_chunk_cache_dir help
 keep_cache latent_cache_dtype num_shards num_workers one_frame reference_image_max_pixels reference_image_short_edge
 reference_image_size_mode reference_video_fps reference_video_max_pixels reference_video_short_edge shard_index
 skip_existing task vae vae_dtype
