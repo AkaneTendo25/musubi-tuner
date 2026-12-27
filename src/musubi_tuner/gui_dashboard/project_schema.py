@@ -1421,6 +1421,7 @@ class H3FullFinetuneConfig(BaseModel):
     h3_quartet2_ffn: bool = False
     h3_quartet2_backward: Literal["nvfp4"] = "nvfp4"
     h3_quartet2_bf16_tail: int = 0
+    h3_quartet2_mxfp8_tail: int = 0
     h3_checkpoint_keep: Literal["none", "attention", "qkv", "adaln", "mlp"] = "none"
     blocks_to_swap: int = 0
     use_pinned_memory_for_block_swap: bool = False

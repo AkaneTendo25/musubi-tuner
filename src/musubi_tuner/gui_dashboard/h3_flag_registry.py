@@ -258,7 +258,7 @@ _GROUPS = {
             "h3_split_trainable_ring h3_defer_ring_writeback block_swap_pin_pool_blocks h3_short_batch_swap "
             "h3_short_batch_max_latent_frames",
         ),
-        ("research", "runtime", "h3_bf16_tma_dw h3_quartet2_ffn h3_quartet2_backward h3_quartet2_bf16_tail"),
+        ("research", "runtime", "h3_bf16_tma_dw h3_quartet2_ffn h3_quartet2_backward h3_quartet2_bf16_tail h3_quartet2_mxfp8_tail"),
         ("research", "model", "h3_freeze_blocks h3_freeze_params"),
         ("advanced", "conditioning", "h3_one_frame"),
         ("basic", "data", "dataset_config"),

@@ -5020,6 +5020,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         self._validate_fused_precision(args)
         if getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4":
             raise ValueError("--h3_quartet2_backward supports nvfp4 only")
+        if getattr(args, "h3_quartet2_mxfp8_tail", 0) != 0 and not getattr(args, "h3_quartet2_ffn", False):
+            raise ValueError("--h3_quartet2_mxfp8_tail requires --h3_quartet2_ffn")
         if getattr(args, "h3_quartet2_bf16_tail", 0) != 0 and not getattr(args, "h3_quartet2_ffn", False):
             raise ValueError("--h3_quartet2_bf16_tail requires --h3_quartet2_ffn")
         if getattr(args, "h3_quartet2_ffn", False) and not callable(getattr(self, "_validate_full_finetune_args", None)):

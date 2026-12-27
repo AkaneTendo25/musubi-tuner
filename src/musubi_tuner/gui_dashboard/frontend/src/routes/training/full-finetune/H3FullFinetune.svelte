@@ -57,6 +57,7 @@
 			<FormToggle label="Quartet-II NVFP4 FFN" fieldPath="h3_full_finetune.h3_quartet2_ffn" checked={t.h3_quartet2_ffn ?? false} onchange={(e) => update('h3_quartet2_ffn', e.target.checked)} tooltip="Experimental BF16 full training; requires a compatible native Quartet-II backend already supplied by the user." />
 			<div class="grid grid-cols-2 gap-2">
 				<FormSelect label="Quartet backward" fieldPath="h3_full_finetune.h3_quartet2_backward" value={t.h3_quartet2_backward || 'nvfp4'} options={['nvfp4']} onchange={(e) => update('h3_quartet2_backward', e.target.value)} disabled={!t.h3_quartet2_ffn} />
+				<FormField label="Quartet MXFP8 blocks before BF16 tail" type="number" fieldPath="h3_full_finetune.h3_quartet2_mxfp8_tail" value={t.h3_quartet2_mxfp8_tail ?? 0} oninput={(e) => update('h3_quartet2_mxfp8_tail', Number(e.target.value))} min={0} max={49} disabled={!t.h3_quartet2_ffn && !t.h3_quartet2_mxfp8_tail} />
 				<FormField label="Quartet BF16 tail blocks" type="number" fieldPath="h3_full_finetune.h3_quartet2_bf16_tail" value={t.h3_quartet2_bf16_tail ?? 0} oninput={(e) => update('h3_quartet2_bf16_tail', Number(e.target.value))} min={0} max={49} disabled={!t.h3_quartet2_ffn && !t.h3_quartet2_bf16_tail} />
 			</div>
 		</div>

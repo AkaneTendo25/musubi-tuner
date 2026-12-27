@@ -1564,6 +1564,12 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         error(field, "This option requires video latents.")
     if t.h3_attention_mxfp8 != "off" and t.h3_checkpoint_keep not in {"none", "attention"}:
         error("h3_checkpoint_keep", "MXFP8 attention supports checkpoint keep=none or attention.")
+    if not 0 <= t.h3_quartet2_mxfp8_tail < 50:
+        error("h3_quartet2_mxfp8_tail", "Quartet MXFP8 tail must be between 0 and 49 blocks.")
+    if t.h3_quartet2_mxfp8_tail and not t.h3_quartet2_ffn:
+        error("h3_quartet2_mxfp8_tail", "The MXFP8 tail requires Quartet-II FFN.")
+    if t.h3_quartet2_mxfp8_tail and t.h3_quartet2_mxfp8_tail + t.h3_quartet2_bf16_tail >= 50:
+        error("h3_quartet2_mxfp8_tail", "The two tails must leave at least one Quartet-II block.")
     if not 0 <= t.h3_quartet2_bf16_tail < 50:
         error("h3_quartet2_bf16_tail", "Quartet BF16 tail must be between 0 and 49 blocks.")
     if t.h3_quartet2_bf16_tail and not t.h3_quartet2_ffn:

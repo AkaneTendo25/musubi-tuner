@@ -359,7 +359,7 @@ h3_lora_triton_up_add h3_loss_balance h3_loss_mask_normalization h3_mask_audio h
 h3_mask_mode h3_mask_probability h3_max_caption_tokens h3_measured_variance_weight_max h3_measured_variance_weighting
 h3_miowtion_predictor h3_null_anchor_reuse_empty h3_null_anchor_shared_draws h3_nvfp4_scaled_mm h3_observed_modality
 h3_overlay_training_only h3_overlay_weights h3_overlay_weights_multiplier h3_profile_steps h3_projection_scale
-h3_quartet2_backward h3_quartet2_bf16_tail h3_quartet2_ffn h3_qwen_control_dropout_rate h3_reamplify_after
+h3_quartet2_backward h3_quartet2_bf16_tail h3_quartet2_ffn h3_quartet2_mxfp8_tail h3_qwen_control_dropout_rate h3_reamplify_after
 h3_reamplify_probability h3_reamplify_scale h3_reference_route h3_reference_video_stride_rope h3_repair_caption_anchors
 h3_repair_caption_probability h3_repair_null_anchor_weight h3_repair_preservation_probability h3_repair_reference
 h3_repair_reference_weight h3_repair_scale h3_repair_sigma_weight h3_repair_target_multiplier
@@ -542,6 +542,7 @@ def test_training_routes():
         "h3_quartet2_ffn",
         "h3_quartet2_backward",
         "h3_quartet2_bf16_tail",
+        "h3_quartet2_mxfp8_tail",
         "h3_linear_cache_blocks",
         "h3_linear_cache_mode",
         "h3_linear_cache_max_ram_gib",

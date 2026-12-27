@@ -1185,6 +1185,8 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--h3_attention_mxfp8", t.h3_attention_mxfp8]
     if t.h3_quartet2_ffn:
         cmd += ["--h3_quartet2_ffn", "--h3_quartet2_backward", t.h3_quartet2_backward]
+        if t.h3_quartet2_mxfp8_tail:
+            cmd += ["--h3_quartet2_mxfp8_tail", str(t.h3_quartet2_mxfp8_tail)]
         if t.h3_quartet2_bf16_tail:
             cmd += ["--h3_quartet2_bf16_tail", str(t.h3_quartet2_bf16_tail)]
     if t.h3_checkpoint_keep != "none":

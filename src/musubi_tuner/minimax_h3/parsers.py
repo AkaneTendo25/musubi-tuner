@@ -1736,6 +1736,13 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         help="use BF16 FFNs for the last N main blocks with --h3_quartet2_ffn",
     )
     parser.add_argument(
+        "--h3_quartet2_mxfp8_tail",
+        type=int,
+        default=0,
+        metavar="N",
+        help="use MXFP8 forward and input gradients for N main FFNs immediately before the BF16 tail (Quartet-II only)",
+    )
+    parser.add_argument(
         "--no_h3_fused_swiglu",
         dest="h3_fused_swiglu",
         action="store_false",

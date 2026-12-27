@@ -146,6 +146,7 @@ def test_h3_fft_options_and_persistence(tmp_path: Path) -> None:
         ("h3_apollo_mini", True),
         ("h3_split_trainable_ring", True),
         ("h3_quartet2_bf16_tail", 50),
+        ("h3_quartet2_mxfp8_tail", 3),
         ("block_swap_pin_pool_blocks", 2),
     ],
 )
@@ -163,11 +164,16 @@ def test_h3_quartet_and_immiscible_match_real_fft_parser(tmp_path: Path) -> None
     t.h3_immiscible = True
     t.h3_quartet2_ffn = True
     t.h3_quartet2_bf16_tail = 10
+    t.h3_quartet2_mxfp8_tail = 3
     args = _parse(build_full_finetune_cmd(config))
     assert args.h3_immiscible and args.h3_quartet2_ffn
+    assert args.h3_quartet2_mxfp8_tail == 3
     assert (args.h3_quartet2_backward, args.h3_quartet2_bf16_tail) == ("nvfp4", 10)
     MiniMaxH3Trainer()._validate_full_finetune_args(args)
     assert validate_full_finetune_config(config)["ok"]
+    t.h3_quartet2_mxfp8_tail = 40
+    assert not validate_full_finetune_config(config)["ok"]
+    t.h3_quartet2_mxfp8_tail = 3
     t.h3_checkpoint_keep = "mlp"
     assert not validate_full_finetune_config(config)["ok"]
 

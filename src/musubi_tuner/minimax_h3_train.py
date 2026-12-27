@@ -233,6 +233,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             getattr(args, "h3_quartet2_ffn", False)
             or getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4"
             or getattr(args, "h3_quartet2_bf16_tail", 0) != 0
+            or getattr(args, "h3_quartet2_mxfp8_tail", 0) != 0
         ):
             from musubi_tuner.minimax_h3.quartet2_ffn import validate_quartet2_training_args
 
@@ -397,7 +398,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         accelerator = result[0]
         if accelerator.num_processes != 1:
             raise ValueError("MiniMax H3 block-swapped full fine-tuning currently supports one process/GPU")
-        if getattr(args, "h3_attention_mxfp8", "off") != "off":
+        if getattr(args, "h3_attention_mxfp8", "off") != "off" or getattr(args, "h3_quartet2_mxfp8_tail", 0):
             from musubi_tuner.minimax_h3.mxfp8_attention import preflight
 
             preflight(accelerator.device, getattr(args, "h3_attention_mxfp8", "off"))
@@ -446,10 +447,11 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             )
 
             bf16_tail = getattr(args, "h3_quartet2_bf16_tail", 0)
-            validate_quartet2_bf16_tail(bf16_tail, len(transformer.blocks))
+            mx_tail = getattr(args, "h3_quartet2_mxfp8_tail", 0)
+            validate_quartet2_bf16_tail(bf16_tail, len(transformer.blocks), mx_tail)
             transformer.enable_quartet2_ffn(backend)
-            if bf16_tail:
-                select_quartet2_bf16_tail(transformer, bf16_tail)
+            if bf16_tail or mx_tail:
+                select_quartet2_bf16_tail(transformer, bf16_tail, mx_tail)
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
         if mx_mode != "off":
             from musubi_tuner.minimax_h3.mxfp8_attention import MXFP8_DW_MODE, install, seed_mxfp8_dw_rng
@@ -744,6 +746,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 "ss_h3_quartet2_backward": (
                     getattr(args, "h3_quartet2_backward", "nvfp4") if getattr(args, "h3_quartet2_ffn", False) else "disabled"
                 ),
+                "ss_h3_quartet2_mxfp8_tail": str(getattr(args, "h3_quartet2_mxfp8_tail", 0)),
                 "ss_h3_quartet2_bf16_tail": str(getattr(args, "h3_quartet2_bf16_tail", 0)),
             }
         )

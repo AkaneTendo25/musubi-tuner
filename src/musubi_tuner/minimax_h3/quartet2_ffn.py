@@ -25,17 +25,24 @@ _STATE_FILE = "h3_quartet2_rng.json"
 _LIMIT = 1 << 64
 
 
-def validate_quartet2_bf16_tail(tail: int, main_blocks: int | None = None) -> None:
+def validate_quartet2_bf16_tail(tail: int, main_blocks: int | None = None, mx_tail: int = 0) -> None:
     if type(tail) is not int or tail < 0:
         raise ValueError("--h3_quartet2_bf16_tail must be a non-negative integer")
+    if type(mx_tail) is not int or mx_tail < 0:
+        raise ValueError("--h3_quartet2_mxfp8_tail must be a non-negative integer")
     if main_blocks is not None and (type(main_blocks) is not int or main_blocks <= 0 or tail >= main_blocks):
         raise ValueError("--h3_quartet2_bf16_tail must leave at least one main block using Quartet-II")
+    if mx_tail and main_blocks is not None and tail + mx_tail >= main_blocks:
+        raise ValueError("Combined BF16 and MXFP8 tails must leave at least one main block using Quartet-II")
 
 
 def validate_quartet2_training_args(args) -> None:
     backward = getattr(args, "h3_quartet2_backward", "nvfp4")
     tail = getattr(args, "h3_quartet2_bf16_tail", 0)
-    validate_quartet2_bf16_tail(tail)
+    mx_tail = getattr(args, "h3_quartet2_mxfp8_tail", 0)
+    validate_quartet2_bf16_tail(tail, 50, mx_tail)
+    if mx_tail and not getattr(args, "h3_quartet2_ffn", False):
+        raise ValueError("--h3_quartet2_mxfp8_tail requires --h3_quartet2_ffn")
     if backward != "nvfp4":
         raise ValueError("--h3_quartet2_backward must be nvfp4")
     if not getattr(args, "h3_quartet2_ffn", False):
@@ -307,6 +314,7 @@ class Quartet2Engine:
         self._root = root.digest()
         self._next = 0
         self._bf16_tail_blocks = 0
+        self._mxfp8_tail_blocks = 0
         self._main_block_count = None
         self._lock = threading.Lock()
 
@@ -394,7 +402,14 @@ class Quartet2Engine:
     def state_dict(self):
         with self._lock:
             state = {"version": 2, "backward": self.backward, "root": self._root.hex(), "next_invocation": self._next}
-            if self._bf16_tail_blocks:
+            if self._mxfp8_tail_blocks:
+                state.update(
+                    version=4,
+                    bf16_tail_blocks=self._bf16_tail_blocks,
+                    mxfp8_tail_blocks=self._mxfp8_tail_blocks,
+                    main_block_count=self._main_block_count,
+                )
+            elif self._bf16_tail_blocks:
                 state.update(version=3, bf16_tail_blocks=self._bf16_tail_blocks, main_block_count=self._main_block_count)
             return state
 
@@ -403,7 +418,7 @@ class Quartet2Engine:
             root = bytes.fromhex(state["root"])
             value = state["next_invocation"]
             version = state["version"]
-            if type(version) is not int or version not in (1, 2, 3) or len(root) != 32:
+            if type(version) is not int or version not in (1, 2, 3, 4) or len(root) != 32:
                 raise ValueError("unsupported RNG state version or root")
             saved_backward = "nvfp4" if version == 1 else state["backward"]
             if saved_backward not in ("nvfp4", "mxfp8"):
@@ -411,9 +426,19 @@ class Quartet2Engine:
             if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < _LIMIT:
                 raise ValueError("invalid invocation counter")
             saved_tail, saved_blocks = 0, None
-            if version == 3:
+            saved_mx = state["mxfp8_tail_blocks"] if version == 4 else 0
+            if version != 4 and "mxfp8_tail_blocks" in state:
+                raise ValueError("unexpected MXFP8 tail in legacy state")
+            if version >= 3:
                 saved_tail, saved_blocks = state["bf16_tail_blocks"], state["main_block_count"]
-                if type(saved_tail) is not int or type(saved_blocks) is not int or not 0 < saved_tail < saved_blocks:
+                if type(saved_mx) is not int or (version == 4 and saved_mx <= 0):
+                    raise ValueError("invalid saved MXFP8 tail selection")
+                if (
+                    type(saved_tail) is not int
+                    or type(saved_blocks) is not int
+                    or saved_tail < 0
+                    or not 0 < saved_tail + saved_mx < saved_blocks
+                ):
                     raise ValueError("invalid saved BF16 tail selection")
             elif "bf16_tail_blocks" in state or "main_block_count" in state:
                 raise ValueError("unexpected BF16 tail selection in legacy state")
@@ -421,7 +446,9 @@ class Quartet2Engine:
             raise RuntimeError("invalid Quartet-II training RNG state") from exc
         if saved_backward != self.backward:
             raise RuntimeError(f"Quartet-II resume backward precision mismatch: state={saved_backward}, current={self.backward}")
-        if saved_tail != self._bf16_tail_blocks or (saved_tail and saved_blocks != self._main_block_count):
+        if saved_mx != self._mxfp8_tail_blocks:
+            raise RuntimeError("Quartet-II resume MXFP8 tail selection mismatch")
+        if saved_tail != self._bf16_tail_blocks or ((saved_tail or saved_mx) and saved_blocks != self._main_block_count):
             raise RuntimeError("Quartet-II resume BF16 tail selection mismatch")
         return root, value
 
@@ -469,17 +496,41 @@ def install_quartet2_ffns(ffns, backend: Quartet2Backend) -> Quartet2Engine:
     return engine
 
 
-def select_quartet2_bf16_tail(transformer, tail: int) -> None:
+def _wrap_mxfp8_linear(layer: nn.Linear) -> None:
+    from musubi_tuner.minimax_h3.mxfp8_attention import project
+
+    original = layer.forward
+
+    def forward(x):
+        if layer.training and torch.is_grad_enabled():
+            return project(x, layer.weight, True, False, False)
+        return original(x)
+
+    layer.forward = forward
+
+
+def select_quartet2_bf16_tail(transformer, tail: int, mx_tail: int = 0) -> None:
+    """Assign the final FFNs in order to MXFP8 and then BF16 before the first training step."""
     ffns = [block.mlp for block in transformer.blocks]
-    validate_quartet2_bf16_tail(tail, len(ffns))
+    validate_quartet2_bf16_tail(tail, len(ffns), mx_tail)
+    if mx_tail:
+        from musubi_tuner.minimax_h3.mxfp8_attention import mxfp8_weight_cache_enabled
+
+        if mxfp8_weight_cache_enabled():
+            raise ValueError("MXFP8 FFNs require MUSUBI_TUNER_H3_MXFP8_WEIGHT_CACHE_MIB=0")
     engine = getattr(transformer, "_quartet2_engine", None)
     if not isinstance(engine, Quartet2Engine) or any(getattr(ffn, "_quartet2_engine", None) is not engine for ffn in ffns):
         raise RuntimeError("Quartet-II BF16 tail requires the installed engine on every main FFN")
     with engine._lock:
-        if engine._next != 0 or engine._bf16_tail_blocks:
+        if engine._next != 0 or engine._bf16_tail_blocks or engine._mxfp8_tail_blocks:
             raise RuntimeError("Quartet-II BF16 tail must be selected once before training")
-        if tail:
-            for ffn in ffns[-tail:]:
+        if tail or mx_tail:
+            start = len(ffns) - tail - mx_tail
+            for ffn in ffns[start : start + mx_tail]:
+                _wrap_mxfp8_linear(ffn.fc1)
+                _wrap_mxfp8_linear(ffn.fc2)
+            engine._mxfp8_tail_blocks = mx_tail
+            for ffn in ffns[start:]:
                 ffn._quartet2_engine = None
             engine._bf16_tail_blocks = tail
             engine._main_block_count = len(ffns)

@@ -57,7 +57,7 @@ def model_with_blocks(n):
     return model
 
 
-def trainer_install(model, tail, backward="nvfp4"):
+def trainer_install(model, tail, backward="nvfp4", mx_tail=0):
     trainer = MiniMaxH3Trainer()
     trainer._quartet2_backend = backend(backward)
     args = SimpleNamespace(
@@ -65,6 +65,7 @@ def trainer_install(model, tail, backward="nvfp4"):
         h3_freeze_params=None,
         h3_quartet2_ffn=True,
         h3_quartet2_bf16_tail=tail,
+        h3_quartet2_mxfp8_tail=mx_tail,
         gradient_checkpointing=False,
         debug_no_save_weights=True,
         mem_eff_save=False,
@@ -230,9 +231,74 @@ def test_invalid_tail_and_late_or_partial_selection_fail_closed():
     assert all(other.blocks[i].mlp._quartet2_engine is engine for i in (0, 2, 3))
 
 
+@pytest.mark.parametrize("mx_tail,bf_tail", [(3, 7), (10, 0)])
+def test_mixed_ffn_tail_training_replay_and_resume(monkeypatch, mx_tail, bf_tail):
+    from musubi_tuner.minimax_h3 import mxfp8_attention as mx
+
+    calls = []
+
+    def project(x, weight, mx_dx, tma_dw=False, mx_dw=False):
+        assert mx_dx and not tma_dw and not mx_dw
+        calls.append(id(weight))
+        return torch.nn.functional.linear(x, weight)
+
+    monkeypatch.setattr(mx, "project", project)
+    model = model_with_blocks(50)
+    weights = {k: id(p) for k, p in model.named_parameters()}
+    engine = trainer_install(model, bf_tail, mx_tail=mx_tail)
+    assert weights == {k: id(p) for k, p in model.named_parameters()}
+    for i, block in enumerate(model.blocks):
+        assert block.mlp._quartet2_engine is (engine if i < 40 else None)
+    x = torch.randn(1, 4, 128, dtype=torch.bfloat16, requires_grad=True)
+    for i in range(40, 50):
+        mlp = model.blocks[i].mlp
+        calls.clear()
+        with torch.no_grad():
+            expected = mlp(x)
+        assert not calls
+        mlp.eval()
+        assert torch.equal(mlp(x), expected) and not calls
+        mlp.train()
+        y = checkpoint(mlp, x, use_reentrant=False)
+        assert torch.equal(y, expected)
+        y.sum().backward()
+        assert calls == ([id(mlp.fc1.weight), id(mlp.fc2.weight)] * 2 if i < 40 + mx_tail else [])
+        assert all(p.grad is not None for p in (x, mlp.fc1.weight, mlp.fc2.weight))
+    state = engine.state_dict()
+    assert state["version"] == 4 and state["mxfp8_tail_blocks"] == mx_tail and state["bf16_tail_blocks"] == bf_tail
+    engine.load_state_dict(state)
+    with pytest.raises(RuntimeError, match="MXFP8 tail"):
+        trainer_install(model_with_blocks(50), 10).load_state_dict(state)
+    with pytest.raises(RuntimeError, match="invalid Quartet-II"):
+        engine.load_state_dict(dict(state, mxfp8_tail_blocks=0))
+    assert engine.state_dict() == state
+
+
+def test_mxfp8_tail_limits_and_metadata(monkeypatch):
+    from musubi_tuner.minimax_h3 import mxfp8_attention as mx
+
+    args = create_parser().parse_args(["--h3_quartet2_mxfp8_tail", "10"])
+    assert MiniMaxH3Trainer().extra_metadata(args)["ss_h3_quartet2_mxfp8_tail"] == "10"
+    with pytest.raises(ValueError, match="requires --h3_quartet2_ffn"):
+        quartet.validate_quartet2_training_args(args)
+    args.h3_quartet2_ffn = True
+    args.h3_quartet2_bf16_tail = 40
+    with pytest.raises(ValueError, match="at least one"):
+        quartet.validate_quartet2_training_args(args)
+    for invalid in (-1, True, 1.5, 3, 4):
+        model = model_with_blocks(4)
+        with pytest.raises(ValueError):
+            trainer_install(model, 1, mx_tail=invalid)
+        assert model._quartet2_engine is None
+    monkeypatch.setattr(mx, "mxfp8_weight_cache_enabled", lambda: True)
+    with pytest.raises(ValueError, match="WEIGHT_CACHE"):
+        trainer_install(model_with_blocks(4), 1, mx_tail=1)
+
+
 def test_parser_defaults_validation_and_checkpoint_metadata():
     parser = create_parser()
     default = parser.parse_args([])
+    assert default.h3_quartet2_mxfp8_tail == 0
     assert default.h3_quartet2_ffn is False and default.h3_quartet2_bf16_tail == 0
     args = parser.parse_args(["--h3_quartet2_ffn", "--h3_quartet2_bf16_tail", "10"])
     args.mixed_precision, args.full_bf16 = "bf16", True
