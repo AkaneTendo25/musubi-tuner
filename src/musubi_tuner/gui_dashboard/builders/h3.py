@@ -989,6 +989,7 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
         ("h3_miowtion_predictor", None),
         ("h3_miowtion_backend", "flex"),
         ("h3_frozen_nvfp4_file", None),
+        ("h3_frozen_nvfp4_compute", "bf16"),
     ):
         value = getattr(t, name)
         if name == "h3_frozen_nvfp4_file" and isinstance(value, str):
@@ -1055,6 +1056,9 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
             ("h3_swiglu_chunk_rows", 0),
             ("h3_checkpoint_keep", "none"),
             ("h3_attention_cache_blocks", 0),
+            ("h3_linear_cache_blocks", 0),
+            ("h3_linear_cache_mode", "ffn_out"),
+            ("h3_linear_cache_max_ram_gib", 0.0),
             ("h3_block_sparse_kv_fraction", 0.0),
             ("h3_block_sparse_threshold", 0.0),
             ("h3_block_sparse_start_block", 0),

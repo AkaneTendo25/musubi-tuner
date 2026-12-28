@@ -2308,6 +2308,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         }
         if getattr(args, "h3_frozen_nvfp4", False):
             identity["h3_frozen_nvfp4"] = True
+            if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
+                identity["h3_frozen_nvfp4_compute"] = compute
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 identity["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
         if getattr(args, "h3_overlay_weights", None):
@@ -4055,6 +4057,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         }
         if getattr(args, "h3_frozen_nvfp4", False):
             fingerprint["h3_frozen_nvfp4"] = "True"
+            if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
+                fingerprint["h3_frozen_nvfp4_compute"] = str(compute)
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 fingerprint["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
         return fingerprint
@@ -5721,8 +5725,12 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             from musubi_tuner.minimax_h3.frozen_nvfp4 import validate_calibrated_file
 
             validate_calibrated_file(path, args.h3_frozen_nvfp4, args.base_weights)
+        frozen_nvfp4_compute = getattr(args, "h3_frozen_nvfp4_compute", "bf16")
+        if frozen_nvfp4_compute != "bf16" and not getattr(args, "h3_frozen_nvfp4", False):
+            raise ValueError("--h3_frozen_nvfp4_compute requires --h3_frozen_nvfp4")
         if getattr(args, "h3_frozen_nvfp4", False):
             from musubi_tuner.minimax_h3.frozen_nvfp4 import validate_options
+            from musubi_tuner.minimax_h3.frozen_nvfp4_quant import preflight_frozen_nvfp4_compute
 
             validate_options(
                 blocks_to_swap=args.blocks_to_swap,
@@ -5731,7 +5739,10 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 fp8_base=args.fp8_base,
                 int8_base=args.int8_convrot_base,
                 convrot_int8=args.h3_convrot_int8,
+                compute_mode=frozen_nvfp4_compute,
             )
+            if frozen_nvfp4_compute != "bf16":
+                preflight_frozen_nvfp4_compute(frozen_nvfp4_compute)
             if args.blocks_to_swap == 0 and args.h3_adaln_rank is None:
                 logger.warning(
                     "Using --h3_frozen_nvfp4 with --blocks_to_swap 0 and full-rank BF16 AdaLN (~24.2 GiB + ~10.1 GiB NVFP4); "
@@ -5972,8 +5983,15 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         if linear_cache_max_ram_gib > 0.0 and not linear_cache_blocks:
             raise ValueError("--h3_linear_cache_max_ram_gib requires --h3_linear_cache_blocks > 0")
         if linear_cache_blocks:
-            if not callable(getattr(self, "_validate_full_finetune_args", None)):
-                raise ValueError("--h3_linear_cache_blocks supports BF16 full fine-tuning only, not LoRA")
+            is_full_finetune = callable(getattr(self, "_validate_full_finetune_args", None))
+            if not is_full_finetune:
+                if args.fp8_base or args.int8_convrot_base or args.h3_convrot_int8:
+                    raise ValueError(
+                        "--h3_linear_cache_blocks in LoRA mode supports BF16 or --h3_frozen_nvfp4 bases only "
+                        "(not FP8 or ConvRot INT8)"
+                    )
+                if getattr(args, "h3_lora_fused_bf16", False):
+                    raise ValueError("--h3_linear_cache_blocks cannot be combined with --h3_lora_fused_bf16")
             if not args.gradient_checkpointing or args.gradient_checkpointing_cpu_offload or checkpoint_keep != "none":
                 raise ValueError(
                     "--h3_linear_cache_blocks requires gradient checkpointing without CPU offload or --h3_checkpoint_keep"
@@ -6507,6 +6525,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         }
         if getattr(args, "h3_frozen_nvfp4", False):
             identity["precision"]["h3_frozen_nvfp4"] = True
+            if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
+                identity["precision"]["h3_frozen_nvfp4_compute"] = compute
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 identity["precision"]["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
         if getattr(args, "h3_overlay_weights", None):
@@ -7502,6 +7522,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         }
         if getattr(args, "h3_frozen_nvfp4", False):
             configuration["h3_frozen_nvfp4"] = True
+            if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
+                configuration["h3_frozen_nvfp4_compute"] = compute
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 configuration["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
 
@@ -8082,6 +8104,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         )
         if getattr(args, "h3_frozen_nvfp4", False):
             backend_kwargs["frozen_nvfp4"] = True
+            if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
+                backend_kwargs["frozen_nvfp4_compute"] = compute
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 backend_kwargs["frozen_nvfp4_file"] = path
         reference_image_short_edge = int(getattr(args, "reference_image_short_edge", REFERENCE_IMAGE_SHORT_EDGE))
@@ -13510,6 +13534,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             **self._target_slot_metadata(args),
             **RefVisualCompression.from_args(args).metadata(),
             **({"ss_h3_frozen_nvfp4": "True"} if getattr(args, "h3_frozen_nvfp4", False) else {}),
+            **(
+                {"ss_h3_frozen_nvfp4_compute": str(args.h3_frozen_nvfp4_compute)}
+                if getattr(args, "h3_frozen_nvfp4", False) and getattr(args, "h3_frozen_nvfp4_compute", "bf16") != "bf16"
+                else {}
+            ),
             **(
                 {"ss_h3_frozen_nvfp4_file": _nvfp4_identity(args.h3_frozen_nvfp4_file)}
                 if getattr(args, "h3_frozen_nvfp4_file", None)

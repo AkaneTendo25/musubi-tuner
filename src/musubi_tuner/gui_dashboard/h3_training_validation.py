@@ -92,8 +92,26 @@ def _validate_adapter_options(args, method, error) -> None:
             if getattr(args, "h3_pack_clips", False):
                 error("extra_args", "Visual token compression is incompatible with clip packing.")
 
-    if args.h3_linear_cache_blocks or args.h3_linear_cache_max_ram_gib:
-        error("extra_args", "Linear caching requires dense full fine-tuning.")
+    blocks = args.h3_linear_cache_blocks
+    cap = float(args.h3_linear_cache_max_ram_gib or 0.0)
+    if not 0 <= blocks <= 50:
+        error("h3_linear_cache_blocks", "Cache size must be between 0 and 50 blocks.")
+    if not math.isfinite(cap) or cap < 0 or (cap > 0 and not blocks):
+        error("h3_linear_cache_max_ram_gib", "Use a finite nonnegative RAM limit. A positive limit requires cached blocks.")
+    if blocks:
+        if args.fp8_base or args.int8_convrot_base or args.h3_convrot_int8:
+            error("h3_linear_cache_blocks", "Linear caching in LoRA mode supports BF16 or frozen NVFP4 bases only.")
+        if args.h3_lora_fused_bf16:
+            error("h3_linear_cache_blocks", "Linear caching cannot be combined with fused BF16 LoRA.")
+        if not args.gradient_checkpointing or args.gradient_checkpointing_cpu_offload or args.h3_checkpoint_keep != "none":
+            error(
+                "h3_linear_cache_blocks",
+                "Linear caching requires gradient checkpointing without CPU offload and checkpoint keep=none.",
+            )
+        if args.compile_fullgraph:
+            error("h3_linear_cache_blocks", "Linear caching is incompatible with fullgraph.")
+        if getattr(args, "h3_ffn_chunk_rows", 0) or args.h3_swiglu_chunk_rows:
+            error("h3_linear_cache_blocks", "Linear caching is incompatible with chunked FFN/SwiGLU.")
     if args.h3_lora_triton_up_add:
         options = dict(item.lower().split("=", 1) for item in args.network_args or [] if "=" in item)
         if (
@@ -320,6 +338,8 @@ def validate_h3_training_options(
             error("h3_frozen_nvfp4_file", "Requires frozen NVFP4 without a base adapter merge.")
         elif not Path(args.h3_frozen_nvfp4_file).is_file():
             error("h3_frozen_nvfp4_file", "Calibrated weights file does not exist.")
+    if getattr(args, "h3_frozen_nvfp4_compute", "bf16") != "bf16" and not args.h3_frozen_nvfp4:
+        error("h3_frozen_nvfp4_compute", "Frozen NVFP4 compute kernels require frozen NVFP4 base.")
     if args.h3_frozen_nvfp4 and (
         ((args.blocks_to_swap or 0) > 0 and (not args.block_swap_h2d_only or args.block_swap_granularity != "block"))
         or args.fp8_base

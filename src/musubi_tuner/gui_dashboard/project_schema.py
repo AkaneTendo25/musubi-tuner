@@ -410,6 +410,7 @@ class TrainingConfig(BaseModel):
     h3_fp8_scaled_mm: bool = False
     h3_frozen_nvfp4: bool = False
     h3_frozen_nvfp4_file: str | None = None
+    h3_frozen_nvfp4_compute: Literal["bf16", "mxfp8", "w4a4_mxfp8", "w4a4"] = "bf16"
     h3_convrot_int8_fused_bf16_dequant: bool = False
     h3_activation_offload_growth_mib: Literal[0, 4, 8] = 0
     h3_miowtion_predictor: Optional[str] = None
@@ -518,6 +519,9 @@ class TrainingConfig(BaseModel):
     h3_swiglu_chunk_rows: int = 0
     h3_checkpoint_keep: Literal["none", "attention", "qkv", "adaln", "mlp"] = "none"
     h3_attention_cache_blocks: int = Field(default=0, ge=0, le=50)
+    h3_linear_cache_blocks: int = Field(default=0, ge=0, le=50)
+    h3_linear_cache_mode: Literal["out_fc2", "fc1", "ffn_out", "all"] = "ffn_out"
+    h3_linear_cache_max_ram_gib: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     h3_base_weights_runtime_attach: bool = False
     h3_sparse_router: Optional[str] = None
     h3_sparse_exact_blocks: int = 64

@@ -1590,7 +1590,16 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     parser.add_argument(
         "--h3_frozen_nvfp4",
         action="store_true",
-        help="experimental frozen NVFP4 block weights for H2D-only whole-block LoRA streaming",
+        help="experimental frozen NVFP4 block weights for H2D-only whole-block or resident LoRA training",
+    )
+    parser.add_argument(
+        "--h3_frozen_nvfp4_compute",
+        choices=("bf16", "mxfp8", "w4a4_mxfp8", "w4a4"),
+        default="bf16",
+        help="compute kernel for --h3_frozen_nvfp4 projections: 'bf16' (default, decode to BF16 GEMM), "
+        "'mxfp8' (fused NVFP4->MXFP8 W8A8 forward+dX, 0 extra VRAM, SM100+/SM120+), "
+        "'w4a4_mxfp8' (native W4A4 4/6 forward + fused MXFP8 dX, 0 extra VRAM), or "
+        "'w4a4' (native W4A4 4/6 forward + W4A4 rht128 dX, fastest, 0 extra VRAM)",
     )
     parser.add_argument(
         "--crepa",
@@ -1881,9 +1890,9 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "--h3_linear_cache_blocks",
         type=int,
         default=0,
-        help="experimental (BF16 full fine-tuning): asynchronously offload selected main-block linear outputs "
-        "to reusable pinned CPU slabs during forward and prefetch them one block ahead in backward to skip "
-        "recompute GEMMs for the first N checkpointed main blocks; zero disables",
+        help="experimental (BF16 full fine-tuning and BF16/--h3_frozen_nvfp4 LoRA): asynchronously offload selected "
+        "main-block linear outputs to reusable pinned CPU slabs during forward and prefetch them one block ahead "
+        "in backward to skip recompute GEMMs for the first N checkpointed main blocks; zero disables",
     )
     parser.add_argument(
         "--h3_linear_cache_mode",

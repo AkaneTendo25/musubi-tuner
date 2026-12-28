@@ -443,6 +443,7 @@ def load_transformer(
     convrot_int8: bool = False,
     frozen_nvfp4: bool = False,
     frozen_nvfp4_file: str | None = None,
+    frozen_nvfp4_compute: str = "bf16",
     convrot_int8_bwd: str = "bf16",
     convrot_int8_fwd: str = "int8",
     target_device: str | torch.device | None = None,
@@ -564,7 +565,7 @@ def load_transformer(
         if frozen_nvfp4:
             from musubi_tuner.minimax_h3.frozen_nvfp4 import FrozenNvfp4Quantizer
 
-            quantizer = FrozenNvfp4Quantizer(model, frozen_nvfp4_file)
+            quantizer = FrozenNvfp4Quantizer(model, frozen_nvfp4_file, compute_mode=frozen_nvfp4_compute)
         state_dict = load_safetensors_with_lora_and_fp8(
             model_files=[str(path) for path in transformer_shards(checkpoint_path)],
             expand_split_files=False,

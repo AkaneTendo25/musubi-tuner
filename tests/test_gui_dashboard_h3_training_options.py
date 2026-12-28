@@ -55,6 +55,7 @@ def test_training_options_persist_and_reach_the_active_parser(tmp_path: Path, me
         "h3_soar_rollout_steps": 10,
         "h3_frozen_nvfp4": True,
         "h3_frozen_nvfp4_file": "calibrated.safetensors",
+        "h3_frozen_nvfp4_compute": "mxfp8",
         "h3_convrot_int8_fused_bf16_dequant": True,
         "h3_fp8_scaled_mm": True,
         "h3_activation_offload_growth_mib": 4,
@@ -95,6 +96,10 @@ def test_old_projects_do_not_emit_new_h3_options(tmp_path: Path, method: str) ->
         "h3_soar_aux_points",
         "h3_soar_rollout_steps",
         "h3_frozen_nvfp4",
+        "h3_frozen_nvfp4_compute",
+        "h3_linear_cache_blocks",
+        "h3_linear_cache_mode",
+        "h3_linear_cache_max_ram_gib",
         "h3_convrot_int8_fused_bf16_dequant",
         "h3_fp8_scaled_mm",
         "h3_activation_offload_growth_mib",
@@ -336,6 +341,7 @@ def test_effective_extra_cli_overrides_are_validated(tmp_path: Path, method: str
         ("h3_audio_preservation_frames", 6, "h3_audio_preservation_frames"),
         ("h3_soar_aux_points", 0, "h3_soar_aux_points"),
         ("h3_frozen_nvfp4_file", "missing.safetensors", "h3_frozen_nvfp4_file"),
+        ("h3_frozen_nvfp4_compute", "mxfp8", "h3_frozen_nvfp4_compute"),
         ("h3_convrot_int8_fused_bf16_dequant", True, "h3_convrot_int8_fused_bf16_dequant"),
         ("h3_activation_offload_growth_mib", 4, "h3_activation_offload_growth_mib"),
         ("h3_miowtion_predictor", "predictor.pt", "h3_miowtion_predictor"),
@@ -363,6 +369,12 @@ def test_frozen_nvfp4_allows_resident_mode_and_validates_swap_options(tmp_path: 
 
     config.training.fp8_base = True
     assert "training.h3_frozen_nvfp4" in validate_training_config(config)["field_errors"]
+
+    config.training.fp8_base = False
+    config.training.h3_frozen_nvfp4_compute = "w4a4_mxfp8"
+    assert "training.h3_frozen_nvfp4_compute" not in validate_training_config(config)["field_errors"]
+    config.training.h3_frozen_nvfp4 = False
+    assert "training.h3_frozen_nvfp4_compute" in validate_training_config(config)["field_errors"]
 
 
 @pytest.mark.parametrize(
@@ -437,6 +449,10 @@ def test_training_controls_are_visible() -> None:
         "h3_soar_aux_points",
         "h3_soar_rollout_steps",
         "h3_frozen_nvfp4",
+        "h3_frozen_nvfp4_compute",
+        "h3_linear_cache_blocks",
+        "h3_linear_cache_mode",
+        "h3_linear_cache_max_ram_gib",
         "h3_convrot_int8_fused_bf16_dequant",
         "h3_fp8_scaled_mm",
         "h3_activation_offload_growth_mib",

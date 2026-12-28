@@ -512,7 +512,12 @@ class _CachedLinear(torch.autograd.Function):
                 out = cache.offloader.materialize(entry)
                 ret = out.view_as(out)
 
-        ctx.save_for_backward(x_in, w_in)
+        if ctx.needs_input_grad[1]:
+            ctx.save_for_backward(x_in, w_in)
+            ctx.saved_x = True
+        else:
+            ctx.save_for_backward(w_in)
+            ctx.saved_x = False
         ctx.has_bias = bias is not None
         ctx.x_dtype = x.dtype
         ctx.w_dtype = weight.dtype
@@ -523,7 +528,11 @@ class _CachedLinear(torch.autograd.Function):
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_output: torch.Tensor):
-        x_in, w_in = ctx.saved_tensors
+        if ctx.saved_x:
+            x_in, w_in = ctx.saved_tensors
+        else:
+            (w_in,) = ctx.saved_tensors
+            x_in = None
         g = grad_output.to(w_in.dtype) if grad_output.dtype != w_in.dtype else grad_output
         grad_x = grad_w = grad_b = None
         if ctx.needs_input_grad[0]:
@@ -551,6 +560,10 @@ class _CachedLinear(torch.autograd.Function):
 def wrap_cached_linear(linear: nn.Linear, tag: str) -> None:
     """Install the checkpoint-owned linear output cache hook on ``linear``, once."""
     if getattr(linear, "_h3_linear_cache_wrapped", False):
+        return
+    if getattr(linear, "_h3_frozen_nvfp4", False):
+        linear._h3_linear_cache_tag = tag
+        linear._h3_linear_cache_wrapped = True
         return
     base_forward = linear.forward
 

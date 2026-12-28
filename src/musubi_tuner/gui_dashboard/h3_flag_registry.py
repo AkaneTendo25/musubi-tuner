@@ -35,6 +35,7 @@ def _adapter(mode: str, **options) -> dict:
             "block_swap_granularity": "block",
             "h3_frozen_nvfp4": False,
             "h3_frozen_nvfp4_file": None,
+            "h3_frozen_nvfp4_compute": "bf16",
             **options,
         },
         "caching": {"model_type": "minimax_h3", "h3_task": mode},
@@ -132,7 +133,7 @@ _GROUPS = {
         (
             "advanced",
             "runtime",
-            "h3_batched_microbatch h3_int8_attention h3_fp8_quantization_mode h3_fp8_scaled_mm h3_frozen_nvfp4 h3_frozen_nvfp4_file "
+            "h3_batched_microbatch h3_int8_attention h3_fp8_quantization_mode h3_fp8_scaled_mm h3_frozen_nvfp4 h3_frozen_nvfp4_file h3_frozen_nvfp4_compute "
             "h3_compile_attention fp8_base fp8_scaled flash_attn flash3 flash4 sdpa compile compile_backend "
             "compile_mode compile_dynamic compile_fullgraph compile_fallback_to_eager",
         ),
@@ -208,7 +209,12 @@ _GROUPS = {
             "h3_lora_triton_up_add h3_adapter_ema_decay h3_adapter_stats_every h3_adapter_prompt_only "
             "network_args network_weights dim_from_weights",
         ),
-        ("research", "memory", "h3_activation_offload_growth_mib h3_swiglu_chunk_rows h3_attention_cache_blocks"),
+        (
+            "research",
+            "memory",
+            "h3_activation_offload_growth_mib h3_swiglu_chunk_rows h3_attention_cache_blocks "
+            "h3_linear_cache_blocks h3_linear_cache_mode h3_linear_cache_max_ram_gib",
+        ),
         (
             "advanced",
             "memory",

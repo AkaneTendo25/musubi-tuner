@@ -4,16 +4,24 @@ import logging
 import math
 import os
 import types
+from collections import deque
 from contextlib import nullcontext
 
 from safetensors import safe_open
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 from tqdm import tqdm
 
 from musubi_tuner.minimax_h3.comfy_quant import quantize_nvfp4_weight, unswizzle_nvfp4_scales
+from musubi_tuner.minimax_h3.frozen_nvfp4_quant import (
+    convert_comfy_payload_to_native,
+    frozen_nvfp4_backward_dx,
+    frozen_nvfp4_forward,
+    pack_weight_native,
+    uses_native_payload,
+    validate_compute_mode,
+)
 from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, TensorWeightAdapter
 
 logger = logging.getLogger(__name__)
@@ -22,9 +30,11 @@ _BLOCK = 16
 _CHUNK_ELEMENTS = 16 * 1024 * 1024
 
 
-def validate_options(*, blocks_to_swap, h2d_only, granularity, fp8_base, int8_base, convrot_int8):
+def validate_options(*, blocks_to_swap, h2d_only, granularity, fp8_base, int8_base, convrot_int8, compute_mode="bf16"):
+    validate_compute_mode(compute_mode)
     if fp8_base or int8_base or convrot_int8:
         raise ValueError("frozen NVFP4 cannot be combined with FP8 or ConvRot INT8")
+    blocks_to_swap = 0 if blocks_to_swap is None else int(blocks_to_swap)
     if blocks_to_swap < 0:
         raise ValueError("frozen NVFP4 requires nonnegative blocks_to_swap")
     if blocks_to_swap and not (h2d_only and granularity == "block"):
@@ -78,7 +88,7 @@ def decode_weight(payload, rows, width, dtype):
 
 class _FrozenLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inputs, payload, bias, rows, width, streamed):
+    def forward(ctx, inputs, payload, bias, rows, width, streamed, compute_mode="bf16"):
         if torch.is_autocast_enabled(inputs.device.type):
             dtype = torch.get_autocast_dtype(inputs.device.type)
             inputs = inputs.to(dtype)
@@ -86,11 +96,12 @@ class _FrozenLinear(torch.autograd.Function):
                 bias = bias.to(dtype)
         ctx.shape = inputs.shape
         ctx.rows, ctx.width = rows, width
+        ctx.compute_mode = compute_mode
         if ctx.needs_input_grad[0]:
             # A ring slot can be overwritten before dX, even if the module
             # has since been rebound. Resident frozen payloads are immutable.
             ctx.save_for_backward(payload.clone() if streamed else payload)
-        output = F.linear(inputs, decode_weight(payload, rows, width, inputs.dtype), bias)
+        output = frozen_nvfp4_forward(inputs, payload, bias, rows, width, compute_mode)
         return output
 
     @staticmethod
@@ -98,24 +109,93 @@ class _FrozenLinear(torch.autograd.Function):
         grad_input = None
         if ctx.needs_input_grad[0]:
             (payload,) = ctx.saved_tensors
-            weight = decode_weight(payload, ctx.rows, ctx.width, grad_output.dtype)
-            grad_input = (grad_output.reshape(-1, ctx.rows) @ weight).reshape(ctx.shape)
+            grad_input = frozen_nvfp4_backward_dx(grad_output, payload, ctx.rows, ctx.width, ctx.compute_mode)
+            if grad_input.shape != ctx.shape:
+                grad_input = grad_input.reshape(ctx.shape)
         grad_bias = grad_output.reshape(-1, ctx.rows).sum(0) if ctx.needs_input_grad[2] else None
-        return grad_input, None, grad_bias, None, None, None
+        return grad_input, None, grad_bias, None, None, None, None
+
+
+class _CachedFrozenLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inputs, payload, bias, rows, width, streamed, compute_mode, cache, tag):
+        from musubi_tuner.minimax_h3.linear_cache import _SKIPPED, _LinearOffloadHandle
+
+        if torch.is_autocast_enabled(inputs.device.type):
+            dtype = torch.get_autocast_dtype(inputs.device.type)
+            inputs = inputs.to(dtype)
+            if bias is not None:
+                bias = bias.to(dtype)
+        ctx.shape = inputs.shape
+        ctx.rows, ctx.width = rows, width
+        ctx.compute_mode = compute_mode
+        if ctx.needs_input_grad[0]:
+            ctx.save_for_backward(payload.clone() if streamed else payload)
+
+        if not cache._recorded:
+            out = frozen_nvfp4_forward(inputs, payload, bias, rows, width, compute_mode)
+            offloaded = cache.offloader.offload(cache.block_key, tag, out)
+            cache.handles.setdefault(tag, deque()).append(offloaded if offloaded is not None else _SKIPPED)
+            return out.view_as(out)
+
+        queue = cache.handles.get(tag)
+        entry = queue.popleft() if queue else _SKIPPED
+        if entry is _SKIPPED:
+            out = frozen_nvfp4_forward(inputs, payload, bias, rows, width, compute_mode)
+            return out.view_as(out)
+        assert isinstance(entry, _LinearOffloadHandle)
+        cache.on_recompute_enter()
+        cache.offloader.recompute_hits += 1
+        out = cache.offloader.materialize(entry)
+        return out.view_as(out)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_input = None
+        if ctx.needs_input_grad[0]:
+            (payload,) = ctx.saved_tensors
+            grad_input = frozen_nvfp4_backward_dx(grad_output, payload, ctx.rows, ctx.width, ctx.compute_mode)
+            if grad_input.shape != ctx.shape:
+                grad_input = grad_input.reshape(ctx.shape)
+        grad_bias = grad_output.reshape(-1, ctx.rows).sum(0) if ctx.needs_input_grad[2] else None
+        return grad_input, None, grad_bias, None, None, None, None, None, None
+
+
+@torch.compiler.disable
+def _forward_with_linear_cache(module, inputs, streamed, compute_mode, tag):
+    from musubi_tuner.minimax_h3.linear_cache import _active_linear_cache
+
+    cache = _active_linear_cache.get()
+    if cache is None or tag not in cache.tags:
+        return _FrozenLinear.apply(
+            inputs, module.weight, module.bias, module.out_features, module.in_features, streamed, compute_mode
+        )
+    return _CachedFrozenLinear.apply(
+        inputs, module.weight, module.bias, module.out_features, module.in_features, streamed, compute_mode, cache, tag
+    )
 
 
 def _forward(module, inputs):
     streamed = getattr(module, "_musubi_h2d_streamed_weight", False)
-    return _FrozenLinear.apply(inputs, module.weight, module.bias, module.out_features, module.in_features, streamed)
+    compute_mode = getattr(module, "_h3_frozen_nvfp4_compute", "bf16")
+    tag = getattr(module, "_h3_linear_cache_tag", None)
+    if tag is not None:
+        return _forward_with_linear_cache(module, inputs, streamed, compute_mode, tag)
+    return _FrozenLinear.apply(inputs, module.weight, module.bias, module.out_features, module.in_features, streamed, compute_mode)
 
 
-def prepare_linear(module, payload):
+def prepare_linear(module, payload, compute_mode="bf16"):
+    validate_compute_mode(compute_mode)
     if type(module) is not nn.Linear:
         raise TypeError("frozen NVFP4 requires an exact nn.Linear")
     expected = 4 + module.out_features * module.in_features // 2 + module.out_features * module.in_features // _BLOCK
     if module.in_features % _BLOCK or payload.dtype != torch.uint8 or payload.ndim != 1 or payload.numel() != expected:
         raise ValueError("frozen NVFP4 payload does not match Linear dimensions")
+    if uses_native_payload(compute_mode) and (module.out_features % 128 or module.in_features % 128):
+        raise ValueError(f"frozen NVFP4 compute_mode={compute_mode!r} requires out_features and in_features divisible by 128")
     module.weight = nn.Parameter(payload, requires_grad=False)
+    module._h3_frozen_nvfp4 = True
+    module._h3_frozen_nvfp4_compute = compute_mode
     module.forward = types.MethodType(_forward, module)
     return module
 
@@ -134,8 +214,10 @@ def validate_calibrated_file(path, enabled, base_weights):
 class FrozenNvfp4Quantizer:
     """Quantize selected model Linear weights as safetensors are streamed."""
 
-    def __init__(self, model, calibrated_file=None):
+    def __init__(self, model, calibrated_file=None, compute_mode="bf16"):
         self.calibrated_file = calibrated_file
+        self.compute_mode = validate_compute_mode(compute_mode)
+        self._native_layout = uses_native_payload(self.compute_mode)
         suffixes = PROJECTIONS
         self.modules = {}
         for name, module in model.named_modules():
@@ -144,6 +226,8 @@ class FrozenNvfp4Quantizer:
                 continue
             if type(module) is not nn.Linear or module.in_features % _BLOCK:
                 raise ValueError(f"unsupported frozen NVFP4 target: {name}")
+            if self._native_layout and (module.out_features % 128 or module.in_features % 128):
+                raise ValueError(f"frozen NVFP4 compute_mode={self.compute_mode!r} requires 128-aligned dims for {name}")
             self.modules[name + ".weight"] = module
         expected = {f"blocks.{i}.{suffix}.weight" for i in range(len(model.blocks)) for suffix in suffixes}
         if not expected or self.modules.keys() != expected:
@@ -212,7 +296,12 @@ class FrozenNvfp4Quantizer:
                         target = calc_device if move_to_device and calc_device is not None else torch.device("cpu")
                         if placement_fn is not None:
                             target = placement_fn(key, target)
-                        state[key] = calibrated.get_tensor(key).to(target)
+                        tensor = calibrated.get_tensor(key)
+                        if self._native_layout:
+                            mod = self.modules[key]
+                            src = tensor.to(calc_device) if calc_device is not None else tensor
+                            tensor = convert_comfy_payload_to_native(src, mod.out_features, mod.in_features)
+                        state[key] = tensor.to(target)
                         self.packed_keys.add(key)
                         continue
                     value = source.get_tensor(key)
@@ -227,7 +316,8 @@ class FrozenNvfp4Quantizer:
                             torch.float32,
                         ):
                             raise ValueError(f"invalid dense source for frozen NVFP4: {key}")
-                        value = pack_weight(value.to(calc_device) if calc_device is not None else value)
+                        src = value.to(calc_device) if calc_device is not None else value
+                        value = pack_weight_native(src) if self._native_layout else pack_weight(src)
                         self.packed_keys.add(key)
                     target = calc_device if move_to_device and calc_device is not None else original_device
                     if placement_fn is not None:
@@ -240,4 +330,4 @@ class FrozenNvfp4Quantizer:
 
     def prepare(self, state):
         for key in self.packed_keys:
-            prepare_linear(self.modules[key], torch.empty_like(state[key], device="meta"))
+            prepare_linear(self.modules[key], torch.empty_like(state[key], device="meta"), compute_mode=self.compute_mode)

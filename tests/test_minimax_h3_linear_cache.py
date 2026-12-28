@@ -225,29 +225,31 @@ def test_linear_cache_cli_validation() -> None:
     with pytest.raises(ValueError, match="fc1 only"):
         _validate_fft(_base_fft_args(h3_attention_mxfp8="forward_dx", h3_linear_cache_blocks=4, h3_linear_cache_mode="ffn_out"))
 
-    # LoRA trainer rejects linear cache cleanly
+    # LoRA trainer accepts linear cache for BF16 and --h3_frozen_nvfp4 bases, and rejects FP8/fused-BF16 LoRA
     lora_parser = minimax_h3_setup_parser(setup_parser_common())
-    lora_args = lora_parser.parse_args(
-        [
-            "--dit",
-            "dummy.safetensors",
-            "--dataset_config",
-            "dummy.toml",
-            "--output_dir",
-            "out",
-            "--mixed_precision",
-            "bf16",
-            "--sdpa",
-            "--gradient_checkpointing",
-            "--network_module",
-            "networks.lora_minimax_h3",
-            "--h3_linear_cache_blocks",
-            "4",
-        ]
-    )
+    base_lora_argv = [
+        "--dit",
+        "dummy.safetensors",
+        "--dataset_config",
+        "dummy.toml",
+        "--output_dir",
+        "out",
+        "--mixed_precision",
+        "bf16",
+        "--sdpa",
+        "--gradient_checkpointing",
+        "--network_module",
+        "networks.lora_minimax_h3",
+        "--h3_linear_cache_blocks",
+        "4",
+    ]
     lora_trainer = MiniMaxH3NetworkTrainer()
-    with pytest.raises(ValueError, match="full fine-tuning only"):
-        lora_trainer.handle_model_specific_args(lora_args)
+    lora_trainer.handle_model_specific_args(lora_parser.parse_args(base_lora_argv))
+    lora_trainer.handle_model_specific_args(lora_parser.parse_args(base_lora_argv + ["--h3_frozen_nvfp4"]))
+    with pytest.raises(ValueError, match="BF16 or --h3_frozen_nvfp4"):
+        lora_trainer.handle_model_specific_args(lora_parser.parse_args(base_lora_argv + ["--fp8_base"]))
+    with pytest.raises(ValueError, match="--h3_lora_fused_bf16"):
+        lora_trainer.handle_model_specific_args(lora_parser.parse_args(base_lora_argv + ["--h3_lora_fused_bf16"]))
 
     # Direct offloader guard
     with pytest.raises(ValueError, match="non-negative"):

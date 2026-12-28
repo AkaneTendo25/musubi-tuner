@@ -113,6 +113,10 @@ def test_every_new_h3_training_control_emits_its_flag(tmp_path: Path) -> None:
         "h3_swiglu_chunk_rows": 1024,
         "h3_checkpoint_keep": "attention",
         "h3_attention_cache_blocks": 12,
+        "h3_linear_cache_blocks": 24,
+        "h3_linear_cache_mode": "all",
+        "h3_linear_cache_max_ram_gib": 4.5,
+        "h3_frozen_nvfp4_compute": "mxfp8",
         "h3_miowtion_backend": "auto",
         "h3_block_sparse_kv_fraction": 0.5,
         "h3_block_sparse_threshold": 0.8,
@@ -356,7 +360,7 @@ h3_cfg_consistency_weight h3_checkpoint_keep h3_compile_attention h3_convrot_int
 h3_convrot_int8_fused_bf16_dequant h3_convrot_int8_fwd h3_convrot_int8_lora_fused h3_dop_caption_mode
 h3_dop_class_prompt h3_dop_loss_weight h3_dop_probability h3_dop_sigma_min h3_dop_trigger h3_extension_audio_latents
 h3_extension_probability h3_extension_route h3_extension_video_frames h3_field_preservation_steps
-h3_field_preservation_weight h3_fp8_quantization_mode h3_fp8_scaled_mm h3_frame_sigma_jitter h3_frozen_nvfp4 h3_frozen_nvfp4_file
+h3_field_preservation_weight h3_fp8_quantization_mode h3_fp8_scaled_mm h3_frame_sigma_jitter h3_frozen_nvfp4 h3_frozen_nvfp4_compute h3_frozen_nvfp4_file
 h3_fuse_frozen_teachers h3_fused_elementwise h3_fused_trainable_adaln h3_fused_indexed_adaln h3_fused_qk_norm_rope h3_fused_swiglu
 h3_gradient_checkpointing_blocks h3_gradient_checkpointing_cpu_offload_pin_memory h3_gradient_checkpointing_swapped
 h3_guidance_audio_scale h3_guidance_cfg_zero h3_guidance_distillation_probability h3_guidance_distillation_scale
@@ -555,9 +559,6 @@ def test_training_routes():
         "h3_quartet2_backward",
         "h3_quartet2_bf16_tail",
         "h3_quartet2_mxfp8_tail",
-        "h3_linear_cache_blocks",
-        "h3_linear_cache_mode",
-        "h3_linear_cache_max_ram_gib",
     }
     validation = {
         "validation_dataset_config",
@@ -938,6 +939,54 @@ def test_adapter_attention_cache(tmp_path, settings):
 def test_attention_cache_schema_bounds(value):
     with pytest.raises(ValueError):
         ProjectConfig(training={"h3_attention_cache_blocks": value})
+
+
+@pytest.mark.parametrize(
+    ("settings", "error_field"),
+    [
+        ({"gradient_checkpointing": False}, "h3_linear_cache_blocks"),
+        ({"gradient_checkpointing_cpu_offload": True}, "h3_linear_cache_blocks"),
+        ({"h3_checkpoint_keep": "attention"}, "h3_linear_cache_blocks"),
+        ({"compile": True, "compile_fullgraph": True}, "h3_linear_cache_blocks"),
+        ({"h3_swiglu_chunk_rows": 64}, "h3_linear_cache_blocks"),
+        ({"fp8_base": True}, "h3_linear_cache_blocks"),
+        ({"int8_convrot_base": True}, "h3_linear_cache_blocks"),
+        ({"h3_convrot_int8": True}, "h3_linear_cache_blocks"),
+        ({"h3_lora_fused_bf16": True}, "h3_linear_cache_blocks"),
+        ({"extra_args": "--h3_linear_cache_blocks 51"}, "h3_linear_cache_blocks"),
+        ({"h3_linear_cache_blocks": 0, "h3_linear_cache_max_ram_gib": 1.0}, "h3_linear_cache_max_ram_gib"),
+    ],
+)
+def test_adapter_linear_cache(tmp_path, settings, error_field):
+    config = _config(tmp_path)
+    t = config.training
+    t.gradient_checkpointing = True
+    t.h3_frozen_nvfp4 = True
+    t.h3_linear_cache_blocks = 50
+    t.h3_linear_cache_mode = "all"
+    t.h3_linear_cache_max_ram_gib = 8.0
+    assert "training.h3_linear_cache_blocks" not in validate_training_config(config)["field_errors"]
+    assert "training.h3_linear_cache_max_ram_gib" not in validate_training_config(config)["field_errors"]
+    for name, value in settings.items():
+        setattr(t, name, value)
+    assert f"training.{error_field}" in validate_training_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("h3_linear_cache_blocks", -1),
+        ("h3_linear_cache_blocks", 51),
+        ("h3_linear_cache_mode", "invalid"),
+        ("h3_linear_cache_max_ram_gib", -1.0),
+        ("h3_linear_cache_max_ram_gib", float("inf")),
+        ("h3_linear_cache_max_ram_gib", float("nan")),
+        ("h3_frozen_nvfp4_compute", "invalid"),
+    ],
+)
+def test_nvfp4_compute_and_linear_cache_schema_bounds(field, value):
+    with pytest.raises(ValueError):
+        ProjectConfig(training={field: value})
 
 
 @pytest.mark.parametrize(
