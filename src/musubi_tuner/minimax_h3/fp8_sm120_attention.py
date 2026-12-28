@@ -1,0 +1,1203 @@
+"""Self-contained SM120 (Blackwell GB202) FP8 E4M3 attention with FP16-accumulated MMA.
+
+Exploits RTX 5090 (sm_120) hardware throughput:
+  - FP8xFP8 -> FP16-acc tensor cores (`mma.sync.aligned.m16n8k32`): 838 TFLOPS (4x BF16 FP32-acc).
+  - TMA bulk tensor loads (`tl.make_tensor_descriptor`) and hardware BF16 TMA atomic reductions
+    (`dq_desc.atomic_add`, `cp.reduce.async.bulk.tensor.add.bf16`) for fused 5-GEMM backward.
+  - Direct `[B, S, H, D]` layout ingestion and output (eliminates `.transpose(1, 2).contiguous()`).
+  - Mathematically overflow-proof FP16-acc scaling:
+      * Q/K quantized per 128-token block with `FP8_MAX=16.0` (128 * 16 * 16 = 32768 < 65504),
+        with per-head K-mean smoothing (`K - mean(K)`).
+      * V quantized per head with `FP8_MAX=16.0` (keeps `vs_head` outside inner loops).
+      * Forward `P_SCALE=24.0` (`128 * 24 * 16 = 49152 < 65504`).
+      * Backward `P_SCALE=120.0`, `dO_MAX=8.0` (`64 * 120 * 8 = 61440 < 65504`) and dynamic
+        per-tile `dS` scaling (`FP8_MAX=16.0`).
+  - Optional fused orthogonal Walsh-Hadamard `H_128` rotation (`H @ H^T = I`) in quantization
+    and output epilogues for channel-outlier immunity.
+  - Full `torch.compile` compatibility via `@torch.library.custom_op` (integer views for saved
+    auxiliary buffers so AOTAutograd differentiates only `output`), plus native `AttentionCache`
+    integration reusing bit-identical 128-block Q/K/V quantization across forward and backward.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+from torch import Tensor
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except ImportError:  # pragma: no cover - runtime dependent
+    triton = None
+    tl = None
+    HAS_TRITON = False
+
+VALID_ATTENTION_KERNELS = ("default", "sm120_fp8", "sm120_fp8_hadamard")
+
+_HEAD_DIM = 128
+_FWD_P_SCALE = 24.0
+_BWD_P_SCALE = 120.0  # Safe against FP16-acc overflow (64 * 120 * 8 = 61440 < 65504) and E4M3 underflow up to S <= ~60k
+_BWD_DO_MAX = 8.0
+_QK_FP8_MAX = 16.0
+_V_FP8_MAX = 16.0
+_DS_FP8_MAX = 16.0
+
+_HADAMARD_CACHE: dict[tuple[int, torch.dtype], Tensor] = {}
+
+
+def _triton_cuda_allocator(size: int, alignment: int, stream: int | None) -> Tensor:
+    return torch.empty(size, device="cuda", dtype=torch.int8)
+
+
+def _ensure_triton_allocator() -> None:
+    if not HAS_TRITON or triton is None:
+        return
+    # Triton stores its TMA runtime allocator in a ContextVar, so autograd
+    # worker threads start with _NULL_ALLOCATOR even if the main thread set one.
+    alloc_mod = getattr(getattr(triton, "runtime", None), "_allocation", None)
+    if alloc_mod is not None:
+        alloc_var = getattr(alloc_mod, "_allocator", None)
+        null_alloc = getattr(alloc_mod, "_NULL_ALLOCATOR", None)
+        if alloc_var is not None and null_alloc is not None and alloc_var.get() is not null_alloc:
+            return
+    set_alloc = getattr(triton, "set_allocator", None)
+    if callable(set_alloc):
+        set_alloc(_triton_cuda_allocator)
+
+
+def _has_tma_descriptor_api() -> bool:
+    if not HAS_TRITON or tl is None:
+        return False
+    return callable(getattr(tl, "make_tensor_descriptor", None))
+
+
+def sm120_fp8_attention_available(device: torch.device | str | None = None) -> tuple[bool, str]:
+    """Return ``(available, reason)`` for the SM120 FP8 attention kernel."""
+    if not HAS_TRITON:
+        return False, "Triton is not installed"
+    if not _has_tma_descriptor_api():
+        return False, "Triton version lacks tl.make_tensor_descriptor (TMA)"
+    if not torch.cuda.is_available():
+        return False, "CUDA is not available"
+    target = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
+    if target.type != "cuda":
+        return False, f"expected CUDA device, got {target.type}"
+    major, minor = torch.cuda.get_device_capability(target)
+    if major < 12:
+        return False, f"requires SM120+ (Blackwell), got sm_{major}{minor}"
+    return True, "ok"
+
+
+def _get_hadamard_matrix(device: torch.device, dtype: torch.dtype = torch.bfloat16) -> Tensor:
+    key = (device.index if device.index is not None else torch.cuda.current_device(), dtype)
+    cached = _HADAMARD_CACHE.get(key)
+    if cached is not None and cached.device == device:
+        return cached
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    while h.shape[0] < _HEAD_DIM:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h = (h / math.sqrt(_HEAD_DIM)).to(device=device, dtype=dtype).contiguous()
+    _HADAMARD_CACHE[key] = h
+    return h
+
+
+def _validate_inputs(query: Tensor, key: Tensor, value: Tensor) -> None:
+    if not HAS_TRITON:
+        raise RuntimeError("H3 SM120 FP8 attention requires Triton")
+    if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
+        raise ValueError(
+            "H3 SM120 FP8 attention expects 4D [B, S, H, D] tensors; "
+            f"got Q={tuple(query.shape)}, K={tuple(key.shape)}, V={tuple(value.shape)}"
+        )
+    if query.shape != key.shape or query.shape != value.shape:
+        raise ValueError(
+            f"H3 SM120 FP8 attention requires matching Q/K/V shapes; got Q={tuple(query.shape)}, K={tuple(key.shape)}, V={tuple(value.shape)}"
+        )
+    if query.shape[-1] != _HEAD_DIM:
+        raise ValueError(f"H3 SM120 FP8 attention requires head_dim={_HEAD_DIM}, got {query.shape[-1]}")
+    if query.device.type != "cuda" or key.device != query.device or value.device != query.device:
+        raise ValueError("H3 SM120 FP8 attention requires Q, K, and V on the same CUDA device")
+    if query.dtype not in (torch.bfloat16, torch.float16) or key.dtype != query.dtype or value.dtype != query.dtype:
+        raise ValueError(
+            f"H3 SM120 FP8 attention requires matching BF16 or FP16 Q/K/V, got {query.dtype}/{key.dtype}/{value.dtype}"
+        )
+    ok, reason = sm120_fp8_attention_available(query.device)
+    if not ok:
+        raise RuntimeError(f"H3 SM120 FP8 attention unavailable: {reason}")
+
+
+def _ensure_last_dim_contiguous(tensor: Tensor) -> Tensor:
+    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _k_mean_bshd_stage1_kernel(
+        k_ptr,
+        part_ptr,
+        seq_len,
+        num_heads,
+        stride_b,
+        stride_s,
+        stride_h,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // num_heads
+        h = pid_bh % num_heads
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        mask_m = offs_m < seq_len
+        base = b * stride_b + h * stride_h
+        k = tl.load(
+            k_ptr + base + offs_m[:, None] * stride_s + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(part_ptr + (pid_bh * tl.num_programs(0) + pid_m) * D + offs_d, tl.sum(k, axis=0))
+
+    @triton.jit
+    def _k_mean_stage2_kernel(
+        part_ptr,
+        mean_ptr,
+        seq_len,
+        n_parts,
+        D: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        offs_p = tl.arange(0, BLOCK_P)
+        offs_d = tl.arange(0, D)
+        mask_p = offs_p < n_parts
+        part = tl.load(
+            part_ptr + (pid_bh * n_parts + offs_p[:, None]) * D + offs_d[None, :],
+            mask=mask_p[:, None],
+            other=0.0,
+        )
+        tl.store(mean_ptr + pid_bh * D + offs_d, tl.sum(part, axis=0) / seq_len)
+
+    @triton.jit
+    def _quant_bshd_to_fp8_pad_kernel(
+        x_ptr,
+        q_ptr,
+        qt_ptr,
+        s_ptr,
+        h_ptr,
+        seq_len,
+        m_pad,
+        num_heads,
+        stride_b,
+        stride_s,
+        stride_h,
+        stride_bh_out,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        FP8_MAX: tl.constexpr,
+        SMOOTH_MEAN: tl.constexpr,
+        mean_ptr,
+        USE_HADAMARD: tl.constexpr,
+        WRITE_NORMAL: tl.constexpr,
+        WRITE_TRANS: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // num_heads
+        h = pid_bh % num_heads
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        mask_m = offs_m < seq_len
+        base_in = b * stride_b + h * stride_h
+        x = tl.load(
+            x_ptr + base_in + offs_m[:, None] * stride_s + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        if SMOOTH_MEAN:
+            mu = tl.load(mean_ptr + pid_bh * D + offs_d)
+            x = tl.where(mask_m[:, None], x - mu[None, :], 0.0)
+        if USE_HADAMARD:
+            h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
+            x = tl.dot(x.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
+        amax = tl.maximum(tl.max(tl.abs(x)), 1e-8)
+        scale = amax / FP8_MAX
+        q = (x * (FP8_MAX / amax)).to(tl.float8e4nv)
+        if WRITE_NORMAL:
+            tl.store(q_ptr + pid_bh * stride_bh_out + offs_m[:, None] * D + offs_d[None, :], q)
+        if WRITE_TRANS:
+            tl.store(qt_ptr + pid_bh * stride_bh_out + offs_d[:, None] * m_pad + offs_m[None, :], tl.trans(q))
+        tl.store(s_ptr + pid_bh * tl.num_programs(0) + pid_m, scale)
+
+    @triton.jit
+    def _head_amax_bshd_stage1_kernel(
+        x_ptr,
+        part_ptr,
+        h_ptr,
+        seq_len,
+        num_heads,
+        stride_b,
+        stride_s,
+        stride_h,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        USE_HADAMARD: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // num_heads
+        h = pid_bh % num_heads
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        mask_m = offs_m < seq_len
+        base = b * stride_b + h * stride_h
+        x = tl.load(
+            x_ptr + base + offs_m[:, None] * stride_s + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        if USE_HADAMARD:
+            h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
+            xf = tl.dot(x.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
+        else:
+            xf = x.to(tl.float32)
+        tl.store(part_ptr + pid_bh * tl.num_programs(0) + pid_m, tl.max(tl.abs(xf)))
+
+    @triton.jit
+    def _head_amax_stage2_kernel(
+        part_ptr,
+        scale_ptr,
+        n_parts,
+        FP8_MAX: tl.constexpr,
+        BLOCK_P: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)
+        offs_p = tl.arange(0, BLOCK_P)
+        part = tl.load(part_ptr + pid_bh * n_parts + offs_p, mask=offs_p < n_parts, other=0.0)
+        amax = tl.maximum(tl.max(part, axis=0), 1e-8)
+        tl.store(scale_ptr + pid_bh, amax / FP8_MAX)
+
+    @triton.jit
+    def _quant_bshd_head_pad_kernel(
+        x_ptr,
+        q_ptr,
+        qt_ptr,
+        scale_ptr,
+        h_ptr,
+        seq_len,
+        m_pad,
+        num_heads,
+        stride_b,
+        stride_s,
+        stride_h,
+        stride_bh_out,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        USE_HADAMARD: tl.constexpr,
+        WRITE_NORMAL: tl.constexpr,
+        WRITE_TRANS: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // num_heads
+        h = pid_bh % num_heads
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        mask_m = offs_m < seq_len
+        base = b * stride_b + h * stride_h
+        x = tl.load(
+            x_ptr + base + offs_m[:, None] * stride_s + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        if USE_HADAMARD:
+            h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
+            xf = tl.dot(x.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
+        else:
+            xf = x.to(tl.float32)
+        inv_scale = 1.0 / tl.load(scale_ptr + pid_bh)
+        q = (xf * inv_scale).to(tl.float8e4nv)
+        if WRITE_NORMAL:
+            tl.store(q_ptr + pid_bh * stride_bh_out + offs_m[:, None] * D + offs_d[None, :], q)
+        if WRITE_TRANS:
+            tl.store(qt_ptr + pid_bh * stride_bh_out + offs_d[:, None] * m_pad + offs_m[None, :], tl.trans(q))
+
+    @triton.jit
+    def _fwd_fp8_bshd_kernel(
+        q_ptr,
+        k_ptr,
+        vt_ptr,
+        qs_ptr,
+        ks_ptr,
+        vs_head_ptr,
+        h_ptr,
+        out_bshd_ptr,
+        lse_ptr,
+        seq_len,
+        m_pad,
+        num_heads,
+        stride_bh_pad,
+        out_sb,
+        out_ss,
+        out_sh,
+        n_blocks_m,
+        n_blocks_n,
+        sm_scale_log2: tl.constexpr,
+        P_SCALE: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SAVE_LSE: tl.constexpr,
+        UNROT_H: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // num_heads
+        h = pid_bh % num_heads
+        base_pad = pid_bh * stride_bh_pad
+        start_m = pid_m * BLOCK_M
+
+        q_desc = tl.make_tensor_descriptor(q_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_M, D])
+        k_desc = tl.make_tensor_descriptor(k_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_N, D])
+        v_desc = tl.make_tensor_descriptor(vt_ptr + base_pad, shape=[D, m_pad], strides=[m_pad, 1], block_shape=[D, BLOCK_N])
+
+        q = q_desc.load([start_m, 0])
+        qs_sm = tl.load(qs_ptr + pid_bh * n_blocks_m + pid_m) * sm_scale_log2
+        vs_head = tl.load(vs_head_ptr + pid_bh)
+        m_i = tl.full((BLOCK_M,), -float("inf"), tl.float32)
+        l_i = tl.zeros((BLOCK_M,), tl.float32)
+        acc = tl.zeros((BLOCK_M, D), tl.float32)
+
+        for blk_n in tl.range(0, n_blocks_n - 1):
+            start_n = blk_n * BLOCK_N
+            k = k_desc.load([start_n, 0])
+            ks = tl.load(ks_ptr + pid_bh * n_blocks_n + blk_n)
+            qk = tl.dot(q, tl.trans(k), out_dtype=tl.float16).to(tl.float32) * (qs_sm * ks)
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            p = tl.exp2(qk - m_ij[:, None])
+            alpha = tl.exp2(m_i - m_ij)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            p_fp8 = (p * P_SCALE).to(tl.float8e4nv)
+            vt = v_desc.load([0, start_n])
+            acc = acc * alpha[:, None] + tl.dot(p_fp8, tl.trans(vt), out_dtype=tl.float16).to(tl.float32)
+            m_i = m_ij
+
+        last_n = n_blocks_n - 1
+        start_n = last_n * BLOCK_N
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        k = k_desc.load([start_n, 0])
+        ks = tl.load(ks_ptr + pid_bh * n_blocks_n + last_n)
+        qk = tl.dot(q, tl.trans(k), out_dtype=tl.float16).to(tl.float32) * (qs_sm * ks)
+        qk = tl.where(offs_n[None, :] < seq_len, qk, -float("inf"))
+        m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+        p = tl.exp2(qk - m_ij[:, None])
+        alpha = tl.exp2(m_i - m_ij)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        p_fp8 = (p * P_SCALE).to(tl.float8e4nv)
+        vt = v_desc.load([0, start_n])
+        acc = acc * alpha[:, None] + tl.dot(p_fp8, tl.trans(vt), out_dtype=tl.float16).to(tl.float32)
+        m_i = m_ij
+
+        out_f = acc * (vs_head * (1.0 / P_SCALE)) / l_i[:, None]
+        offs_m = start_m + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        if UNROT_H:
+            h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
+            out_f = tl.dot(out_f.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
+        mask_m = offs_m < seq_len
+        tl.store(
+            out_bshd_ptr + b * out_sb + h * out_sh + offs_m[:, None] * out_ss + offs_d[None, :],
+            out_f.to(out_bshd_ptr.dtype.element_ty),
+            mask=mask_m[:, None],
+        )
+        if SAVE_LSE:
+            lse = (m_i + tl.log2(l_i)) * 0.6931471805599453
+            tl.store(lse_ptr + pid_bh * m_pad + offs_m, tl.where(mask_m, lse, 1.0e10))
+
+    @triton.jit
+    def _bwd_delta_bshd_kernel(
+        o_bshd_ptr,
+        do_bshd_ptr,
+        delta_ptr,
+        seq_len,
+        m_pad,
+        num_heads,
+        o_sb,
+        o_ss,
+        o_sh,
+        do_sb,
+        do_ss,
+        do_sh,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // num_heads
+        h = pid_bh % num_heads
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        mask_m = offs_m < seq_len
+        o = tl.load(
+            o_bshd_ptr + b * o_sb + h * o_sh + offs_m[:, None] * o_ss + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        do = tl.load(
+            do_bshd_ptr + b * do_sb + h * do_sh + offs_m[:, None] * do_ss + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(delta_ptr + pid_bh * m_pad + offs_m, tl.where(mask_m, tl.sum(o * do, axis=1), 0.0))
+
+    @triton.jit
+    def _unpad_bhmd_to_bshd_kernel(
+        src_ptr,
+        dst_bshd_ptr,
+        h_ptr,
+        seq_len,
+        m_pad,
+        num_heads,
+        stride_bh_in,
+        dst_sb,
+        dst_ss,
+        dst_sh,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        UNROT_H: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // num_heads
+        h = pid_bh % num_heads
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+        mask_m = offs_m < seq_len
+        x = tl.load(
+            src_ptr + pid_bh * stride_bh_in + offs_m[:, None] * D + offs_d[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        if UNROT_H:
+            h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
+            x = tl.dot(x.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
+        tl.store(
+            dst_bshd_ptr + b * dst_sb + h * dst_sh + offs_m[:, None] * dst_ss + offs_d[None, :],
+            x.to(dst_bshd_ptr.dtype.element_ty),
+            mask=mask_m[:, None],
+        )
+
+    @triton.jit
+    def _bwd_fp8_fused_tma_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        do_ptr,
+        qt_ptr,
+        kt_ptr,
+        dot_ptr,
+        qs_ptr,
+        ks_ptr,
+        vs_head_ptr,
+        dos_ptr,
+        lse_ptr,
+        delta_ptr,
+        h_ptr,
+        dq_acc_ptr,
+        dk_bshd_ptr,
+        dv_bshd_ptr,
+        seq_len,
+        m_pad,
+        num_heads,
+        stride_bh_pad,
+        out_sb,
+        out_ss,
+        out_sh,
+        n_blocks_m,
+        n_blocks_n,
+        sm_scale: tl.constexpr,
+        sm_scale_log2: tl.constexpr,
+        P_SCALE: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SCALE_DIV_M: tl.constexpr,
+        SCALE_DIV_N: tl.constexpr,
+        UNROT_H: tl.constexpr,
+    ):
+        pid_n = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        b = pid_bh // num_heads
+        h = pid_bh % num_heads
+        base_pad = pid_bh * stride_bh_pad
+        start_n = pid_n * BLOCK_N
+        offs_d = tl.arange(0, D)
+
+        q_desc = tl.make_tensor_descriptor(q_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_M, D])
+        do_desc = tl.make_tensor_descriptor(do_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_M, D])
+        k_desc = tl.make_tensor_descriptor(k_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_N, D])
+        v_desc = tl.make_tensor_descriptor(v_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_N, D])
+        qt_desc = tl.make_tensor_descriptor(qt_ptr + base_pad, shape=[D, m_pad], strides=[m_pad, 1], block_shape=[D, BLOCK_M])
+        kt_desc = tl.make_tensor_descriptor(kt_ptr + base_pad, shape=[D, m_pad], strides=[m_pad, 1], block_shape=[D, BLOCK_N])
+        dot_desc = tl.make_tensor_descriptor(dot_ptr + base_pad, shape=[D, m_pad], strides=[m_pad, 1], block_shape=[D, BLOCK_M])
+        dq_desc = tl.make_tensor_descriptor(dq_acc_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_M, D])
+
+        k = k_desc.load([start_n, 0])
+        v = v_desc.load([start_n, 0])
+        kt = kt_desc.load([0, start_n])
+        n_ks = n_blocks_n // SCALE_DIV_N
+        n_qs = n_blocks_m // SCALE_DIV_M
+        ks = tl.load(ks_ptr + pid_bh * n_ks + (pid_n // SCALE_DIV_N))
+        vs = tl.load(vs_head_ptr + pid_bh)
+        ks_sm = ks * sm_scale_log2
+        inv_p_scale = 1.0 / P_SCALE
+
+        dk = tl.zeros((BLOCK_N, D), tl.float32)
+        dv = tl.zeros((BLOCK_N, D), tl.float32)
+        offs_m0 = tl.arange(0, BLOCK_M)
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        is_tail_n = (start_n + BLOCK_N) > seq_len
+        mask_n = offs_n < seq_len
+
+        for step in tl.range(0, n_blocks_m):
+            blk_m = (pid_n + step) % n_blocks_m
+            start_m = blk_m * BLOCK_M
+            qm = start_m + offs_m0
+
+            q = q_desc.load([start_m, 0])
+            do = do_desc.load([start_m, 0])
+            qs = tl.load(qs_ptr + pid_bh * n_qs + (blk_m // SCALE_DIV_M))
+            dos = tl.load(dos_ptr + pid_bh * n_blocks_m + blk_m)
+            lse = tl.load(lse_ptr + pid_bh * m_pad + qm) * 1.4426950408889634
+            delta = tl.load(delta_ptr + pid_bh * m_pad + qm)
+
+            qk_t = tl.dot(k, tl.trans(q), out_dtype=tl.float16).to(tl.float32) * (qs * ks_sm)
+            dp_t = tl.dot(v, tl.trans(do), out_dtype=tl.float16).to(tl.float32) * (dos * vs)
+            p_t = tl.exp2(qk_t - lse[None, :])
+            if is_tail_n:
+                p_t = tl.where(mask_n[:, None], p_t, 0.0)
+
+            p_t_fp8 = (p_t * P_SCALE).to(tl.float8e4nv)
+            ds_t = p_t * (dp_t - delta[None, :]) * sm_scale
+            ds_max = tl.maximum(tl.max(tl.abs(ds_t)), 1e-12)
+            ds_t_fp8 = (ds_t * (16.0 / ds_max)).to(tl.float8e4nv)
+
+            dot = dot_desc.load([0, start_m])
+            qt = qt_desc.load([0, start_m])
+            dv += tl.dot(p_t_fp8, tl.trans(dot), out_dtype=tl.float16).to(tl.float32) * (dos * inv_p_scale)
+            dk += tl.dot(ds_t_fp8, tl.trans(qt), out_dtype=tl.float16).to(tl.float32) * (qs * (ds_max * (1.0 / 16.0)))
+            dq_part = tl.dot(tl.trans(ds_t_fp8), tl.trans(kt), out_dtype=tl.float16).to(tl.float32) * (ks * (ds_max * (1.0 / 16.0)))
+            dq_desc.atomic_add([start_m, 0], dq_part.to(tl.bfloat16))
+
+        if UNROT_H:
+            h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
+            dk = tl.dot(dk.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
+            dv = tl.dot(dv.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
+        base_out = b * out_sb + h * out_sh
+        tl.store(
+            dk_bshd_ptr + base_out + offs_n[:, None] * out_ss + offs_d[None, :],
+            dk.to(dk_bshd_ptr.dtype.element_ty),
+            mask=mask_n[:, None],
+        )
+        tl.store(
+            dv_bshd_ptr + base_out + offs_n[:, None] * out_ss + offs_d[None, :],
+            dv.to(dv_bshd_ptr.dtype.element_ty),
+            mask=mask_n[:, None],
+        )
+
+
+def _fast_k_mean_bshd(k_bshd: Tensor) -> Tensor:
+    batch, seq_len, num_heads, head_dim = k_bshd.shape
+    bh = batch * num_heads
+    block_m = 256
+    n_parts = (seq_len + block_m - 1) // block_m
+    part = torch.empty((bh, n_parts, head_dim), device=k_bshd.device, dtype=torch.float32)
+    mean = torch.empty((bh, head_dim), device=k_bshd.device, dtype=torch.float32)
+    _k_mean_bshd_stage1_kernel[(n_parts, bh)](
+        k_bshd,
+        part,
+        seq_len,
+        num_heads,
+        k_bshd.stride(0),
+        k_bshd.stride(1),
+        k_bshd.stride(2),
+        D=head_dim,
+        BLOCK_M=block_m,
+        num_warps=4,
+    )
+    _k_mean_stage2_kernel[(bh,)](
+        part,
+        mean,
+        seq_len,
+        n_parts,
+        D=head_dim,
+        BLOCK_P=triton.next_power_of_2(n_parts),
+        num_warps=4,
+    )
+    return mean
+
+
+def _quant_bshd_fp8_pad(
+    x_bshd: Tensor,
+    block_m: int,
+    fp8_max: float,
+    *,
+    smooth_mean: Tensor | None = None,
+    hadamard: Tensor | None = None,
+    write_normal: bool = True,
+    write_trans: bool = False,
+) -> tuple[Tensor | None, Tensor | None, Tensor, int]:
+    batch, seq_len, num_heads, head_dim = x_bshd.shape
+    bh = batch * num_heads
+    m_pad = ((seq_len + 127) // 128) * 128
+    nb = m_pad // block_m
+    dummy = torch.empty(1, device=x_bshd.device, dtype=torch.float8_e4m3fn)
+    q = torch.empty((batch, num_heads, m_pad, head_dim), device=x_bshd.device, dtype=torch.float8_e4m3fn) if write_normal else dummy
+    qt = torch.empty((batch, num_heads, head_dim, m_pad), device=x_bshd.device, dtype=torch.float8_e4m3fn) if write_trans else dummy
+    scales = torch.empty((batch, num_heads, nb), device=x_bshd.device, dtype=torch.float32)
+    _quant_bshd_to_fp8_pad_kernel[(nb, bh)](
+        x_bshd,
+        q,
+        qt,
+        scales,
+        hadamard if hadamard is not None else x_bshd,
+        seq_len,
+        m_pad,
+        num_heads,
+        x_bshd.stride(0),
+        x_bshd.stride(1),
+        x_bshd.stride(2),
+        m_pad * head_dim,
+        D=head_dim,
+        BLOCK_M=block_m,
+        FP8_MAX=fp8_max,
+        SMOOTH_MEAN=smooth_mean is not None,
+        mean_ptr=smooth_mean if smooth_mean is not None else scales,
+        USE_HADAMARD=hadamard is not None,
+        WRITE_NORMAL=write_normal,
+        WRITE_TRANS=write_trans,
+        num_warps=4,
+    )
+    return (q if write_normal else None), (qt if write_trans else None), scales, m_pad
+
+
+def _quant_bshd_head_pad(
+    x_bshd: Tensor,
+    fp8_max: float,
+    *,
+    hadamard: Tensor | None = None,
+    write_normal: bool = True,
+    write_trans: bool = True,
+) -> tuple[Tensor | None, Tensor | None, Tensor, int]:
+    batch, seq_len, num_heads, head_dim = x_bshd.shape
+    bh = batch * num_heads
+    m_pad = ((seq_len + 127) // 128) * 128
+    block_red = 128 if hadamard is not None else 256
+    n_parts = (seq_len + block_red - 1) // block_red
+    part = torch.empty((bh, n_parts), device=x_bshd.device, dtype=torch.float32)
+    scales = torch.empty((batch, num_heads), device=x_bshd.device, dtype=torch.float32)
+    h_arg = hadamard if hadamard is not None else x_bshd
+    _head_amax_bshd_stage1_kernel[(n_parts, bh)](
+        x_bshd,
+        part,
+        h_arg,
+        seq_len,
+        num_heads,
+        x_bshd.stride(0),
+        x_bshd.stride(1),
+        x_bshd.stride(2),
+        D=head_dim,
+        BLOCK_M=block_red,
+        USE_HADAMARD=hadamard is not None,
+        num_warps=4,
+    )
+    _head_amax_stage2_kernel[(bh,)](
+        part,
+        scales,
+        n_parts,
+        FP8_MAX=fp8_max,
+        BLOCK_P=triton.next_power_of_2(n_parts),
+        num_warps=2,
+    )
+    dummy = torch.empty(1, device=x_bshd.device, dtype=torch.float8_e4m3fn)
+    q = torch.empty((batch, num_heads, m_pad, head_dim), device=x_bshd.device, dtype=torch.float8_e4m3fn) if write_normal else dummy
+    qt = torch.empty((batch, num_heads, head_dim, m_pad), device=x_bshd.device, dtype=torch.float8_e4m3fn) if write_trans else dummy
+    _quant_bshd_head_pad_kernel[(m_pad // 128, bh)](
+        x_bshd,
+        q,
+        qt,
+        scales,
+        h_arg,
+        seq_len,
+        m_pad,
+        num_heads,
+        x_bshd.stride(0),
+        x_bshd.stride(1),
+        x_bshd.stride(2),
+        m_pad * head_dim,
+        D=head_dim,
+        BLOCK_M=128,
+        USE_HADAMARD=hadamard is not None,
+        WRITE_NORMAL=write_normal,
+        WRITE_TRANS=write_trans,
+        num_warps=4,
+    )
+    return (q if write_normal else None), (qt if write_trans else None), scales, m_pad
+
+
+def _launch_fwd(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    *,
+    hadamard: bool,
+    save_lse: bool,
+    save_for_bwd: bool,
+) -> tuple[
+    Tensor,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+    Tensor | None,
+]:
+    _validate_inputs(query, key, value)
+    _ensure_triton_allocator()
+    batch, seq_len, num_heads, head_dim = query.shape
+    if seq_len == 0:
+        empty_out = query.new_empty(query.shape)
+        return empty_out, None, None, None, None, None, None, None, None, None
+
+    q_in = _ensure_last_dim_contiguous(query)
+    k_in = _ensure_last_dim_contiguous(key)
+    v_in = _ensure_last_dim_contiguous(value)
+    h_mat = _get_hadamard_matrix(q_in.device, torch.bfloat16) if hadamard else None
+    h_arg = h_mat if h_mat is not None else q_in
+
+    k_mean = _fast_k_mean_bshd(k_in)
+    q8, q8t, qs, m_pad = _quant_bshd_fp8_pad(
+        q_in,
+        128,
+        _QK_FP8_MAX,
+        hadamard=h_mat,
+        write_normal=True,
+        write_trans=save_for_bwd,
+    )
+    k8, k8t, ks, _ = _quant_bshd_fp8_pad(
+        k_in,
+        128,
+        _QK_FP8_MAX,
+        smooth_mean=k_mean,
+        hadamard=h_mat,
+        write_normal=True,
+        write_trans=save_for_bwd,
+    )
+    v8, v8t, vs, _ = _quant_bshd_head_pad(
+        v_in,
+        _V_FP8_MAX,
+        hadamard=h_mat,
+        write_normal=save_for_bwd,
+        write_trans=True,
+    )
+    assert q8 is not None and k8 is not None and v8t is not None
+
+    out = torch.empty((batch, seq_len, num_heads, head_dim), device=q_in.device, dtype=q_in.dtype)
+    lse = (
+        torch.empty((batch, num_heads, m_pad), device=q_in.device, dtype=torch.float32)
+        if (save_lse or save_for_bwd)
+        else torch.empty(1, device=q_in.device, dtype=torch.float32)
+    )
+    nb128 = m_pad // 128
+    sm_scale_log2 = (1.0 / math.sqrt(head_dim)) * 1.4426950408889634
+    _fwd_fp8_bshd_kernel[(nb128, batch * num_heads)](
+        q8,
+        k8,
+        v8t,
+        qs,
+        ks,
+        vs,
+        h_arg,
+        out,
+        lse,
+        seq_len,
+        m_pad,
+        num_heads,
+        m_pad * head_dim,
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        nb128,
+        nb128,
+        sm_scale_log2=sm_scale_log2,
+        P_SCALE=_FWD_P_SCALE,
+        D=head_dim,
+        BLOCK_M=128,
+        BLOCK_N=128,
+        SAVE_LSE=(save_lse or save_for_bwd),
+        UNROT_H=hadamard,
+        num_warps=8,
+        num_stages=3,
+    )
+    return out, q8, q8t, k8, k8t, v8, qs, ks, vs, (lse if (save_lse or save_for_bwd) else None)
+
+
+def _launch_bwd_prequant(
+    grad_output: Tensor,
+    out: Tensor,
+    q8: Tensor,
+    q8t: Tensor,
+    k8: Tensor,
+    k8t: Tensor,
+    v8: Tensor,
+    qs: Tensor,
+    ks: Tensor,
+    vs: Tensor,
+    lse: Tensor,
+    *,
+    hadamard: bool,
+) -> tuple[Tensor, Tensor, Tensor]:
+    _ensure_triton_allocator()
+    batch, seq_len, num_heads, head_dim = out.shape
+    if seq_len == 0:
+        return out.new_empty(out.shape), out.new_empty(out.shape), out.new_empty(out.shape)
+
+    do_in = _ensure_last_dim_contiguous(grad_output)
+    o_in = _ensure_last_dim_contiguous(out)
+    m_pad = q8.shape[2]
+    h_mat = _get_hadamard_matrix(do_in.device, torch.bfloat16) if hadamard else None
+    h_arg = h_mat if h_mat is not None else do_in
+
+    do8, do8t, dos, _ = _quant_bshd_fp8_pad(
+        do_in,
+        64,
+        _BWD_DO_MAX,
+        hadamard=h_mat,
+        write_normal=True,
+        write_trans=True,
+    )
+    assert do8 is not None and do8t is not None
+
+    delta = torch.empty((batch, num_heads, m_pad), device=do_in.device, dtype=torch.float32)
+    nb64 = m_pad // 64
+    _bwd_delta_bshd_kernel[(nb64, batch * num_heads)](
+        o_in,
+        do_in,
+        delta,
+        seq_len,
+        m_pad,
+        num_heads,
+        o_in.stride(0),
+        o_in.stride(1),
+        o_in.stride(2),
+        do_in.stride(0),
+        do_in.stride(1),
+        do_in.stride(2),
+        D=head_dim,
+        BLOCK_M=64,
+        num_warps=4,
+    )
+
+    dq_acc = torch.zeros((batch, num_heads, m_pad, head_dim), device=do_in.device, dtype=torch.bfloat16)
+    dk = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
+    dv = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    sm_scale_log2 = sm_scale * 1.4426950408889634
+
+    _bwd_fp8_fused_tma_kernel[(nb64, batch * num_heads)](
+        q8,
+        k8,
+        v8,
+        do8,
+        q8t,
+        k8t,
+        do8t,
+        qs,
+        ks,
+        vs,
+        dos,
+        lse,
+        delta,
+        h_arg,
+        dq_acc,
+        dk,
+        dv,
+        seq_len,
+        m_pad,
+        num_heads,
+        m_pad * head_dim,
+        dk.stride(0),
+        dk.stride(1),
+        dk.stride(2),
+        nb64,
+        nb64,
+        sm_scale=sm_scale,
+        sm_scale_log2=sm_scale_log2,
+        P_SCALE=_BWD_P_SCALE,
+        D=head_dim,
+        BLOCK_M=64,
+        BLOCK_N=64,
+        SCALE_DIV_M=2,
+        SCALE_DIV_N=2,
+        UNROT_H=hadamard,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    dq = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
+    _unpad_bhmd_to_bshd_kernel[(nb64, batch * num_heads)](
+        dq_acc,
+        dq,
+        h_arg,
+        seq_len,
+        m_pad,
+        num_heads,
+        m_pad * head_dim,
+        dq.stride(0),
+        dq.stride(1),
+        dq.stride(2),
+        D=head_dim,
+        BLOCK_M=64,
+        UNROT_H=hadamard,
+        num_warps=4,
+    )
+    return dq, dk, dv
+
+
+# ---------------------------------------------------------------------------
+# torch.library custom ops (zero graph breaks under torch.compile!)
+# Auxiliary saved tensors are exposed as integer views (uint8 / int32) so
+# AOTAutograd differentiates only `out` without allocating unused tangents.
+# ---------------------------------------------------------------------------
+
+
+@torch.library.custom_op("h3_fp8_attn::fwd_infer", mutates_args=())
+def _op_fwd_infer(query: Tensor, key: Tensor, value: Tensor, hadamard: bool) -> Tensor:
+    out, *_ = _launch_fwd(query, key, value, hadamard=hadamard, save_lse=False, save_for_bwd=False)
+    return out
+
+
+@_op_fwd_infer.register_fake
+def _op_fwd_infer_fake(query: Tensor, key: Tensor, value: Tensor, hadamard: bool) -> Tensor:
+    return query.new_empty(query.shape)
+
+
+@torch.library.custom_op("h3_fp8_attn::fwd_train", mutates_args=())
+def _op_fwd_train(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    hadamard: bool,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    out, q8, q8t, k8, k8t, v8, qs, ks, vs, lse = _launch_fwd(query, key, value, hadamard=hadamard, save_lse=True, save_for_bwd=True)
+    if query.shape[1] == 0:
+        empty_u8 = torch.empty((0,), device=query.device, dtype=torch.uint8)
+        empty_i32 = torch.empty((0,), device=query.device, dtype=torch.int32)
+        return out, empty_u8, empty_u8, empty_u8, empty_u8, empty_u8, empty_i32, empty_i32, empty_i32, empty_i32
+    assert (
+        q8 is not None
+        and q8t is not None
+        and k8 is not None
+        and k8t is not None
+        and v8 is not None
+        and qs is not None
+        and ks is not None
+        and vs is not None
+        and lse is not None
+    )
+    return (
+        out,
+        q8.view(torch.uint8),
+        q8t.view(torch.uint8),
+        k8.view(torch.uint8),
+        k8t.view(torch.uint8),
+        v8.view(torch.uint8),
+        qs.view(torch.int32),
+        ks.view(torch.int32),
+        vs.view(torch.int32),
+        lse.view(torch.int32),
+    )
+
+
+@_op_fwd_train.register_fake
+def _op_fwd_train_fake(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    hadamard: bool,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    batch, seq_len, num_heads, head_dim = query.shape
+    out = query.new_empty(query.shape)
+    if seq_len == 0:
+        empty_u8 = query.new_empty((0,), dtype=torch.uint8)
+        empty_i32 = query.new_empty((0,), dtype=torch.int32)
+        return out, empty_u8, empty_u8, empty_u8, empty_u8, empty_u8, empty_i32, empty_i32, empty_i32, empty_i32
+    m_pad = ((seq_len + 127) // 128) * 128
+    nb128 = m_pad // 128
+    q8 = query.new_empty((batch, num_heads, m_pad, head_dim), dtype=torch.uint8)
+    q8t = query.new_empty((batch, num_heads, head_dim, m_pad), dtype=torch.uint8)
+    k8 = query.new_empty((batch, num_heads, m_pad, head_dim), dtype=torch.uint8)
+    k8t = query.new_empty((batch, num_heads, head_dim, m_pad), dtype=torch.uint8)
+    v8 = query.new_empty((batch, num_heads, m_pad, head_dim), dtype=torch.uint8)
+    qs = query.new_empty((batch, num_heads, nb128), dtype=torch.int32)
+    ks = query.new_empty((batch, num_heads, nb128), dtype=torch.int32)
+    vs = query.new_empty((batch, num_heads), dtype=torch.int32)
+    lse = query.new_empty((batch, num_heads, m_pad), dtype=torch.int32)
+    return out, q8, q8t, k8, k8t, v8, qs, ks, vs, lse
+
+
+@torch.library.custom_op("h3_fp8_attn::bwd_prequant", mutates_args=())
+def _op_bwd_prequant(
+    grad_output: Tensor,
+    out: Tensor,
+    q8_u8: Tensor,
+    q8t_u8: Tensor,
+    k8_u8: Tensor,
+    k8t_u8: Tensor,
+    v8_u8: Tensor,
+    qs_i32: Tensor,
+    ks_i32: Tensor,
+    vs_i32: Tensor,
+    lse_i32: Tensor,
+    hadamard: bool,
+) -> tuple[Tensor, Tensor, Tensor]:
+    return _launch_bwd_prequant(
+        grad_output,
+        out,
+        q8_u8.view(torch.float8_e4m3fn),
+        q8t_u8.view(torch.float8_e4m3fn),
+        k8_u8.view(torch.float8_e4m3fn),
+        k8t_u8.view(torch.float8_e4m3fn),
+        v8_u8.view(torch.float8_e4m3fn),
+        qs_i32.view(torch.float32),
+        ks_i32.view(torch.float32),
+        vs_i32.view(torch.float32),
+        lse_i32.view(torch.float32),
+        hadamard=hadamard,
+    )
+
+
+@_op_bwd_prequant.register_fake
+def _op_bwd_prequant_fake(
+    grad_output: Tensor,
+    out: Tensor,
+    q8_u8: Tensor,
+    q8t_u8: Tensor,
+    k8_u8: Tensor,
+    k8t_u8: Tensor,
+    v8_u8: Tensor,
+    qs_i32: Tensor,
+    ks_i32: Tensor,
+    vs_i32: Tensor,
+    lse_i32: Tensor,
+    hadamard: bool,
+) -> tuple[Tensor, Tensor, Tensor]:
+    return out.new_empty(out.shape), out.new_empty(out.shape), out.new_empty(out.shape)
+
+
+def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: tuple[Tensor, ...]) -> None:
+    _query, _key, _value, hadamard = inputs
+    out, q8_u8, q8t_u8, k8_u8, k8t_u8, v8_u8, qs_i32, ks_i32, vs_i32, lse_i32 = output
+    ctx.save_for_backward(out, q8_u8, q8t_u8, k8_u8, k8t_u8, v8_u8, qs_i32, ks_i32, vs_i32, lse_i32)
+    ctx.hadamard = hadamard
+
+
+def _backward(ctx: Any, grad_out: Tensor, *_unused: Any) -> tuple[Tensor, Tensor, Tensor, None]:
+    out, q8_u8, q8t_u8, k8_u8, k8t_u8, v8_u8, qs_i32, ks_i32, vs_i32, lse_i32 = ctx.saved_tensors
+    dq, dk, dv = _op_bwd_prequant(
+        grad_out,
+        out,
+        q8_u8,
+        q8t_u8,
+        k8_u8,
+        k8t_u8,
+        v8_u8,
+        qs_i32,
+        ks_i32,
+        vs_i32,
+        lse_i32,
+        ctx.hadamard,
+    )
+    return dq, dk, dv, None
+
+
+_op_fwd_train.register_autograd(_backward, setup_context=_setup_context)
+
+
+def sm120_fp8_attention(query: Tensor, key: Tensor, value: Tensor, *, hadamard: bool = False) -> Tensor:
+    """Run SM120 FP8 attention on ``[B, S, H, D]`` tensors (fullgraph ``torch.compile`` safe)."""
+    if torch.is_grad_enabled() and (query.requires_grad or key.requires_grad or value.requires_grad):
+        return _op_fwd_train(query, key, value, hadamard)[0]
+    return _op_fwd_infer(query, key, value, hadamard)
+
+
+# ---------------------------------------------------------------------------
+# AttentionCache integration (--h3_attention_cache_blocks > 0):
+# Caches only (output, lse) across checkpoint forward -> backward (zero extra
+# VRAM vs FA2 AttentionCache), and re-quantizes Q/K/V deterministically with
+# the exact same 128-block scales in backward so QK^T matches cached LSE bit-for-bit.
+# ---------------------------------------------------------------------------
+
+
+class _CachedSM120FP8Attention(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, query: Tensor, key: Tensor, value: Tensor, cache: Any, hadamard: bool) -> Tensor:
+        if cache.state is None:
+            out, *_rest, lse = _launch_fwd(query, key, value, hadamard=hadamard, save_lse=True, save_for_bwd=False)
+            cache.state = (out, lse)
+        out, lse = cache.state
+        ctx.cache = cache
+        ctx.hadamard = hadamard
+        ctx.save_for_backward(query, key, value, out, lse)
+        return out.view_as(out)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: Any, grad_output: Tensor):
+        try:
+            query, key, value, out, lse = ctx.saved_tensors
+            if query.shape[1] == 0:
+                return (
+                    query.new_empty(query.shape),
+                    key.new_empty(key.shape),
+                    value.new_empty(value.shape),
+                    None,
+                    None,
+                )
+            hadamard = ctx.hadamard
+            q_in = _ensure_last_dim_contiguous(query)
+            k_in = _ensure_last_dim_contiguous(key)
+            v_in = _ensure_last_dim_contiguous(value)
+            h_mat = _get_hadamard_matrix(q_in.device, torch.bfloat16) if hadamard else None
+            k_mean = _fast_k_mean_bshd(k_in)
+            q8, q8t, qs, _ = _quant_bshd_fp8_pad(q_in, 128, _QK_FP8_MAX, hadamard=h_mat, write_normal=True, write_trans=True)
+            k8, k8t, ks, _ = _quant_bshd_fp8_pad(
+                k_in, 128, _QK_FP8_MAX, smooth_mean=k_mean, hadamard=h_mat, write_normal=True, write_trans=True
+            )
+            v8, _, vs, _ = _quant_bshd_head_pad(v_in, _V_FP8_MAX, hadamard=h_mat, write_normal=True, write_trans=False)
+            assert q8 is not None and q8t is not None and k8 is not None and k8t is not None and v8 is not None
+            dq, dk, dv = _launch_bwd_prequant(grad_output, out, q8, q8t, k8, k8t, v8, qs, ks, vs, lse, hadamard=hadamard)
+            return dq, dk, dv, None, None
+        finally:
+            ctx.cache.state = None
+
+
+def sm120_fp8_attention_cached(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    cache: Any,
+    *,
+    hadamard: bool = False,
+) -> Tensor:
+    """Run SM120 FP8 attention backed by a checkpoint-owned ``AttentionCache``."""
+    return _CachedSM120FP8Attention.apply(query, key, value, cache, hadamard)

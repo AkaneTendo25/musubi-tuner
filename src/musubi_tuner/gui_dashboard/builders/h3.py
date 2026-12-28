@@ -551,6 +551,8 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
         cmd.append("--h3_attn_autotune")
     if t.h3_int8_attention != "off":
         cmd += ["--h3_int8_attention", t.h3_int8_attention]
+    if t.h3_attention_kernel != "default":
+        cmd += ["--h3_attention_kernel", t.h3_attention_kernel]
     if t.h3_lora_token_refiner:
         cmd.append("--h3_lora_token_refiner")
     if t.h3_training_mode != "fl2va":

@@ -898,7 +898,10 @@ def read_config_from_file(
 H3_PROFILE_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "attention",
-        re.compile(r"flash|fmha|fwd_kernel|bwd_kernel|cudnn.*attn|sdp|attention|block_sparse", re.IGNORECASE),
+        re.compile(
+            r"flash|fmha|fwd_kernel|bwd_kernel|cudnn.*attn|sdp|attention|block_sparse|_fwd_fp8_bshd_kernel|_bwd_fp8_fused_tma_kernel|_bwd_delta_bshd_kernel",
+            re.IGNORECASE,
+        ),
     ),
     ("gemm", re.compile(r"gemm|xmma|cutlass|matmul|nvjet|gemv|Cijk_", re.IGNORECASE)),
     ("swap", re.compile(r"Memcpy HtoD|Memcpy DtoH")),
@@ -6069,6 +6072,25 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 raise ValueError("--h3_attn_autotune already probes cuDNN; --h3_attn_auto_dispatch is redundant with it")
         if getattr(args, "h3_int8_attention", "off") != "off" and args.compile:
             raise ValueError("--h3_int8_attention cannot currently be combined with --compile")
+        attn_kernel = getattr(args, "h3_attention_kernel", "default") or "default"
+        if attn_kernel not in ("default", "sm120_fp8", "sm120_fp8_hadamard"):
+            raise ValueError(f"unsupported --h3_attention_kernel: {attn_kernel!r}")
+        if attn_kernel != "default":
+            if not args.sdpa:
+                raise ValueError("--h3_attention_kernel requires --sdpa")
+            if getattr(args, "h3_int8_attention", "off") != "off":
+                raise ValueError("--h3_attention_kernel cannot be combined with --h3_int8_attention")
+            if getattr(args, "h3_attn_autotune", False) or getattr(args, "h3_attn_auto_dispatch", False):
+                raise ValueError("--h3_attention_kernel cannot be combined with --h3_attn_autotune or --h3_attn_auto_dispatch")
+            if checkpoint_keep != "none":
+                raise ValueError("--h3_attention_kernel cannot be combined with --h3_checkpoint_keep")
+            if (
+                getattr(args, "h3_block_sparse_kv_fraction", 0.0) > 0
+                or getattr(args, "h3_block_sparse_threshold", 0.0) > 0
+                or getattr(args, "h3_sparse_router", None) is not None
+                or getattr(args, "h3_miowtion_predictor", None) is not None
+            ):
+                raise ValueError("--h3_attention_kernel cannot be combined with sparse attention")
         if getattr(args, "h3_compile_attention", "inline") == "opaque" and getattr(args, "compile_fullgraph", False):
             raise ValueError("--h3_compile_attention opaque is one graph break per block, which --compile_fullgraph forbids")
         block_sparse_kv_fraction = getattr(args, "h3_block_sparse_kv_fraction", 0.0)
@@ -7009,6 +7031,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         set_int8_attention_mode = getattr(transformer, "set_int8_attention_mode", None)
         if callable(set_int8_attention_mode):
             set_int8_attention_mode(getattr(args, "h3_int8_attention", "off"))
+        set_attention_kernel = getattr(transformer, "set_attention_kernel", None)
+        if callable(set_attention_kernel):
+            set_attention_kernel(getattr(args, "h3_attention_kernel", "default"))
         if args.h3_reusable_activation_offload:
             growth_mib = getattr(args, "h3_activation_offload_growth_mib", 0)
             limit_mb = getattr(args, "h3_activation_offload_max_pinned_mb", None)
@@ -13569,6 +13594,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_compile_attention": str(getattr(args, "h3_compile_attention", "inline")),
             "ss_h3_swiglu_chunk_rows": str(args.h3_swiglu_chunk_rows),
             "ss_h3_int8_attention": args.h3_int8_attention,
+            "ss_h3_attention_kernel": str(getattr(args, "h3_attention_kernel", "default") or "default"),
             "ss_h3_sparse_reference_attention": str(getattr(args, "h3_sparse_router", None) is not None),
             "ss_h3_sparse_exact_blocks": str(getattr(args, "h3_sparse_exact_blocks", 64)),
             "ss_h3_sparse_temporal_radius": str(getattr(args, "h3_sparse_temporal_radius", 2)),

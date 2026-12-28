@@ -54,6 +54,11 @@ from musubi_tuner.minimax_h3.mxfp8_attention import (
 from musubi_tuner.minimax_h3.activation_offload import ReusableActivationOffloader
 from musubi_tuner.minimax_h3.adaln_indexing import gather_adaln
 from musubi_tuner.minimax_h3.block_sparse_attention import BlockSparseConfig, SequencePlan, block_sparse_attention, build_plan
+from musubi_tuner.minimax_h3.fp8_sm120_attention import (
+    VALID_ATTENTION_KERNELS,
+    sm120_fp8_attention,
+    sm120_fp8_attention_available,
+)
 from musubi_tuner.minimax_h3.int8_attention import HAS_TRITON, int8_attention
 from musubi_tuner.minimax_h3.residual_norm_native import try_residual_norm_adaln_gated
 from musubi_tuner.minimax_h3.sparse_attention import (
@@ -542,6 +547,7 @@ class MiniMaxH3Attention(nn.Module):
         self.varlen_padding = False
         self.warn_on_masked_fallback = True
         self.int8_attention = False
+        self.fp8_attention_kernel = "default"
         self.block_sparse_config: BlockSparseConfig | None = None
         self.block_sparse_plan: SequencePlan | None = None
         self.miowtion_bundle = None
@@ -747,6 +753,13 @@ class MiniMaxH3Attention(nn.Module):
             key = key.transpose(1, 2)
             value = value.transpose(1, 2)
             hidden_states = int8_attention(query, key, value).transpose(1, 2).flatten(2, 3)
+        elif self.fp8_attention_kernel != "default" and attention_mask is None:
+            hidden_states = sm120_fp8_attention(
+                query,
+                key,
+                value,
+                hadamard=self.fp8_attention_kernel == "sm120_fp8_hadamard",
+            ).flatten(2, 3)
         elif self.attn_autotune and attention_mask is None:
             choice = _autotune_attention_choice(query, key, value)
             try:
@@ -826,6 +839,7 @@ class MiniMaxH3Attention(nn.Module):
                 and (
                     self.block_sparse_config is not None
                     or self.int8_attention
+                    or self.fp8_attention_kernel != "default"
                     or self.attention_mode in {"flash", "flash3", "flash4"}
                 )
             ):
@@ -1291,6 +1305,7 @@ class MiniMaxH3Transformer(nn.Module):
         self.offloader = None
         self.layer_streaming = False
         self.int8_attention_mode = "off"
+        self.attention_kernel = "default"
         self.reference_sparse_config: H3ReferenceSparseConfig | None = None
         self.reference_sparse_router: H3UniversalSparseRouter | None = None
         self._refiner_cache: tuple[torch.Tensor, tuple, torch.Tensor] | None = None
@@ -1304,6 +1319,8 @@ class MiniMaxH3Transformer(nn.Module):
         config.validate()
         if self.int8_attention_mode != "off":
             raise ValueError("H3 reference-sparse attention cannot be combined with INT8 attention")
+        if self.attention_kernel != "default":
+            raise ValueError("H3 reference-sparse attention cannot be combined with custom attention kernels")
         if getattr(self, "block_sparse_config", None) is not None:
             raise ValueError("H3 reference-sparse and mean-scored block-sparse attention are mutually exclusive")
         if getattr(self, "miowtion_bundle", None) is not None:
@@ -1615,6 +1632,8 @@ class MiniMaxH3Transformer(nn.Module):
             raise ValueError(f"unsupported H3 INT8 attention mode: {mode}")
         if mode != "off" and self.reference_sparse_config is not None:
             raise ValueError("H3 INT8 attention cannot be combined with reference-sparse attention")
+        if mode != "off" and self.attention_kernel != "default":
+            raise ValueError("H3 INT8 attention cannot be combined with --h3_attention_kernel")
         if mode != "off" and not HAS_TRITON:
             raise RuntimeError("H3 INT8 attention requires Triton")
         self.int8_attention_mode = mode
@@ -1622,6 +1641,31 @@ class MiniMaxH3Transformer(nn.Module):
         for module in self.modules():
             if isinstance(module, MiniMaxH3Attention):
                 module.int8_attention = enabled
+
+    def set_attention_kernel(self, mode: str) -> None:
+        mode = mode or "default"
+        if mode not in VALID_ATTENTION_KERNELS:
+            raise ValueError(f"unsupported H3 attention kernel: {mode}")
+        if mode != "default":
+            if self.int8_attention_mode != "off":
+                raise ValueError("H3 SM120 FP8 attention cannot be combined with INT8 attention")
+            if self.reference_sparse_config is not None:
+                raise ValueError("H3 SM120 FP8 attention cannot be combined with reference-sparse attention")
+            if getattr(self, "block_sparse_config", None) is not None:
+                raise ValueError("H3 SM120 FP8 attention cannot be combined with block-sparse attention")
+            if getattr(self, "miowtion_bundle", None) is not None:
+                raise ValueError("H3 SM120 FP8 attention cannot be combined with Miowtion sparse attention")
+            if not HAS_TRITON:
+                raise RuntimeError("H3 SM120 FP8 attention requires Triton")
+            first_param = next(self.parameters(), None)
+            if first_param is not None and first_param.device.type == "cuda":
+                ok, reason = sm120_fp8_attention_available(first_param.device)
+                if not ok:
+                    raise RuntimeError(f"H3 SM120 FP8 attention unavailable: {reason}")
+        self.attention_kernel = mode
+        for module in self.modules():
+            if isinstance(module, MiniMaxH3Attention):
+                module.fp8_attention_kernel = mode
 
     def set_block_sparse_attention(self, config: BlockSparseConfig | None, *, start_block: int = 0) -> None:
         """Enable block-sparse attention from ``start_block`` onwards.

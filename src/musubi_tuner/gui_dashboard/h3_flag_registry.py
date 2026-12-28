@@ -133,7 +133,7 @@ _GROUPS = {
         (
             "advanced",
             "runtime",
-            "h3_batched_microbatch h3_int8_attention h3_fp8_quantization_mode h3_fp8_scaled_mm h3_frozen_nvfp4 h3_frozen_nvfp4_file h3_frozen_nvfp4_compute "
+            "h3_batched_microbatch h3_int8_attention h3_attention_kernel h3_fp8_quantization_mode h3_fp8_scaled_mm h3_frozen_nvfp4 h3_frozen_nvfp4_file h3_frozen_nvfp4_compute "
             "h3_compile_attention fp8_base fp8_scaled flash_attn flash3 flash4 sdpa compile compile_backend "
             "compile_mode compile_dynamic compile_fullgraph compile_fallback_to_eager",
         ),

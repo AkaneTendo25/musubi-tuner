@@ -223,9 +223,23 @@ def cached_attention(
     ):
         raise ValueError("H3 attention side-cache requires dense native SDPA without autotune")
     if varlen_metadata is not None:
+        if getattr(attention, "fp8_attention_kernel", "default") != "default":
+            raise ValueError("H3 SM120 FP8 attention side-cache does not support packed-clip varlen metadata")
         if query.device.type != "cpu" and varlen_metadata.mask is not None:
             return attention._attention_core(query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata)
         output = _CachedVarlenAttention.apply(query, key, value, varlen_metadata.offsets, varlen_metadata.maximum, cache)
+        return output.flatten(2, 3)
+    fp8_kernel = getattr(attention, "fp8_attention_kernel", "default")
+    if fp8_kernel != "default":
+        from musubi_tuner.minimax_h3.fp8_sm120_attention import sm120_fp8_attention_cached
+
+        output = sm120_fp8_attention_cached(
+            query,
+            key,
+            value,
+            cache,
+            hadamard=(fp8_kernel == "sm120_fp8_hadamard"),
+        )
         return output.flatten(2, 3)
     q, k, v = (tensor.transpose(1, 2) for tensor in (query, key, value))
     output = _CachedAttention.apply(q, k, v, cache)

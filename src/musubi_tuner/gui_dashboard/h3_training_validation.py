@@ -340,6 +340,22 @@ def validate_h3_training_options(
             error("h3_frozen_nvfp4_file", "Calibrated weights file does not exist.")
     if getattr(args, "h3_frozen_nvfp4_compute", "bf16") != "bf16" and not args.h3_frozen_nvfp4:
         error("h3_frozen_nvfp4_compute", "Frozen NVFP4 compute kernels require frozen NVFP4 base.")
+    if getattr(args, "h3_attention_kernel", "default") != "default":
+        if not args.sdpa:
+            error("h3_attention_kernel", "SM120 FP8 attention requires SDPA.")
+        if args.h3_int8_attention != "off":
+            error("h3_attention_kernel", "SM120 FP8 attention cannot be combined with INT8 attention.")
+        if args.h3_attn_autotune or args.h3_attn_auto_dispatch:
+            error("h3_attention_kernel", "SM120 FP8 attention cannot be combined with attention autotuning or auto-dispatch.")
+        if args.h3_checkpoint_keep != "none":
+            error("h3_attention_kernel", "SM120 FP8 attention requires checkpoint keep=none.")
+        if (
+            args.h3_block_sparse_kv_fraction > 0
+            or args.h3_block_sparse_threshold > 0
+            or args.h3_sparse_router
+            or args.h3_miowtion_predictor
+        ):
+            error("h3_attention_kernel", "SM120 FP8 attention cannot be combined with sparse attention.")
     if args.h3_frozen_nvfp4 and (
         ((args.blocks_to_swap or 0) > 0 and (not args.block_swap_h2d_only or args.block_swap_granularity != "block"))
         or args.fp8_base

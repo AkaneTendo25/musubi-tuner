@@ -401,6 +401,7 @@ class TrainingConfig(BaseModel):
     h3_attn_auto_dispatch: bool = False
     h3_attn_autotune: bool = False
     h3_int8_attention: Literal["off", "aux", "train"] = "off"
+    h3_attention_kernel: Literal["default", "sm120_fp8", "sm120_fp8_hadamard"] = "default"
     h3_lora_token_refiner: bool = False
     h3_fused_qk_norm_rope: Optional[bool] = None
     h3_fused_indexed_adaln: Optional[bool] = None

@@ -2023,6 +2023,17 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         ),
     )
     parser.add_argument(
+        "--h3_attention_kernel",
+        choices=("default", "sm120_fp8", "sm120_fp8_hadamard"),
+        default="default",
+        help=(
+            "self-contained dense attention kernel for MiniMax H3: 'sm120_fp8' runs Triton FP8 E4M3 "
+            "FP16-accumulated forward and TMA-fused backward on Blackwell (SM120+, compatible with --compile "
+            "and --h3_attention_cache_blocks); 'sm120_fp8_hadamard' adds fused orthogonal H_128 channel "
+            "rotation for outlier resilience; default 'default' keeps standard SDPA/FlashAttention"
+        ),
+    )
+    parser.add_argument(
         "--h3_shift_video",
         type=float,
         default=VIDEO_FLOW_SHIFT,
