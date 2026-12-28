@@ -150,8 +150,11 @@ def _dq_fp4(x_e2m1: torch.Tensor, x_e4m3: torch.Tensor, alpha: float):
     return x_dq.to(torch.bfloat16)
 
 
-@torch.compile(dynamic=False)
-def abs_max(x):
+def abs_max(x: torch.Tensor) -> torch.Tensor:
+    if x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous() and not torch.compiler.is_compiling():
+        from musubi_tuner.minimax_h3.frozen_nvfp4_quant import _abs_max_bf16
+
+        return _abs_max_bf16(x, clamp_min_eps=False)
     return x.abs().max().to(torch.float32)
 
 

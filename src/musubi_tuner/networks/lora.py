@@ -545,6 +545,39 @@ class LoRAModule(torch.nn.Module):
             else:
                 scale = self.scale
 
+            if self.lora_triton_up_add and len(self.lora_up) >= 2:
+                module_hooks = torch.nn.modules.module
+                no_up_hooks = (
+                    not module_hooks._global_forward_pre_hooks
+                    and not module_hooks._global_forward_hooks
+                    and not module_hooks._global_backward_pre_hooks
+                    and not module_hooks._global_backward_hooks
+                    and all(
+                        type(up) is torch.nn.Linear
+                        and "forward" not in up.__dict__
+                        and up.bias is None
+                        and not up._forward_pre_hooks
+                        and not up._forward_hooks
+                        and not up._backward_pre_hooks
+                        and not up._backward_hooks
+                        for up in self.lora_up
+                    )
+                )
+                if no_up_hooks:
+                    from musubi_tuner.minimax_h3.lora_triton_up_add import (
+                        can_triton_up_add_split,
+                        triton_lora_up_add_split,
+                    )
+
+                    eff_scale = float(self.multiplier * scale)
+                    up_weights = [up.weight for up in self.lora_up]
+                    autocast_bf16 = (
+                        self._autocast_enabled_for(lxs[0]) and torch.get_autocast_dtype(lxs[0].device.type) == torch.bfloat16
+                    )
+                    if can_triton_up_add_split(org_forwarded, lxs, up_weights, autocast_bf16=autocast_bf16, scale=eff_scale):
+                        with _profile_scope("h3.lora.triton_up_add_split"):
+                            return triton_lora_up_add_split(org_forwarded, lxs, up_weights, eff_scale)
+
             lxs = [lora_up(lx) for lora_up, lx in zip(self.lora_up, lxs)]
 
             # Add in the (possibly higher-precision) delta dtype, then round the sum once.

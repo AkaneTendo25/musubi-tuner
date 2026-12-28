@@ -333,3 +333,124 @@ def test_triton_up_add_cuda_compile_checkpoint_mini_h3_lifecycle() -> None:
         out = checkpoint(comp_t, x, use_reentrant=False)
     out.sum().backward()
     assert x.grad is not None
+
+
+def test_triton_up_add_split_guards_and_fake_tensor() -> None:
+    from musubi_tuner.minimax_h3.lora_triton_up_add import (
+        _triton_up_add_split_fake,
+        can_triton_up_add_split,
+    )
+
+    org = torch.empty((2, 16, 128), dtype=torch.bfloat16).transpose(0, 1)
+    assert not org.is_contiguous()
+    lx_stack = torch.empty((16, 2, 2, 8), dtype=torch.bfloat16)
+    up_weights = torch.empty((2, 64, 8), dtype=torch.bfloat16)
+    fake_out = _triton_up_add_split_fake(org, lx_stack, up_weights, 1.0)
+    assert fake_out.shape == org.shape and fake_out.is_contiguous()
+
+    # CPU tensors and unequal chunk widths must fail the guard cleanly.
+    assert not can_triton_up_add_split(
+        torch.empty((1, 8, 96), dtype=torch.bfloat16),
+        [torch.empty((1, 8, 8), dtype=torch.bfloat16), torch.empty((1, 8, 8), dtype=torch.bfloat16)],
+        [torch.empty((64, 8), dtype=torch.bfloat16), torch.empty((32, 8), dtype=torch.bfloat16)],
+        autocast_bf16=True,
+        scale=1.0,
+    )
+    assert not can_triton_up_add_split(
+        torch.empty((1, 8, 64), dtype=torch.bfloat16),
+        [torch.empty((1, 8, 8), dtype=torch.bfloat16)],
+        [torch.empty((64, 8), dtype=torch.bfloat16)],
+        autocast_bf16=True,
+        scale=1.0,
+    )
+
+    # Dynamic float scales (SymFloat under Dynamo) must not break fullgraph=True.
+    from musubi_tuner.minimax_h3.lora_triton_up_add import _is_finite_scale
+
+    assert _is_finite_scale(1.0) and _is_finite_scale(0.0) and _is_finite_scale(-2.5)
+    assert not _is_finite_scale(float("nan"))
+    assert not _is_finite_scale(float("inf"))
+    assert not _is_finite_scale(float("-inf"))
+
+    def _dyn_scale_fn(x: torch.Tensor, scale: float) -> torch.Tensor:
+        return x * float(scale) if _is_finite_scale(scale) else x
+
+    torch._dynamo.reset()
+    compiled_scale = torch.compile(_dyn_scale_fn, backend="eager", fullgraph=True)
+    x_cpu = torch.ones(4)
+    for s in (1.0, 0.5, 0.25):
+        torch.testing.assert_close(compiled_scale(x_cpu, s), x_cpu * s)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or lora_triton_up_add.triton is None,
+    reason="CUDA + Triton required for LoRA Triton split up+add kernel tests",
+)
+@pytest.mark.parametrize("split_dims", [[192, 192, 192], [256, 256]])
+@pytest.mark.parametrize("scale", [1.0, 0.5])
+def test_triton_up_add_split_cuda_parity_and_fullgraph_compile(split_dims: list[int], scale: float) -> None:
+    from musubi_tuner.minimax_h3.lora_triton_up_add import can_triton_up_add_split, triton_lora_up_add_split
+    from musubi_tuner.networks.lora import LoRAModule
+
+    torch.manual_seed(17)
+    device = torch.device("cuda")
+    m = 77
+    in_dim = 128
+    out_dim = sum(split_dims)
+    rank = 16
+
+    org_ref = torch.randn(1, m, out_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    org_tri = org_ref.detach().clone().requires_grad_(True)
+    lxs_ref = [torch.randn(1, m, rank, device=device, dtype=torch.bfloat16, requires_grad=True) for _ in split_dims]
+    lxs_tri = [t.detach().clone().requires_grad_(True) for t in lxs_ref]
+    ws_ref = [torch.randn(d, rank, device=device, dtype=torch.float32, requires_grad=True) for d in split_dims]
+    ws_tri = [w.detach().clone().requires_grad_(True) for w in ws_ref]
+
+    assert can_triton_up_add_split(org_tri, lxs_tri, ws_tri, autocast_bf16=True, scale=scale)
+    ref = (
+        org_ref.float()
+        + torch.cat([lx.float() @ w.to(torch.bfloat16).float().t() for lx, w in zip(lxs_ref, ws_ref)], dim=-1) * scale
+    )
+    ref = ref.to(torch.bfloat16)
+
+    def run_fused(o, l0, l1, w0, w1, l2=None, w2=None):
+        ls = [l0, l1] if l2 is None else [l0, l1, l2]
+        ws = [w0, w1] if w2 is None else [w0, w1, w2]
+        return triton_lora_up_add_split(o, ls, ws, scale)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(run_fused, fullgraph=True)
+    if len(split_dims) == 2:
+        got = compiled(org_tri, lxs_tri[0], lxs_tri[1], ws_tri[0], ws_tri[1])
+    else:
+        got = compiled(org_tri, lxs_tri[0], lxs_tri[1], ws_tri[0], ws_tri[1], lxs_tri[2], ws_tri[2])
+
+    torch.testing.assert_close(got, ref, atol=2e-2, rtol=2e-2)
+    grad_out = torch.randn_like(ref)
+    ref.backward(grad_out)
+    got.backward(grad_out)
+    torch.testing.assert_close(org_tri.grad, org_ref.grad, atol=1e-3, rtol=1e-3)
+    for lr, lt, wr, wt in zip(lxs_ref, lxs_tri, ws_ref, ws_tri):
+        torch.testing.assert_close(lt.grad, lr.grad, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(wt.grad, wr.grad, atol=3e-2, rtol=3e-2)
+
+    # Verify LoRAModule with split_dims dispatches h3_lora::triton_up_add_split under autocast + compile.
+    base_lin = torch.nn.Linear(in_dim, out_dim, bias=False, device=device, dtype=torch.bfloat16)
+    base_lin.weight.requires_grad_(False)
+    mod = LoRAModule("lora_split_test", base_lin, multiplier=1.0, lora_dim=rank, alpha=rank * scale, split_dims=split_dims)
+    mod.to(device=device, dtype=torch.float32)
+    mod.lora_triton_up_add = True
+    for up in mod.lora_up:
+        torch.nn.init.normal_(up.weight, std=0.05)
+    mod.apply_to()
+    x = torch.randn(1, m, in_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    torch._dynamo.reset()
+    comp_lin = torch.compile(base_lin, fullgraph=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        _ = comp_lin(x)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+            out_m = comp_lin(x)
+    op_names = {evt.key for evt in prof.key_averages()}
+    assert "h3_lora::triton_up_add_split" in op_names, f"expected triton_up_add_split dispatch, saw {sorted(op_names)[:20]}"
+    out_m.sum().backward()
+    assert x.grad is not None

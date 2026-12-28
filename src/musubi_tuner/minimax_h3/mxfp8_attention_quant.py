@@ -36,9 +36,10 @@ def _quantize_mx32_kernel(
     STOCHASTIC: tl.constexpr,
     PAD_ROWS: tl.constexpr,
     PAD_COLS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
 ):
-    # 8 rows x 4 adjacent groups of 32. The grid spans the padded output.
-    rows = tl.program_id(0) * 8 + tl.arange(0, 8)
+    # BLOCK_R rows x 4 adjacent groups of 32. The grid spans the padded output.
+    rows = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     groups = tl.program_id(1) * 4 + tl.arange(0, 4)
     lanes = tl.arange(0, 32)
     rr = rows[:, None, None]
@@ -67,33 +68,35 @@ def _quantize_mx32_kernel(
 
     # ceil(log2(amax / 448)): 448 = 1.75 * 2**8.  This is exact
     # for normalized FP32 maxima, including the 1.75 tie.  Restrict the
-    # exponent to -126 so the reciprocal is finite and normal in FP32.
+    # exponent to -126..120 (max finite biased=254 => 120) so 2**(-exponent)
+    # is always an exact normal IEEE-754 power of two via integer bit-shift.
     exponent = biased - 127 - 8 + (mantissa > 0x600000).to(tl.int32)
     exponent = tl.maximum(exponent, -126)
-    exponent = tl.minimum(exponent, 127)
+    exponent = tl.minimum(exponent, 120)
     exponent = tl.where(maxbits == 0, 0, exponent)
     encoded_scale = tl.where(invalid, 255, exponent + 127).to(tl.uint8)
-    reciprocal = tl.exp2((-exponent).to(tl.float32))
+    reciprocal = ((127 - exponent) << 23).to(tl.float32, bitcast=True)
     norm = v * reciprocal[:, :, None]
 
     # Recover BF16 subnormals through integer mantissas, rather than relying
     # on an arithmetic operation whose FP32 input might be flushed to zero.
     component_exp = (absbits >> 23) & 255
     component_mant = absbits & 0x7FFFFF
-    subnorm_mag = component_mant.to(tl.float32) * 1.1920928955078125e-7 * tl.exp2((-126 - exponent).to(tl.float32))[:, :, None]
+    sub_scale = tl.where(exponent <= 0, ((1 - exponent) << 23).to(tl.float32, bitcast=True), 0.0)
+    subnorm_mag = component_mant.to(tl.float32) * 1.1920928955078125e-7 * sub_scale[:, :, None]
     subnorm = tl.where(bits < 0, -subnorm_mag, subnorm_mag)
     norm = tl.where(component_exp == 0, subnorm, norm)
     norm = tl.where(invalid[:, :, None], float("nan"), norm)
 
     if STOCHASTIC:
         # E4M3FN spacings are 2**max(floor(log2(abs(v)))-3,-9).
-        # A Bernoulli choice between adjacent levels is unbiased for finite
-        # values up to the finite resolution of Philox/uniform FP32 draws.
+        # Power-of-two bit-shift inv_step replaces FP32 division bit-exactly.
         mag = tl.abs(norm)
         mag_bits = mag.to(tl.int32, bitcast=True)
-        step_exp = tl.maximum(((mag_bits >> 23) & 255) - 127 - 3, -9)
-        step = tl.exp2(step_exp.to(tl.float32))
-        units = mag / step
+        step_exp = tl.minimum(tl.maximum(((mag_bits >> 23) & 255) - 127 - 3, -9), 125)
+        step = ((127 + step_exp) << 23).to(tl.float32, bitcast=True)
+        inv_step = ((127 - step_exp) << 23).to(tl.float32, bitcast=True)
+        units = mag * inv_step
         lower = tl.floor(units)
         logical_offset = (rr * COLS + cc).to(tl.uint32)
         u = tl.rand(seed, logical_offset)
@@ -153,15 +156,16 @@ def _quantize_mx32_transposed_kernel(
 
     exponent = biased - 127 - 8 + (mantissa > 0x600000).to(tl.int32)
     exponent = tl.maximum(exponent, -126)
-    exponent = tl.minimum(exponent, 127)
+    exponent = tl.minimum(exponent, 120)
     exponent = tl.where(maxbits == 0, 0, exponent)
     encoded_scale = tl.where(invalid, 255, exponent + 127).to(tl.uint8)
-    reciprocal = tl.exp2((-exponent).to(tl.float32))
+    reciprocal = ((127 - exponent) << 23).to(tl.float32, bitcast=True)
     norm = v * reciprocal[:, :, None]
 
     component_exp = (absbits >> 23) & 255
     component_mant = absbits & 0x7FFFFF
-    subnorm_mag = component_mant.to(tl.float32) * 1.1920928955078125e-7 * tl.exp2((-126 - exponent).to(tl.float32))[:, :, None]
+    sub_scale = tl.where(exponent <= 0, ((1 - exponent) << 23).to(tl.float32, bitcast=True), 0.0)
+    subnorm_mag = component_mant.to(tl.float32) * 1.1920928955078125e-7 * sub_scale[:, :, None]
     subnorm = tl.where(bits < 0, -subnorm_mag, subnorm_mag)
     norm = tl.where(component_exp == 0, subnorm, norm)
     norm = tl.where(invalid[:, :, None], float("nan"), norm)
@@ -169,9 +173,10 @@ def _quantize_mx32_transposed_kernel(
     if STOCHASTIC:
         mag = tl.abs(norm)
         mag_bits = mag.to(tl.int32, bitcast=True)
-        step_exp = tl.maximum(((mag_bits >> 23) & 255) - 127 - 3, -9)
-        step = tl.exp2(step_exp.to(tl.float32))
-        units = mag / step
+        step_exp = tl.minimum(tl.maximum(((mag_bits >> 23) & 255) - 127 - 3, -9), 125)
+        step = ((127 + step_exp) << 23).to(tl.float32, bitcast=True)
+        inv_step = ((127 - step_exp) << 23).to(tl.float32, bitcast=True)
+        units = mag * inv_step
         lower = tl.floor(units)
         groups = tl.program_id(1) * 4 + tl.arange(0, 4)
         lanes = tl.arange(0, 32)
@@ -212,8 +217,9 @@ def _pack(
     rows, cols = _round128(valid_rows), _round128(valid_cols)
     q = torch.empty((rows, cols), device=x.device, dtype=torch.float8_e4m3fn)
     scales = torch.empty((rows, cols // 32), device=x.device, dtype=torch.uint8)
+    block_r = 32
     with torch.cuda.device(x.device):
-        _quantize_mx32_kernel[(rows // 8, cols // 128)](
+        _quantize_mx32_kernel[(rows // block_r, cols // 128)](
             x,
             q,
             scales,
@@ -227,7 +233,8 @@ def _pack(
             stochastic,
             rows != valid_rows,
             cols != valid_cols,
-            num_warps=4,
+            BLOCK_R=block_r,
+            num_warps=8,
         )
     return q, scales.view(torch.float8_e8m0fnu)
 

@@ -457,50 +457,12 @@ if HAS_TRITON:
         tl.store(delta_ptr + pid_bh * m_pad + offs_m, tl.where(mask_m, tl.sum(o * do, axis=1), 0.0))
 
     @triton.jit
-    def _unpad_bhmd_to_bshd_kernel(
-        src_ptr,
-        dst_bshd_ptr,
-        h_ptr,
-        seq_len,
-        m_pad,
-        num_heads,
-        stride_bh_in,
-        dst_sb,
-        dst_ss,
-        dst_sh,
-        D: tl.constexpr,
-        BLOCK_M: tl.constexpr,
-        UNROT_H: tl.constexpr,
-    ):
-        pid_m = tl.program_id(0)
-        pid_bh = tl.program_id(1)
-        b = pid_bh // num_heads
-        h = pid_bh % num_heads
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_d = tl.arange(0, D)
-        mask_m = offs_m < seq_len
-        x = tl.load(
-            src_ptr + pid_bh * stride_bh_in + offs_m[:, None] * D + offs_d[None, :],
-            mask=mask_m[:, None],
-            other=0.0,
-        )
-        if UNROT_H:
-            h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
-            x = tl.dot(x.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
-        tl.store(
-            dst_bshd_ptr + b * dst_sb + h * dst_sh + offs_m[:, None] * dst_ss + offs_d[None, :],
-            x.to(dst_bshd_ptr.dtype.element_ty),
-            mask=mask_m[:, None],
-        )
-
-    @triton.jit
-    def _bwd_fp8_fused_tma_kernel(
+    def _bwd_dkdv_tma_kernel(
         q_ptr,
         k_ptr,
         v_ptr,
         do_ptr,
         qt_ptr,
-        kt_ptr,
         dot_ptr,
         qs_ptr,
         ks_ptr,
@@ -509,7 +471,6 @@ if HAS_TRITON:
         lse_ptr,
         delta_ptr,
         h_ptr,
-        dq_acc_ptr,
         dk_bshd_ptr,
         dv_bshd_ptr,
         seq_len,
@@ -533,10 +494,12 @@ if HAS_TRITON:
     ):
         pid_n = tl.program_id(0)
         pid_bh = tl.program_id(1)
+        start_n = pid_n * BLOCK_N
+        if start_n >= seq_len:
+            return
         b = pid_bh // num_heads
         h = pid_bh % num_heads
         base_pad = pid_bh * stride_bh_pad
-        start_n = pid_n * BLOCK_N
         offs_d = tl.arange(0, D)
 
         q_desc = tl.make_tensor_descriptor(q_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_M, D])
@@ -544,13 +507,10 @@ if HAS_TRITON:
         k_desc = tl.make_tensor_descriptor(k_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_N, D])
         v_desc = tl.make_tensor_descriptor(v_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_N, D])
         qt_desc = tl.make_tensor_descriptor(qt_ptr + base_pad, shape=[D, m_pad], strides=[m_pad, 1], block_shape=[D, BLOCK_M])
-        kt_desc = tl.make_tensor_descriptor(kt_ptr + base_pad, shape=[D, m_pad], strides=[m_pad, 1], block_shape=[D, BLOCK_N])
         dot_desc = tl.make_tensor_descriptor(dot_ptr + base_pad, shape=[D, m_pad], strides=[m_pad, 1], block_shape=[D, BLOCK_M])
-        dq_desc = tl.make_tensor_descriptor(dq_acc_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_M, D])
 
         k = k_desc.load([start_n, 0])
         v = v_desc.load([start_n, 0])
-        kt = kt_desc.load([0, start_n])
         n_ks = n_blocks_n // SCALE_DIV_N
         n_qs = n_blocks_m // SCALE_DIV_M
         ks = tl.load(ks_ptr + pid_bh * n_ks + (pid_n // SCALE_DIV_N))
@@ -565,15 +525,16 @@ if HAS_TRITON:
         is_tail_n = (start_n + BLOCK_N) > seq_len
         mask_n = offs_n < seq_len
 
-        for step in tl.range(0, n_blocks_m):
-            blk_m = (pid_n + step) % n_blocks_m
+        # Single loop preserves Triton TMA num_stages=3 pipelining without register spills.
+        # Padding positions (qm >= seq_len) carry lse=1e10 and delta=0 from fwd/delta kernels,
+        # so exp2(qk_t - lse) == 0.0 and padding contributes exact zeros to dk/dv.
+        for blk_m in tl.range(0, n_blocks_m):
             start_m = blk_m * BLOCK_M
             qm = start_m + offs_m0
-
             q = q_desc.load([start_m, 0])
             do = do_desc.load([start_m, 0])
             qs = tl.load(qs_ptr + pid_bh * n_qs + (blk_m // SCALE_DIV_M))
-            dos = tl.load(dos_ptr + pid_bh * n_blocks_m + blk_m)
+            dos = tl.load(dos_ptr + pid_bh * n_qs + (blk_m // SCALE_DIV_M))
             lse = tl.load(lse_ptr + pid_bh * m_pad + qm) * 1.4426950408889634
             delta = tl.load(delta_ptr + pid_bh * m_pad + qm)
 
@@ -592,8 +553,6 @@ if HAS_TRITON:
             qt = qt_desc.load([0, start_m])
             dv += tl.dot(p_t_fp8, tl.trans(dot), out_dtype=tl.float16).to(tl.float32) * (dos * inv_p_scale)
             dk += tl.dot(ds_t_fp8, tl.trans(qt), out_dtype=tl.float16).to(tl.float32) * (qs * (ds_max * (1.0 / 16.0)))
-            dq_part = tl.dot(tl.trans(ds_t_fp8), tl.trans(kt), out_dtype=tl.float16).to(tl.float32) * (ks * (ds_max * (1.0 / 16.0)))
-            dq_desc.atomic_add([start_m, 0], dq_part.to(tl.bfloat16))
 
         if UNROT_H:
             h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
@@ -609,6 +568,109 @@ if HAS_TRITON:
             dv_bshd_ptr + base_out + offs_n[:, None] * out_ss + offs_d[None, :],
             dv.to(dv_bshd_ptr.dtype.element_ty),
             mask=mask_n[:, None],
+        )
+
+    @triton.jit
+    def _bwd_dq_tma_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        do_ptr,
+        kt_ptr,
+        qs_ptr,
+        ks_ptr,
+        vs_head_ptr,
+        dos_ptr,
+        lse_ptr,
+        delta_ptr,
+        h_ptr,
+        dq_bshd_ptr,
+        seq_len,
+        m_pad,
+        num_heads,
+        stride_bh_pad,
+        out_sb,
+        out_ss,
+        out_sh,
+        n_blocks_m,
+        n_blocks_n,
+        sm_scale: tl.constexpr,
+        sm_scale_log2: tl.constexpr,
+        D: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SCALE_DIV_M: tl.constexpr,
+        SCALE_DIV_N: tl.constexpr,
+        UNROT_H: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        start_m = pid_m * BLOCK_M
+        if start_m >= seq_len:
+            return
+        b = pid_bh // num_heads
+        h = pid_bh % num_heads
+        base_pad = pid_bh * stride_bh_pad
+        offs_m = start_m + tl.arange(0, BLOCK_M)
+        offs_d = tl.arange(0, D)
+
+        q_desc = tl.make_tensor_descriptor(q_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_M, D])
+        do_desc = tl.make_tensor_descriptor(do_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_M, D])
+        k_desc = tl.make_tensor_descriptor(k_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_N, D])
+        v_desc = tl.make_tensor_descriptor(v_ptr + base_pad, shape=[m_pad, D], strides=[D, 1], block_shape=[BLOCK_N, D])
+        kt_desc = tl.make_tensor_descriptor(kt_ptr + base_pad, shape=[D, m_pad], strides=[m_pad, 1], block_shape=[D, BLOCK_N])
+
+        q = q_desc.load([start_m, 0])
+        do = do_desc.load([start_m, 0])
+        n_qs = n_blocks_m // SCALE_DIV_M
+        n_ks = n_blocks_n // SCALE_DIV_N
+        qs = tl.load(qs_ptr + pid_bh * n_qs + (pid_m // SCALE_DIV_M))
+        dos = tl.load(dos_ptr + pid_bh * n_qs + (pid_m // SCALE_DIV_M))
+        vs = tl.load(vs_head_ptr + pid_bh)
+        lse = tl.load(lse_ptr + pid_bh * m_pad + offs_m) * 1.4426950408889634
+        delta = tl.load(delta_ptr + pid_bh * m_pad + offs_m)
+        qs_sm = qs * sm_scale_log2
+        dos_vs = dos * vs
+
+        dq = tl.zeros((BLOCK_M, D), tl.float32)
+        last_n = n_blocks_n - 1
+        for blk_n in tl.range(0, last_n):
+            start_n = blk_n * BLOCK_N
+            k = k_desc.load([start_n, 0])
+            v = v_desc.load([start_n, 0])
+            ks = tl.load(ks_ptr + pid_bh * n_ks + (blk_n // SCALE_DIV_N))
+            qk = tl.dot(q, tl.trans(k), out_dtype=tl.float16).to(tl.float32) * (qs_sm * ks)
+            dp = tl.dot(do, tl.trans(v), out_dtype=tl.float16).to(tl.float32) * dos_vs
+            p = tl.exp2(qk - lse[:, None])
+            ds = p * (dp - delta[:, None]) * sm_scale
+            ds_max = tl.maximum(tl.max(tl.abs(ds)), 1e-12)
+            ds_fp8 = (ds * (16.0 / ds_max)).to(tl.float8e4nv)
+            kt = kt_desc.load([0, start_n])
+            dq += tl.dot(ds_fp8, tl.trans(kt), out_dtype=tl.float16).to(tl.float32) * (ks * (ds_max * (1.0 / 16.0)))
+
+        start_n = last_n * BLOCK_N
+        offs_n = start_n + tl.arange(0, BLOCK_N)
+        k = k_desc.load([start_n, 0])
+        v = v_desc.load([start_n, 0])
+        ks = tl.load(ks_ptr + pid_bh * n_ks + (last_n // SCALE_DIV_N))
+        qk = tl.dot(q, tl.trans(k), out_dtype=tl.float16).to(tl.float32) * (qs_sm * ks)
+        dp = tl.dot(do, tl.trans(v), out_dtype=tl.float16).to(tl.float32) * dos_vs
+        p = tl.where((offs_n < seq_len)[None, :], tl.exp2(qk - lse[:, None]), 0.0)
+        ds = p * (dp - delta[:, None]) * sm_scale
+        ds_max = tl.maximum(tl.max(tl.abs(ds)), 1e-12)
+        ds_fp8 = (ds * (16.0 / ds_max)).to(tl.float8e4nv)
+        kt = kt_desc.load([0, start_n])
+        dq += tl.dot(ds_fp8, tl.trans(kt), out_dtype=tl.float16).to(tl.float32) * (ks * (ds_max * (1.0 / 16.0)))
+
+        if UNROT_H:
+            h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
+            dq = tl.dot(dq.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
+        mask_m = offs_m < seq_len
+        base_out = b * out_sb + h * out_sh
+        tl.store(
+            dq_bshd_ptr + base_out + offs_m[:, None] * out_ss + offs_d[None, :],
+            dq.to(dq_bshd_ptr.dtype.element_ty),
+            mask=mask_m[:, None],
         )
 
 
@@ -879,7 +941,7 @@ def _launch_bwd_prequant(
 
     do8, do8t, dos, _ = _quant_bshd_fp8_pad(
         do_in,
-        64,
+        128,
         _BWD_DO_MAX,
         hadamard=h_mat,
         write_normal=True,
@@ -889,6 +951,7 @@ def _launch_bwd_prequant(
 
     delta = torch.empty((batch, num_heads, m_pad), device=do_in.device, dtype=torch.float32)
     nb64 = m_pad // 64
+    nb128 = m_pad // 128
     _bwd_delta_bshd_kernel[(nb64, batch * num_heads)](
         o_in,
         do_in,
@@ -907,19 +970,18 @@ def _launch_bwd_prequant(
         num_warps=4,
     )
 
-    dq_acc = torch.zeros((batch, num_heads, m_pad, head_dim), device=do_in.device, dtype=torch.bfloat16)
+    dq = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
     dk = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
     dv = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
     sm_scale = 1.0 / math.sqrt(head_dim)
     sm_scale_log2 = sm_scale * 1.4426950408889634
 
-    _bwd_fp8_fused_tma_kernel[(nb64, batch * num_heads)](
+    _bwd_dkdv_tma_kernel[(nb64, batch * num_heads)](
         q8,
         k8,
         v8,
         do8,
         q8t,
-        k8t,
         do8t,
         qs,
         ks,
@@ -928,7 +990,6 @@ def _launch_bwd_prequant(
         lse,
         delta,
         h_arg,
-        dq_acc,
         dk,
         dv,
         seq_len,
@@ -950,14 +1011,23 @@ def _launch_bwd_prequant(
         SCALE_DIV_N=2,
         UNROT_H=hadamard,
         num_warps=4,
-        num_stages=2,
+        num_stages=3,
     )
 
-    dq = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
-    _unpad_bhmd_to_bshd_kernel[(nb64, batch * num_heads)](
-        dq_acc,
-        dq,
+    _bwd_dq_tma_kernel[(nb128, batch * num_heads)](
+        q8,
+        k8,
+        v8,
+        do8,
+        k8t,
+        qs,
+        ks,
+        vs,
+        dos,
+        lse,
+        delta,
         h_arg,
+        dq,
         seq_len,
         m_pad,
         num_heads,
@@ -965,10 +1035,18 @@ def _launch_bwd_prequant(
         dq.stride(0),
         dq.stride(1),
         dq.stride(2),
+        nb128,
+        nb128,
+        sm_scale=sm_scale,
+        sm_scale_log2=sm_scale_log2,
         D=head_dim,
-        BLOCK_M=64,
+        BLOCK_M=128,
+        BLOCK_N=128,
+        SCALE_DIV_M=1,
+        SCALE_DIV_N=1,
         UNROT_H=hadamard,
-        num_warps=4,
+        num_warps=8,
+        num_stages=3,
     )
     return dq, dk, dv
 

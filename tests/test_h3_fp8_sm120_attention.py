@@ -134,6 +134,8 @@ def test_ensure_triton_allocator_respects_contextvar_and_existing() -> None:
 def test_profile_category_classifies_sm120_fp8_attention_kernels() -> None:
     assert h3_profile_category("_fwd_fp8_bshd_kernel") == "attention"
     assert h3_profile_category("_bwd_fp8_fused_tma_kernel") == "attention"
+    assert h3_profile_category("_bwd_dkdv_tma_kernel") == "attention"
+    assert h3_profile_category("_bwd_dq_tma_kernel") == "attention"
     assert h3_profile_category("_bwd_delta_bshd_kernel") == "attention"
 
 

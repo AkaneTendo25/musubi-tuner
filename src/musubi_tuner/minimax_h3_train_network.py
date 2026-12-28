@@ -899,7 +899,7 @@ H3_PROFILE_CATEGORIES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "attention",
         re.compile(
-            r"flash|fmha|fwd_kernel|bwd_kernel|cudnn.*attn|sdp|attention|block_sparse|_fwd_fp8_bshd_kernel|_bwd_fp8_fused_tma_kernel|_bwd_delta_bshd_kernel",
+            r"flash|fmha|fwd_kernel|bwd_kernel|cudnn.*attn|sdp|attention|block_sparse|_fwd_fp8_bshd_kernel|_bwd_fp8_fused_tma_kernel|_bwd_dkdv_tma_kernel|_bwd_dq_tma_kernel|_bwd_delta_bshd_kernel",
             re.IGNORECASE,
         ),
     ),

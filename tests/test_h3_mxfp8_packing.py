@@ -36,7 +36,8 @@ def mock_quant(monkeypatch):
                 assert (rows, cols) == src.shape and (s0, s1) == src.stride()
                 assert q.shape == (mx._round128(rows), mx._round128(cols))
                 assert scales.shape == (q.shape[0], q.shape[1] // 32)
-                assert grid == (q.shape[0] // 8, q.shape[1] // 128)
+                assert kwargs.get("BLOCK_R") == 32
+                assert grid == (q.shape[0] // 32, q.shape[1] // 128)
                 assert (width, blocks) == (q.shape[1], grid[1])
                 assert (pad_rows, pad_cols) == (rows % 128 != 0, cols % 128 != 0)
                 assert not stochastic and seed == 0

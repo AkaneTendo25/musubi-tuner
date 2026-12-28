@@ -375,6 +375,7 @@ if triton is not None and tl is not None:
         out_ptr,
         n_elements,
         BLOCK_SIZE: tl.constexpr,
+        CLAMP_MIN_EPS: tl.constexpr,
     ):
         pid = tl.program_id(0).to(tl.int64)
         step = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
@@ -392,25 +393,29 @@ if triton is not None and tl is not None:
         blk_max = tl.max(acc_max, axis=0)
         any_nan = tl.sum(has_nan, axis=0) > 0
         # IEEE-754 non-negative float32 bit order is strictly monotonic:
-        # 1e-12 (0x2B8CBCCC) < finite < +Inf (0x7F800000) < qNaN (0x7FC00000).
-        bits = tl.where(any_nan, 0x7FC00000, tl.maximum(blk_max.to(tl.int32, bitcast=True), 0x2B8CBCCC))
+        # 0.0 (0x00000000) < 1e-12 (0x2B8CBCCC) < finite < +Inf (0x7F800000) < qNaN (0x7FC00000).
+        val_bits = blk_max.to(tl.int32, bitcast=True)
+        if CLAMP_MIN_EPS:
+            val_bits = tl.maximum(val_bits, 0x2B8CBCCC)
+        bits = tl.where(any_nan, 0x7FC00000, val_bits)
         tl.atomic_max(out_ptr, bits)
 else:  # pragma: no cover
     _abs_max_bf16_kernel = None
 
 
-def _abs_max_bf16(x: torch.Tensor) -> torch.Tensor:
-    """Single-pass fused abs-max clamped to 1e-12, bit-exact to x.abs().max().float().clamp_min(1e-12)."""
-    if triton is None or _abs_max_bf16_kernel is None or not x.is_cuda or x.dtype != torch.bfloat16 or not x.is_contiguous():
-        return x.abs().max().to(torch.float32).clamp_min(1e-12)
+def _abs_max_bf16(x: torch.Tensor, *, clamp_min_eps: bool = True) -> torch.Tensor:
+    """Single-pass fused abs-max, bit-exact to x.abs().max().float() (optionally clamped to 1e-12)."""
     n_elements = x.numel()
     if n_elements == 0:
-        return torch.full((), 1e-12, device=x.device, dtype=torch.float32)
+        return torch.full((), 1e-12 if clamp_min_eps else 0.0, device=x.device, dtype=torch.float32)
+    if triton is None or _abs_max_bf16_kernel is None or not x.is_cuda or x.dtype != torch.bfloat16 or not x.is_contiguous():
+        out = x.abs().max().to(torch.float32)
+        return out.clamp_min(1e-12) if clamp_min_eps else out
     out = torch.zeros((), device=x.device, dtype=torch.int32)
     block_size = 4096
     grid = (min(triton.cdiv(n_elements, block_size), 512),)
     with torch.cuda.device(x.device):
-        _abs_max_bf16_kernel[grid](x, out, n_elements, BLOCK_SIZE=block_size, num_warps=8)
+        _abs_max_bf16_kernel[grid](x, out, n_elements, BLOCK_SIZE=block_size, CLAMP_MIN_EPS=clamp_min_eps, num_warps=8)
     return out.view(torch.float32)
 
 
