@@ -162,7 +162,7 @@ def test_adafactor_counts(triton_cpu):
     opt.step()
     for options in ({"beta1": 0.9}, {"relative_step": True}, {"scale_parameter": True}):
         opt.step_param(p, {**group, **options})
-    for other in (torch.ones(2, 3), torch.ones(3, dtype=p.dtype)):
+    for other in (torch.ones(2, 3), torch.ones(2, 2, 2, dtype=p.dtype)):
         other.grad = torch.ones_like(other)
         opt.step_param(other, group)
     p.grad = torch.ones(3, 2, dtype=p.dtype).t()

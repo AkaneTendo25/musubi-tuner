@@ -274,6 +274,43 @@ def test_mixed_ffn_tail_training_replay_and_resume(monkeypatch, mx_tail, bf_tail
     assert engine.state_dict() == state
 
 
+def test_mxfp8_tail_propagates_mxfp8_dw_with_forward_dx_dw(monkeypatch):
+    from musubi_tuner.minimax_h3 import mxfp8_attention as mx
+
+    seen_flags = []
+
+    def project(x, weight, mx_dx, tma_dw=False, mx_dw=False):
+        seen_flags.append((mx_dx, tma_dw, mx_dw))
+        return torch.nn.functional.linear(x, weight)
+
+    monkeypatch.setattr(mx, "project", project)
+    for mode, expected_dw in (("forward_dx", False), ("forward_dx_dw", True)):
+        seen_flags.clear()
+        model = model_with_blocks(50)
+        args = SimpleNamespace(
+            h3_freeze_blocks=None,
+            h3_freeze_params=None,
+            h3_quartet2_ffn=True,
+            h3_quartet2_backward="nvfp4",
+            h3_quartet2_bf16_tail=0,
+            h3_quartet2_mxfp8_tail=10,
+            h3_attention_mxfp8=mode,
+            seed=42,
+            h3_bf16_tma_dw=False,
+            gradient_checkpointing=False,
+            debug_no_save_weights=True,
+            mem_eff_save=False,
+        )
+        trainer = MiniMaxH3Trainer()
+        trainer._quartet2_backend = backend("nvfp4")
+        monkeypatch.setattr(mx, "install", lambda *_a, **_k: None)
+        monkeypatch.setattr(mx, "seed_mxfp8_dw_rng", lambda *_a, **_k: None)
+        trainer._build_network(args, None, model, None, None)
+        x = torch.randn(1, 4, 128, dtype=torch.bfloat16, requires_grad=True)
+        model.blocks[40].mlp(x).sum().backward()
+        assert seen_flags == [(True, False, expected_dw), (True, False, expected_dw)]
+
+
 def test_mxfp8_tail_limits_and_metadata(monkeypatch):
     from musubi_tuner.minimax_h3 import mxfp8_attention as mx
 

@@ -85,13 +85,14 @@ struct get_candidate_helper<> {
 };
 
 template<float... Candidates>
-__global__ void four_six_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, int64_t nvecs, int cols) {
+__global__ void four_six_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, int64_t nvecs, int cols, int valid_rows) {
     constexpr int NumCandidates = sizeof...(Candidates);
     float global_abs_max = *amax_ptr;
     const int64_t idx = threadIdx.x + static_cast<int64_t>(blockIdx.x) * blockDim.x;
     if(idx >= nvecs) return;
 
-    bf16x8 x = bf16x8::load(x_ptr + idx * 8);
+    const int row = static_cast<int>((idx / 2) / cols);
+    bf16x8 x = (row < valid_rows) ? bf16x8::load(x_ptr + idx * 8) : bf16x8::zeros();
 
     constexpr float inv_scales_max = NumCandidates > 1 ? 1.f / 256.f : 1.f / 448.f;
     constexpr float one_over_six = 1.f / 6.f;
@@ -135,13 +136,19 @@ __global__ void four_six_fp4_kernel(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale
     }
 }
 
-void four_six_fp4(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, long rows, long cols, cudaStream_t stream) {
+void four_six_fp4_padded(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, long padded_rows, long valid_rows, long cols, cudaStream_t stream) {
     if (cols % 128 != 0) throw std::runtime_error("four_six_fp4: cols must be divisible by 128");
-    const int64_t n_vecs = static_cast<int64_t>(rows) * cols / 8;
+    if (padded_rows % 128 != 0) throw std::runtime_error("four_six_fp4: padded_rows must be divisible by 128");
+    if (valid_rows <= 0 || valid_rows > padded_rows) throw std::runtime_error("four_six_fp4: valid_rows must be in [1, padded_rows]");
+    const int64_t n_vecs = static_cast<int64_t>(padded_rows) * cols / 8;
     int block_size = 256;
     int n_blocks = (n_vecs + block_size - 1) / block_size;
-    four_six_fp4_kernel<6.f, 4.f><<<n_blocks, block_size, 0, stream>>>(y_ptr, scale_ptr, global_scale_ptr, x_ptr, amax_ptr, scale_override, n_vecs, cols / 16);
+    four_six_fp4_kernel<6.f, 4.f><<<n_blocks, block_size, 0, stream>>>(y_ptr, scale_ptr, global_scale_ptr, x_ptr, amax_ptr, scale_override, n_vecs, cols / 16, static_cast<int>(valid_rows));
     CUDA_CHECK(cudaGetLastError());
+}
+
+void four_six_fp4(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, long rows, long cols, cudaStream_t stream) {
+    four_six_fp4_padded(y_ptr, scale_ptr, global_scale_ptr, x_ptr, amax_ptr, scale_override, rows, rows, cols, stream);
 }
 
 void rtn_fp4(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_scale_ptr, const nv_bfloat16* x_ptr, const float* amax_ptr, float scale_override, long rows, long cols, cudaStream_t stream) {
@@ -149,6 +156,6 @@ void rtn_fp4(__nv_fp4x4_e2m1* y_ptr, __nv_fp8_e4m3* scale_ptr, float* global_sca
     const int64_t n_vecs = static_cast<int64_t>(rows) * cols / 8;
     int block_size = 256;
     int n_blocks = (n_vecs + block_size - 1) / block_size;
-    four_six_fp4_kernel<6.f><<<n_blocks, block_size, 0, stream>>>(y_ptr, scale_ptr, global_scale_ptr, x_ptr, amax_ptr, scale_override, n_vecs, cols / 16);
+    four_six_fp4_kernel<6.f><<<n_blocks, block_size, 0, stream>>>(y_ptr, scale_ptr, global_scale_ptr, x_ptr, amax_ptr, scale_override, n_vecs, cols / 16, static_cast<int>(rows));
     CUDA_CHECK(cudaGetLastError());
 }

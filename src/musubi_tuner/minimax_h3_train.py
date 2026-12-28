@@ -476,10 +476,11 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
 
             bf16_tail = getattr(args, "h3_quartet2_bf16_tail", 0)
             mx_tail = getattr(args, "h3_quartet2_mxfp8_tail", 0)
+            mx_mode = getattr(args, "h3_attention_mxfp8", "off")
             validate_quartet2_bf16_tail(bf16_tail, len(transformer.blocks), mx_tail)
             transformer.enable_quartet2_ffn(backend)
             if bf16_tail or mx_tail:
-                select_quartet2_bf16_tail(transformer, bf16_tail, mx_tail)
+                select_quartet2_bf16_tail(transformer, bf16_tail, mx_tail, mxfp8_dw=(mx_mode == "forward_dx_dw"))
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
         if mx_mode != "off":
             from musubi_tuner.minimax_h3.mxfp8_attention import MXFP8_DW_MODE, install, seed_mxfp8_dw_rng

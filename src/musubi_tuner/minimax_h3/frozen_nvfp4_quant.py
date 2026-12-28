@@ -367,6 +367,53 @@ def _get_w4a4_stream_state(device: torch.device) -> tuple[torch.Tensor, torch.Te
     return state
 
 
+if triton is not None and tl is not None:
+
+    @triton.jit
+    def _abs_max_bf16_kernel(
+        x_ptr,
+        out_ptr,
+        n_elements,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        step = tl.num_programs(0).to(tl.int64) * BLOCK_SIZE
+        base = pid * BLOCK_SIZE
+        lane = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        acc_max = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        has_nan = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+        while base < n_elements:
+            offs = base + lane
+            mask = offs < n_elements
+            val = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            has_nan = has_nan | (val != val).to(tl.int32)
+            acc_max = tl.maximum(acc_max, tl.abs(val))
+            base += step
+        blk_max = tl.max(acc_max, axis=0)
+        any_nan = tl.sum(has_nan, axis=0) > 0
+        # IEEE-754 non-negative float32 bit order is strictly monotonic:
+        # 1e-12 (0x2B8CBCCC) < finite < +Inf (0x7F800000) < qNaN (0x7FC00000).
+        bits = tl.where(any_nan, 0x7FC00000, tl.maximum(blk_max.to(tl.int32, bitcast=True), 0x2B8CBCCC))
+        tl.atomic_max(out_ptr, bits)
+else:  # pragma: no cover
+    _abs_max_bf16_kernel = None
+
+
+def _abs_max_bf16(x: torch.Tensor) -> torch.Tensor:
+    """Single-pass fused abs-max clamped to 1e-12, bit-exact to x.abs().max().float().clamp_min(1e-12)."""
+    if triton is None or _abs_max_bf16_kernel is None or not x.is_cuda or x.dtype != torch.bfloat16 or not x.is_contiguous():
+        return x.abs().max().to(torch.float32).clamp_min(1e-12)
+    n_elements = x.numel()
+    if n_elements == 0:
+        return torch.full((), 1e-12, device=x.device, dtype=torch.float32)
+    out = torch.zeros((), device=x.device, dtype=torch.int32)
+    block_size = 4096
+    grid = (min(triton.cdiv(n_elements, block_size), 512),)
+    with torch.cuda.device(x.device):
+        _abs_max_bf16_kernel[grid](x, out, n_elements, BLOCK_SIZE=block_size, num_warps=8)
+    return out.view(torch.float32)
+
+
 def _pad_rows_128(x_2d: torch.Tensor) -> tuple[torch.Tensor, int]:
     m, k = x_2d.shape
     m_pad = _round128(m)
@@ -392,15 +439,18 @@ def _linear_w4a4_fwd_op(
     if inputs.ndim < 1 or orig_shape[-1] != width:
         raise ValueError(f"frozen NVFP4 forward expected last dim {width}, got shape {tuple(orig_shape)}")
     x_2d = inputs.reshape(-1, width)
-    if x_2d.shape[0] == 0:
+    m = x_2d.shape[0]
+    if m == 0:
         return inputs.new_empty(orig_shape[:-1] + (rows,))
     from musubi_tuner.minimax_h3.nvfp4.linear import _fp4_mm
     from musubi_tuner.minimax_h3.nvfp4.quant import NVFP4QuantMode, quant_fp4
 
     w_fp4, w_scales, w_gscale = _split_native_payload(payload, rows, width)
-    x_pad, m = _pad_rows_128(x_2d)
-    x_amax = x_pad.abs().max().to(torch.float32).clamp_min(1e-12)
-    x_fp4 = quant_fp4(x_pad, amax=x_amax, scale_override=1.0, mode=NVFP4QuantMode.FOUR_SIX)
+    x_bf16 = x_2d if x_2d.dtype == torch.bfloat16 else x_2d.to(torch.bfloat16)
+    if not x_bf16.is_contiguous():
+        x_bf16 = x_bf16.contiguous()
+    x_amax = _abs_max_bf16(x_bf16)
+    x_fp4 = quant_fp4(x_bf16, amax=x_amax, scale_override=1.0, mode=NVFP4QuantMode.FOUR_SIX, pad_rows=True)
     out = _fp4_mm(
         x_fp4.fp4,
         w_fp4,
@@ -429,22 +479,26 @@ def _linear_w4a4_dx_op(grad_output: torch.Tensor, payload: torch.Tensor, rows: i
     if grad_output.ndim < 1 or orig_shape[-1] != rows:
         raise ValueError(f"frozen NVFP4 backward expected last dim {rows}, got shape {tuple(orig_shape)}")
     g_2d = grad_output.reshape(-1, rows)
-    if g_2d.shape[0] == 0:
+    m = g_2d.shape[0]
+    if m == 0:
         return grad_output.new_empty(orig_shape[:-1] + (width,))
     from musubi_tuner.minimax_h3.nvfp4.linear import _fp4_mm, rerotate_hadamard
     from musubi_tuner.minimax_h3.nvfp4.quant import rht128_quant_eden, rht128_requant
 
     w_fp4, w_scales, w_gscale = _split_native_payload(payload, rows, width)
-    g_pad, m = _pad_rows_128(g_2d)
+    g_bf16 = g_2d if g_2d.dtype == torch.bfloat16 else g_2d.to(torch.bfloat16)
+    if not g_bf16.is_contiguous():
+        g_bf16 = g_bf16.contiguous()
     had_base, scratch_amax, cuda_gen, cpu_gen = _get_w4a4_stream_state(grad_output.device)
     had = rerotate_hadamard(had_base, generator=cuda_gen)[:16, :].contiguous()
     e_seed, wt_seed = torch.randint(0, 2**32, (2,), dtype=torch.int64, generator=cpu_gen).tolist()
     e_ht = rht128_quant_eden(
-        x=g_pad,
+        x=g_bf16,
         h=had,
         seed=e_seed,
         scale_override=_W4A4_BACKWARD_SCALE_OVERRIDE,
         scratch_amax=scratch_amax,
+        pad_rows=True,
     )
     wt_ht = rht128_requant(
         x=w_fp4,

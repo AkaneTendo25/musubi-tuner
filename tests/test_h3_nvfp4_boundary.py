@@ -282,3 +282,13 @@ def test_cache_root_resolves_to_absolute(tmp_path, monkeypatch):
     monkeypatch.delenv("H3_NVFP4_CACHE")
     root = _build._cache_root()
     assert root.is_absolute() and root.name == "nvfp4"
+
+
+def test_quant_layout_padded_rejects_overlapping_outputs():
+    x = torch.empty((1, 128), dtype=torch.bfloat16)
+    o = torch.empty((128, 64), dtype=torch.uint8)
+    s_overlap = o.flatten()[:1024]
+    t = torch.empty((), dtype=torch.float32)
+    amax = torch.ones((), dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="o must not alias s"):
+        quant._check_quant_layout_padded("four_six_fp4_padded", o, s_overlap, t, x, amax)

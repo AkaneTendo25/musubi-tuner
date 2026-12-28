@@ -299,7 +299,15 @@ def test_triton_up_add_cuda_compile_checkpoint_mini_h3_lifecycle() -> None:
         with torch.autocast("cuda", dtype=torch.bfloat16):
             o_ref = m_ref(**inputs)
             l_ref = o_ref.video.float().square().mean() + o_ref.audio.float().square().mean()
-            o_tri = m_tri(**inputs)
+            if step == 2:
+                with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+                    o_tri = m_tri(**inputs)
+                op_names = {evt.key for evt in prof.key_averages()}
+                assert "h3_lora::triton_up_add" in op_names, (
+                    f"h3_lora::triton_up_add was never dispatched inside compiled blocks; saw {sorted(op_names)[:20]}"
+                )
+            else:
+                o_tri = m_tri(**inputs)
             l_tri = o_tri.video.float().square().mean() + o_tri.audio.float().square().mean()
         l_ref.backward()
         l_tri.backward()

@@ -518,20 +518,20 @@ def install_quartet2_ffns(ffns, backend: Quartet2Backend) -> Quartet2Engine:
     return engine
 
 
-def _wrap_mxfp8_linear(layer: nn.Linear) -> None:
+def _wrap_mxfp8_linear(layer: nn.Linear, *, mxfp8_dw: bool = False) -> None:
     from musubi_tuner.minimax_h3.mxfp8_attention import project
 
     original = layer.forward
 
     def forward(x):
         if layer.training and torch.is_grad_enabled():
-            return project(x, layer.weight, True, False, False)
+            return project(x, layer.weight, True, False, mxfp8_dw)
         return original(x)
 
     layer.forward = forward
 
 
-def select_quartet2_bf16_tail(transformer, tail: int, mx_tail: int = 0) -> None:
+def select_quartet2_bf16_tail(transformer, tail: int, mx_tail: int = 0, *, mxfp8_dw: bool = False) -> None:
     """Assign the final FFNs in order to MXFP8 and then BF16 before the first training step."""
     ffns = [block.mlp for block in transformer.blocks]
     validate_quartet2_bf16_tail(tail, len(ffns), mx_tail)
@@ -549,8 +549,8 @@ def select_quartet2_bf16_tail(transformer, tail: int, mx_tail: int = 0) -> None:
         if tail or mx_tail:
             start = len(ffns) - tail - mx_tail
             for ffn in ffns[start : start + mx_tail]:
-                _wrap_mxfp8_linear(ffn.fc1)
-                _wrap_mxfp8_linear(ffn.fc2)
+                _wrap_mxfp8_linear(ffn.fc1, mxfp8_dw=mxfp8_dw)
+                _wrap_mxfp8_linear(ffn.fc2, mxfp8_dw=mxfp8_dw)
             engine._mxfp8_tail_blocks = mx_tail
             for ffn in ffns[start:]:
                 ffn._quartet2_engine = None

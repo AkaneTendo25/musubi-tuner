@@ -213,9 +213,11 @@ class _NativeLib:
     _IN = ctypes.c_int
     _SIG = {
         "h3nvfp4_four_six_fp4": [_VP, _VP, _VP, _VP, _VP, _DB, _LL, _LL, _VP],
+        "h3nvfp4_four_six_fp4_padded": [_VP, _VP, _VP, _VP, _VP, _DB, _LL, _LL, _LL, _VP],
         "h3nvfp4_rtn_fp4": [_VP, _VP, _VP, _VP, _VP, _DB, _LL, _LL, _VP],
         "h3nvfp4_eden_fp4": [_VP, _VP, _VP, _VP, _VP, _DB, _LL, _LL, _LL, _VP],
         "h3nvfp4_rht128_eden": [_VP, _VP, _VP, _VP, _VP, _VP, _VP, _LL, _LL, _LL, _DB, _DB, _IN, _IN, _VP],
+        "h3nvfp4_rht128_eden_padded": [_VP, _VP, _VP, _VP, _VP, _VP, _VP, _LL, _LL, _LL, _LL, _DB, _DB, _IN, _IN, _VP],
         "h3nvfp4_rht128_requant": [_VP, _VP, _VP, _VP, _VP, _VP, _VP, _VP, _VP, _LL, _LL, _LL, _DB, _DB, _IN, _VP],
     }
 
@@ -239,6 +241,14 @@ class _NativeLib:
         self._check(
             "four_six_fp4",
             self._dll.h3nvfp4_four_six_fp4(y, s, global_scale, x, amax, scale_override, rows, cols, ctypes.c_void_p(stream)),
+        )
+
+    def four_six_fp4_padded(self, y, s, global_scale, x, amax, scale_override, padded_rows, valid_rows, cols, *, stream):
+        self._check(
+            "four_six_fp4_padded",
+            self._dll.h3nvfp4_four_six_fp4_padded(
+                y, s, global_scale, x, amax, scale_override, padded_rows, valid_rows, cols, ctypes.c_void_p(stream)
+            ),
         )
 
     def rtn_fp4(self, y, s, global_scale, x, amax, scale_override, rows, cols, *, stream):
@@ -267,6 +277,48 @@ class _NativeLib:
                 x,
                 seed,
                 rows,
+                cols,
+                fp4_max,
+                fp8_max,
+                int(transpose),
+                device,
+                ctypes.c_void_p(stream),
+            ),
+        )
+
+    def rht128_eden_padded(
+        self,
+        y,
+        s,
+        global_scale,
+        scratch,
+        max_scale,
+        h,
+        x,
+        seed,
+        padded_rows,
+        valid_rows,
+        cols,
+        *,
+        fp4_max,
+        fp8_max,
+        transpose,
+        device,
+        stream,
+    ):
+        self._check(
+            "rht128_eden_padded",
+            self._dll.h3nvfp4_rht128_eden_padded(
+                y,
+                s,
+                global_scale,
+                scratch,
+                max_scale,
+                h,
+                x,
+                seed,
+                padded_rows,
+                valid_rows,
                 cols,
                 fp4_max,
                 fp8_max,

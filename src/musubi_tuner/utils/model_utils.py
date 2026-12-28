@@ -325,6 +325,10 @@ def _collect_compile_targets(target_blocks):
 
 def _configure_compile_cache(args: argparse.Namespace, target_count: int) -> None:
     limit = getattr(args, "compile_cache_size_limit", None)
+    if limit is None and getattr(args, "h3_linear_cache_blocks", 0):
+        # @torch.compiler.disable linear-cache boundaries split compiled LoRA wrappers
+        # into a shared resume frame across distinct projection widths and buckets.
+        limit = max(int(getattr(torch._dynamo.config, "cache_size_limit", 8) or 8), 64)
     if getattr(args, "compile_auto_cache_size_limit", False) and target_count:
         automatic = target_count * 2
         limit = (

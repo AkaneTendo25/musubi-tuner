@@ -69,7 +69,7 @@ def _is_power_of_two(value) -> bool:
 
 def _profile_scope(name: str):
     """A ``torch.profiler.record_function`` label while a profiler collects, else a null context."""
-    if getattr(torch.autograd.profiler, "_is_profiler_enabled", False):
+    if not torch.compiler.is_compiling() and getattr(torch.autograd.profiler, "_is_profiler_enabled", False):
         return torch.profiler.record_function(name)
     return nullcontext()
 
@@ -475,7 +475,7 @@ class LoRAModule(torch.nn.Module):
             module_hooks = torch.nn.modules.module
             no_up_hooks = (
                 type(up) is torch.nn.Linear
-                and getattr(up.forward, "__func__", None) is torch.nn.Linear.forward
+                and "forward" not in up.__dict__
                 and up.bias is None
                 and not up._forward_pre_hooks
                 and not up._forward_hooks

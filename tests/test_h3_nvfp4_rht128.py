@@ -111,7 +111,7 @@ def test_launch_cache_per_device_and_specialization(kind):
     assert launch.index("cache.grid_size(device,") < launch.index("auto tmap =") < launch.index("<<<blocks, dim3(32,")
     if kind == "eden":
         assert "template<bool Transpose>\nvoid rht128_eden_launcher" in launch
-        assert "create_xT_tensor_map(x, M, N) : create_x_tensor_map(x, M, N)" in launch
+        assert "create_xT_tensor_map(x, M, N) : create_x_tensor_map(x, valid_M, N)" in launch
     else:
         assert "create_xT_fp4_tensor_map(x, M, N)" in launch
 

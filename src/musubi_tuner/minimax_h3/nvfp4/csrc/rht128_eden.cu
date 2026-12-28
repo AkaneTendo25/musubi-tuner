@@ -145,25 +145,34 @@ template<bool Transpose>
 void rht128_eden_launcher(
     __nv_fp4x2_storage_t* y, __nv_fp8_e4m3* scales_fp8, float* global_scale_ptr,
     nv_bfloat16* scratch_scales, unsigned* max_scale, const nv_bfloat16* h, const nv_bfloat16* x,
-    long seed, float fp4_max, float fp8_max, int M, int N, int device, cudaStream_t stream)
+    long seed, float fp4_max, float fp8_max, int M, int valid_M, int N, int device, cudaStream_t stream)
 {
     if (N % 128 != 0) throw std::runtime_error("rht128_tma: N must be divisible by 128");
     if (M % 128 != 0) throw std::runtime_error("rht128_tma: M must be divisible by 128");
+    if (valid_M <= 0 || valid_M > M) throw std::runtime_error("rht128_tma: valid_M must be in [1, M]");
+    if (Transpose && valid_M != M) throw std::runtime_error("rht128_tma: transposed padded rows are unsupported");
 
     static RhtLaunchCache cache;
     constexpr int smem = 8 * 16 * 128 * 2 * sizeof(nv_bfloat16);
     const int blocks = cache.grid_size(device, rht128_eden_tma_kernel<Transpose>, 32*8, smem);
     CUDA_CHECK(cudaMemsetAsync(max_scale, 0, sizeof(unsigned), stream));
-    auto tmap = Transpose ? create_xT_tensor_map(x, M, N) : create_x_tensor_map(x, M, N);
+    auto tmap = Transpose ? create_xT_tensor_map(x, M, N) : create_x_tensor_map(x, valid_M, N);
     rht128_eden_tma_kernel<Transpose><<<blocks, dim3(32, 8), smem, stream>>>(y, scratch_scales, max_scale, h, tmap, M, N, 1.f / fp4_max);
     CUDA_CHECK(cudaGetLastError());
     launch_eden_convert_scales_kernel(scales_fp8, global_scale_ptr, scratch_scales, max_scale, seed, 1.f / fp8_max, Transpose ? N : M, Transpose ? M / 16 : N / 16, stream);
+}
+
+void transform_rht128_eden_padded(__nv_fp4x2_storage_t* y, __nv_fp8_e4m3* scales_fp8, float* global_scale_ptr,
+    nv_bfloat16* scratch_scales, unsigned* max_scale, const nv_bfloat16* h, const nv_bfloat16* x,
+    long seed, float fp4_max, float fp8_max, int M, int valid_M, int N, bool transpose, int device, cudaStream_t stream)
+{
+    if (transpose) rht128_eden_launcher<true>(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, seed, fp4_max, fp8_max, M, valid_M, N, device, stream);
+    else rht128_eden_launcher<false>(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, seed, fp4_max, fp8_max, M, valid_M, N, device, stream);
 }
 
 void transform_rht128_eden(__nv_fp4x2_storage_t* y, __nv_fp8_e4m3* scales_fp8, float* global_scale_ptr,
     nv_bfloat16* scratch_scales, unsigned* max_scale, const nv_bfloat16* h, const nv_bfloat16* x,
     long seed, float fp4_max, float fp8_max, int M, int N, bool transpose, int device, cudaStream_t stream)
 {
-    if (transpose) rht128_eden_launcher<true>(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, seed, fp4_max, fp8_max, M, N, device, stream);
-    else rht128_eden_launcher<false>(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, seed, fp4_max, fp8_max, M, N, device, stream);
+    transform_rht128_eden_padded(y, scales_fp8, global_scale_ptr, scratch_scales, max_scale, h, x, seed, fp4_max, fp8_max, M, M, N, transpose, device, stream);
 }
