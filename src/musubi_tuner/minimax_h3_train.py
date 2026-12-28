@@ -181,6 +181,22 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
     def _validate_full_finetune_args(self, args: argparse.Namespace) -> None:
         from musubi_tuner.minimax_h3.ref_token_compress import RefVisualCompression
 
+        transition = getattr(args, "h3_resume_precision_transition", None)
+        if transition is not None:
+            if (
+                not getattr(args, "resume", None)
+                or getattr(args, "resume_from_huggingface", False)
+                or not Path(args.resume).is_dir()
+            ):
+                raise ValueError("--h3_resume_precision_transition requires an explicit local --resume directory")
+            if getattr(args, "resume_as_new_shard", False):
+                raise ValueError("--h3_resume_precision_transition conflicts with --resume_as_new_shard")
+            expected = "bf16_to_quartet2" if getattr(args, "h3_quartet2_ffn", False) else "quartet2_to_bf16"
+            if transition != expected:
+                raise ValueError("--h3_resume_precision_transition direction conflicts with --h3_quartet2_ffn")
+            # _init_session randomizes an omitted seed after validation.
+            self._transition_seed = getattr(args, "seed", None)
+
         if getattr(args, "h3_miowtion_backend", "flex") != "flex":
             raise ValueError("--h3_miowtion_backend auto and fa4 are unavailable in dense FFT")
         if RefVisualCompression.from_args(args) != RefVisualCompression():
@@ -700,8 +716,22 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         from musubi_tuner.minimax_h3.quartet2_ffn import register_quartet2_resume_precheck
 
         quartet_enabled = bool(getattr(args, "h3_quartet2_ffn", False))
-        self._quartet2_resume_precheck = register_quartet2_resume_precheck(accelerator, network, quartet_enabled)
+        mxfp8_dw_enabled = getattr(args, "h3_attention_mxfp8", "off") == "forward_dx_dw"
+        self._quartet2_resume_precheck = register_quartet2_resume_precheck(
+            accelerator,
+            network,
+            quartet_enabled,
+            resume_precision_transition=getattr(args, "h3_resume_precision_transition", None),
+            seed=getattr(self, "_transition_seed", getattr(args, "seed", None)),
+        )
+        self._mxfp8_dw_resume_precheck = None
+        if mxfp8_dw_enabled:
+            from musubi_tuner.minimax_h3.mxfp8_attention import register_mxfp8_dw_resume_precheck
+
+            self._mxfp8_dw_resume_precheck = register_mxfp8_dw_resume_precheck(accelerator)
         self._dense_state_hooks = register_dense_state_hooks(accelerator, network, self._dense_optimizer)
+        if self._quartet2_resume_precheck.transition is not None:
+            self._dense_state_hooks.resume_precheck = self._quartet2_resume_precheck
         if quartet_enabled:
             from musubi_tuner.minimax_h3.quartet2_ffn import register_quartet2_state_hooks
 
@@ -711,11 +741,17 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
         else:
             from musubi_tuner.minimax_h3.quartet2_ffn import register_quartet2_disabled_state_hooks
 
-            self._quartet2_state_hooks = register_quartet2_disabled_state_hooks(accelerator, network)
-        if getattr(args, "h3_attention_mxfp8", "off") == "forward_dx_dw":
+            self._quartet2_state_hooks = register_quartet2_disabled_state_hooks(
+                accelerator, network, resume_precheck=self._quartet2_resume_precheck
+            )
+        if mxfp8_dw_enabled:
             from musubi_tuner.minimax_h3.mxfp8_attention import register_mxfp8_dw_state_hooks
 
-            self._mxfp8_dw_state_hooks = register_mxfp8_dw_state_hooks(accelerator)
+            self._mxfp8_dw_state_hooks = register_mxfp8_dw_state_hooks(accelerator, resume_precheck=self._mxfp8_dw_resume_precheck)
+        else:
+            from musubi_tuner.minimax_h3.mxfp8_attention import register_mxfp8_dw_disabled_save_hook
+
+            self._mxfp8_dw_state_hooks = register_mxfp8_dw_disabled_save_hook(accelerator)
         return super()._register_hooks_and_resume(args, accelerator, network)
 
     @staticmethod
@@ -746,6 +782,10 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
 
     def extra_metadata(self, args: argparse.Namespace) -> dict:
         metadata = super().extra_metadata(args)
+        if getattr(args, "h3_resume_precision_transition", None):
+            metadata["ss_h3_resume_precision_transition"] = args.h3_resume_precision_transition
+            if getattr(self, "_resume_recovered_step", None) is not None:
+                metadata["ss_h3_resume_precision_transition_step"] = str(self._resume_recovered_step)
         metadata.update(
             {
                 "ss_training_type": "full_finetune",

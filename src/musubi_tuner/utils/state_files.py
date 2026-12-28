@@ -35,6 +35,8 @@ def is_complete_state_dir(state_dir: str, process_index: int | None = None) -> b
         return False
 
     manifest = load_state_manifest(state_dir)
+    if manifest is None and os.path.lexists(os.path.join(state_dir, STATE_MANIFEST_NAME)):
+        return False
     if manifest is not None:
         files = manifest.get("files")
         if not isinstance(files, list) or not all(

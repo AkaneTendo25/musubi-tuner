@@ -16,12 +16,48 @@ from safetensors import safe_open
 from safetensors.torch import _getdtype
 
 from musubi_tuner.utils.safetensors_utils import mem_eff_save_file
+from musubi_tuner.utils.state_files import is_complete_state_dir, load_state_manifest
 
 
 MANIFEST = "h3_dense_state.json"
 INCOMPLETE = "h3_dense_state.incomplete"
 FORMAT_VERSION = 1
 logger = logging.getLogger(__name__)
+
+
+def _read_manifest(directory):
+    manifest = json.loads((directory / MANIFEST).read_text(encoding="utf-8"))
+    if (
+        not isinstance(manifest, dict)
+        or type(manifest.get("format_version")) is not int
+        or manifest["format_version"] != FORMAT_VERSION
+    ):
+        raise ValueError("unsupported dense H3 state format")
+    if "quartet2_enabled" in manifest and type(manifest["quartet2_enabled"]) is not bool:
+        raise ValueError("invalid dense H3 quartet2_enabled value")
+    return manifest
+
+
+def verify_dense_source_precision(directory: Path, sidecar: Path, *, quartet2: bool):
+    """Check precision evidence before Accelerate can restore any tensors."""
+    if not (directory / MANIFEST).is_file() or not is_complete_state_dir(str(directory), process_index=0):
+        raise ValueError("precision transition requires a complete dense H3 state")
+    manifest = _read_manifest(directory)
+    if "quartet2_enabled" in manifest:
+        if manifest["quartet2_enabled"] is not quartet2:
+            raise ValueError("dense H3 source precision conflicts with transition")
+    else:
+        for folder in (directory, directory.parent):
+            path = folder / "effective_config.json"
+            if path.is_file():
+                config = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(config, dict) or config.get("h3_quartet2_ffn", quartet2) is not quartet2:
+                    raise ValueError("effective_config.json conflicts with dense H3 source precision")
+    if sidecar.exists() != quartet2 or (quartet2 and not sidecar.is_file()):
+        raise ValueError("Quartet-II RNG sidecar conflicts with dense H3 source precision")
+    state_manifest = load_state_manifest(str(directory))
+    if state_manifest is not None and (sidecar.name in state_manifest.get("files", ())) is not quartet2:
+        raise ValueError("state_manifest.json conflicts with dense H3 source precision")
 
 
 def canonical_name(name):
@@ -145,6 +181,7 @@ def install_adafactor_state_restore(optimizer):
 
 class DenseStateHooks:
     def __init__(self, accelerator, network, optimizer):
+        self.resume_precheck = None
         self.accelerator = accelerator
         self.network = accelerator.unwrap_model(network)
         self.transformer = self.network.transformer
@@ -201,6 +238,7 @@ class DenseStateHooks:
                 state = logical_state(self.transformer)
                 manifest = {
                     "format_version": FORMAT_VERSION,
+                    "quartet2_enabled": getattr(self.transformer, "_quartet2_engine", None) is not None,
                     "tensors": {name: {"shape": list(tensor.shape), "dtype": str(tensor.dtype)} for name, tensor in state.items()},
                     "optimizer_groups": optimizer_signature(self.transformer, self.optimizer),
                     "h3_apollo_mini": bool(getattr(self.optimizer, "_h3_apollo_mini", False)),
@@ -230,9 +268,14 @@ class DenseStateHooks:
         manifest = None
         apollo_enabled = bool(getattr(self.optimizer, "_h3_apollo_mini", False))
         if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if manifest.get("format_version") != FORMAT_VERSION:
-                raise ValueError("unsupported dense H3 state format")
+            manifest = _read_manifest(directory)
+            engine = getattr(self.transformer, "_quartet2_engine", None)
+            source_enabled = engine is not None
+            if self.resume_precheck is not None:
+                self.resume_precheck.require_pending(engine, directory)
+                source_enabled = self.resume_precheck.transition == "quartet2_to_bf16"
+            if manifest.get("quartet2_enabled", source_enabled) is not source_enabled:
+                raise ValueError("dense H3 checkpoint Quartet-II precision mismatch")
             if manifest.get("tensors") != expected:
                 raise ValueError("dense H3 checkpoint tensor names/shapes/dtypes do not match the current transformer")
             if manifest.get("optimizer_groups") != optimizer_signature(self.transformer, self.optimizer):

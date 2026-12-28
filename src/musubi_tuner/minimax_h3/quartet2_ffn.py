@@ -294,6 +294,10 @@ def load_quartet2_backend(device, backward="nvfp4") -> Quartet2Backend:
         ) from exc
 
 
+def _transition_root(seed):
+    return hashlib.sha256(struct.pack("<Q", seed)).digest()
+
+
 class Quartet2Engine:
     def __init__(self, backend: Quartet2Backend):
         self.backend = backend
@@ -312,6 +316,7 @@ class Quartet2Engine:
         if device.type == "cuda":
             root.update(bytes(torch.cuda.get_rng_state(device).tolist()))
         self._root = root.digest()
+        self._root_seed = None
         self._next = 0
         self._bf16_tail_blocks = 0
         self._mxfp8_tail_blocks = 0
@@ -402,6 +407,8 @@ class Quartet2Engine:
     def state_dict(self):
         with self._lock:
             state = {"version": 2, "backward": self.backward, "root": self._root.hex(), "next_invocation": self._next}
+            if self._root_seed is not None:
+                state["root_seed"] = self._root_seed
             if self._mxfp8_tail_blocks:
                 state.update(
                     version=4,
@@ -413,14 +420,24 @@ class Quartet2Engine:
                 state.update(version=3, bf16_tail_blocks=self._bf16_tail_blocks, main_block_count=self._main_block_count)
             return state
 
-    def validate_state_dict(self, state):
+    @staticmethod
+    def validate_saved_state(state):
         try:
+            if not isinstance(state, dict):
+                raise ValueError("expected RNG object")
             root = bytes.fromhex(state["root"])
+            # Original states store the full root directly without a seed.
+            if "root_seed" in state:
+                seed = state["root_seed"]
+                if type(seed) is not int or not 0 <= seed < _LIMIT or _transition_root(seed) != root:
+                    raise ValueError("invalid RNG root seed")
             value = state["next_invocation"]
             version = state["version"]
             if type(version) is not int or version not in (1, 2, 3, 4) or len(root) != 32:
                 raise ValueError("unsupported RNG state version or root")
             saved_backward = "nvfp4" if version == 1 else state["backward"]
+            if version == 1 and state.get("backward", "nvfp4") != "nvfp4":
+                raise ValueError("invalid legacy backward precision")
             if saved_backward not in ("nvfp4", "mxfp8"):
                 raise ValueError("invalid saved backward precision")
             if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < _LIMIT:
@@ -444,6 +461,10 @@ class Quartet2Engine:
                 raise ValueError("unexpected BF16 tail selection in legacy state")
         except (KeyError, TypeError, ValueError) as exc:
             raise RuntimeError("invalid Quartet-II training RNG state") from exc
+        return root, value, saved_backward, saved_mx, saved_tail, saved_blocks
+
+    def validate_state_dict(self, state):
+        root, value, saved_backward, saved_mx, saved_tail, saved_blocks = self.validate_saved_state(state)
         if saved_backward != self.backward:
             raise RuntimeError(f"Quartet-II resume backward precision mismatch: state={saved_backward}, current={self.backward}")
         if saved_mx != self._mxfp8_tail_blocks:
@@ -456,6 +477,7 @@ class Quartet2Engine:
         root, value = self.validate_state_dict(state)
         with self._lock:
             self._root, self._next = root, value
+            self._root_seed = state.get("root_seed")
 
 
 def install_quartet2_ffns(ffns, backend: Quartet2Backend) -> Quartet2Engine:
@@ -546,37 +568,77 @@ def _read_resume_state(input_dir):
         raise RuntimeError("cannot read Quartet-II training RNG state") from exc
 
 
+def _initial_transition_state(engine, directory, seed):
+    """Use positive resume_metadata.json global_step, then scheduler last_epoch, then zero.
+
+    The first eight SHA-256 bytes (little endian) depend only on seed and
+    step. Expanding that seed to the native 32-byte root consumes no RNG.
+    """
+    from musubi_tuner.training.resume_utils import recover_global_step
+
+    step = recover_global_step(str(directory))
+    payload = f"h3-quartet2:{0 if seed is None else seed}:{step}".encode("ascii")
+    root_seed = int.from_bytes(hashlib.sha256(payload).digest()[:8], "little")
+    return dict(engine.state_dict(), root_seed=root_seed, root=_transition_root(root_seed).hex(), next_invocation=0)
+
+
 class _ResumePrecheck:
-    def __init__(self, engine):
+    def __init__(self, engine, transition=None, seed=None, main_block_count=None):
         self.engine = engine
+        self.transition = transition
+        self.seed = seed
+        self.main_block_count = main_block_count
         self.pending = None
 
     def check(self, _models, input_dir):
         self.pending = None
-        if self.engine is None:
+        if self.transition is not None:
+            from musubi_tuner.training.h3_dense_state import verify_dense_source_precision
+
+            directory = Path(input_dir)
+            source_enabled = self.engine is None
+            expected = "quartet2_to_bf16" if source_enabled else "bf16_to_quartet2"
+            if self.transition != expected:
+                raise ValueError("Quartet-II transition direction does not match target")
+            verify_dense_source_precision(directory, directory / _STATE_FILE, quartet2=source_enabled)
+            if source_enabled:
+                state = _read_resume_state(directory)
+                _, _, _, _, _, saved_blocks = Quartet2Engine.validate_saved_state(state)
+                if saved_blocks is not None and self.main_block_count is not None and saved_blocks != self.main_block_count:
+                    raise RuntimeError("Quartet-II resume BF16 tail selection mismatch")
+            else:
+                state = _initial_transition_state(self.engine, directory, self.seed)
+                self.engine.validate_state_dict(state)
+        elif self.engine is None:
             if (Path(input_dir) / _STATE_FILE).is_file():
                 raise RuntimeError("Quartet-II training state requires --h3_quartet2_ffn on resume")
             return
-        state = _read_resume_state(input_dir)
-        self.engine.validate_state_dict(state)
+        else:
+            state = _read_resume_state(input_dir)
+            self.engine.validate_state_dict(state)
         self.pending = (Path(input_dir).resolve(), state)
 
-    def consume(self, engine, input_dir):
+    def require_pending(self, engine, input_dir):
         if engine is not self.engine or self.pending is None or self.pending[0] != Path(input_dir).resolve():
             raise RuntimeError("Quartet-II resume precheck is missing or belongs to a different state")
+
+    def consume(self, engine, input_dir):
+        self.require_pending(engine, input_dir)
         _, state = self.pending
         self.pending = None
         return state
 
 
-def register_quartet2_resume_precheck(accelerator, network, enabled):
+def register_quartet2_resume_precheck(accelerator, network, enabled, *, resume_precision_transition=None, seed=None):
+    transformer = accelerator.unwrap_model(network).transformer
+    blocks = getattr(transformer, "blocks", None)
+    main_block_count = len(blocks) if blocks is not None else None
     engine = None
     if enabled:
-        transformer = accelerator.unwrap_model(network).transformer
         engine = getattr(transformer, "_quartet2_engine", None)
         if engine is None:
             raise RuntimeError("Quartet-II resume precheck requires the installed engine")
-    guard = _ResumePrecheck(engine)
+    guard = _ResumePrecheck(engine, resume_precision_transition, seed, main_block_count=main_block_count)
     guard.handle = accelerator.register_load_state_pre_hook(guard.check)
     return guard
 
@@ -598,7 +660,7 @@ def register_quartet2_state_hooks(accelerator, network, *, resume_precheck=None)
     return (accelerator.register_save_state_pre_hook(save_hook), accelerator.register_load_state_pre_hook(load_hook))
 
 
-def register_quartet2_disabled_state_hooks(accelerator, network):
+def register_quartet2_disabled_state_hooks(accelerator, network, *, resume_precheck=None):
     unwrapped_network = accelerator.unwrap_model(network)
 
     def save_hook(models, _weights, output_dir):
@@ -606,6 +668,9 @@ def register_quartet2_disabled_state_hooks(accelerator, network):
             (Path(output_dir) / _STATE_FILE).unlink(missing_ok=True)
 
     def load_hook(_models, input_dir):
+        if resume_precheck is not None and resume_precheck.transition == "quartet2_to_bf16":
+            resume_precheck.consume(None, input_dir)
+            return
         if (Path(input_dir) / _STATE_FILE).is_file():
             raise RuntimeError("Quartet-II training state requires --h3_quartet2_ffn on resume")
 

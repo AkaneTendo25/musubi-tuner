@@ -59,17 +59,23 @@ class _DwSrSeedStream:
             return {"version": 1, "root": self._root, "counter": self._counter}
 
     def load_state_dict(self, state: dict[str, int]) -> None:
-        if (
-            not isinstance(state, dict)
-            or state.get("version") != 1
-            or type(state.get("root")) is not int
-            or type(state.get("counter")) is not int
-            or state["counter"] < 0
-        ):
-            raise ValueError("invalid MXFP8 dW SR RNG state")
+        validate_mxfp8_dw_rng_state_dict(state)
         with self._lock:
             self._root = state["root"] & 0xFFFFFFFFFFFFFFFF
             self._counter = state["counter"]
+
+
+def validate_mxfp8_dw_rng_state_dict(state: dict[str, int]) -> None:
+    if (
+        not isinstance(state, dict)
+        or type(state.get("version")) is not int
+        or state["version"] != 1
+        or type(state.get("root")) is not int
+        or not 0 <= state["root"] < (1 << 64)
+        or type(state.get("counter")) is not int
+        or state["counter"] < 0
+    ):
+        raise ValueError("invalid MXFP8 dW SR RNG state")
 
 
 _dw_sr_seeds = _DwSrSeedStream()
@@ -93,7 +99,43 @@ def load_mxfp8_dw_rng_state_dict(state: dict[str, int]) -> None:
 _DW_RNG_STATE_FILE = "h3_mxfp8_dw_rng.json"
 
 
-def register_mxfp8_dw_state_hooks(accelerator):
+def _read_mxfp8_dw_rng_state(input_dir) -> dict[str, int]:
+    path = Path(input_dir) / _DW_RNG_STATE_FILE
+    if not path.is_file():
+        raise RuntimeError(f"missing MXFP8 dW SR RNG state: {_DW_RNG_STATE_FILE}")
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("cannot read MXFP8 dW SR RNG state") from exc
+    validate_mxfp8_dw_rng_state_dict(state)
+    return state
+
+
+class _Mxfp8DwResumePrecheck:
+    def __init__(self):
+        self.pending = None
+
+    def check(self, _models, input_dir):
+        self.pending = None
+        state = _read_mxfp8_dw_rng_state(input_dir)
+        self.pending = (Path(input_dir).resolve(), state)
+
+    def consume(self, input_dir):
+        if self.pending is None or self.pending[0] != Path(input_dir).resolve():
+            raise RuntimeError("MXFP8 dW resume precheck is missing or belongs to a different state")
+        _, state = self.pending
+        self.pending = None
+        return state
+
+
+def register_mxfp8_dw_resume_precheck(accelerator):
+    """Prevalidate the MXFP8 dW RNG sidecar before weights or other states are mutated."""
+    guard = _Mxfp8DwResumePrecheck()
+    guard.handle = accelerator.register_load_state_pre_hook(guard.check)
+    return guard
+
+
+def register_mxfp8_dw_state_hooks(accelerator, *, resume_precheck=None):
     """Persist and restore the MXFP8 dW stochastic-rounding seed stream across checkpoint resume."""
 
     def save_hook(_models, _weights, output_dir):
@@ -101,16 +143,20 @@ def register_mxfp8_dw_state_hooks(accelerator):
             (Path(output_dir) / _DW_RNG_STATE_FILE).write_text(json.dumps(mxfp8_dw_rng_state_dict()), encoding="utf-8")
 
     def load_hook(_models, input_dir):
-        path = Path(input_dir) / _DW_RNG_STATE_FILE
-        if not path.is_file():
-            raise RuntimeError(f"missing MXFP8 dW SR RNG state: {_DW_RNG_STATE_FILE}")
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise RuntimeError("cannot read MXFP8 dW SR RNG state") from exc
+        state = _read_mxfp8_dw_rng_state(input_dir) if resume_precheck is None else resume_precheck.consume(input_dir)
         load_mxfp8_dw_rng_state_dict(state)
 
     return (accelerator.register_save_state_pre_hook(save_hook), accelerator.register_load_state_pre_hook(load_hook))
+
+
+def register_mxfp8_dw_disabled_save_hook(accelerator):
+    """Remove stale MXFP8 dW RNG sidecars when saving in a non-stochastic attention mode."""
+
+    def save_hook(_models, _weights, output_dir):
+        if accelerator.is_main_process:
+            (Path(output_dir) / _DW_RNG_STATE_FILE).unlink(missing_ok=True)
+
+    return accelerator.register_save_state_pre_hook(save_hook)
 
 
 def preflight(device: torch.device, mode: str | None = None) -> None:

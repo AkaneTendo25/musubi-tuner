@@ -2051,6 +2051,12 @@ def create_network_parser() -> argparse.ArgumentParser:
 
 def setup_fft_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser = setup_network_parser(parser)
+    parser.add_argument(
+        "--h3_resume_precision_transition",
+        choices=("bf16_to_quartet2", "quartet2_to_bf16"),
+        default=None,
+        help="Change FFN precision on local dense resume. Quartet-II starts at invocation zero using the run seed and saved global step (each defaults to zero).",
+    )
     parser.description = "Full-parameter BF16 training for MiniMax H3 FL2VA and Ref2VA"
     parser.add_argument("--full_fp16", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--full_bf16", action="store_true", help="train MiniMax H3 weights directly in BF16")

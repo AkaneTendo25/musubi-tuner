@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from musubi_tuner.gui_dashboard.h3_fft_advanced import H3_FFT_ADVANCED_FLAGS, parse_h3_fft_advanced
-from musubi_tuner.gui_dashboard.h3_flag_registry import TRAINING_CLI_ONLY
+from musubi_tuner.gui_dashboard.h3_flag_registry import DENSE_CLI_ONLY, TRAINING_CLI_ONLY
 from musubi_tuner.minimax_h3_train import create_parser as dense_parser
 from musubi_tuner.minimax_h3_generate_video import create_parser as inference_parser
 from musubi_tuner.minimax_h3_cache_latents import create_parser as latent_parser
@@ -513,7 +513,7 @@ SHARED_VALUES = {
     ("factory", "expected"),
     [
         (create_parser, TRAIN_OPTIONS | TRAINING_CLI_ONLY),
-        (dense_parser, TRAIN_OPTIONS | TRAINING_CLI_ONLY | DENSE_ADDITIONS),
+        (dense_parser, TRAIN_OPTIONS | TRAINING_CLI_ONLY | DENSE_ADDITIONS | DENSE_CLI_ONLY),
         (latent_parser, LATENT_OPTIONS),
         (text_parser, TEXT_OPTIONS),
         (inference_parser, INFERENCE_OPTIONS),

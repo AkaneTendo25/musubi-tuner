@@ -631,15 +631,17 @@ class NetworkTrainer:
         if not args.resume:
             self._resume_state_dir = None
             self._resume_rng_state = None
+            self._resume_recovered_step = None
             return 0
 
         if not args.resume_from_huggingface:
             logger.info(f"resume training from local state: {args.resume}")
             validate_resume_state_dir(args.resume, accelerator.process_index, accelerator.num_processes)
+            saved_step = recover_global_step(args.resume, strict=True)
             self._load_resume_state(accelerator, args, args.resume)
             self._resume_rng_state = capture_training_rng_state()
             self._resume_state_dir = args.resume
-            saved_step = recover_global_step(args.resume, strict=True)
+            self._resume_recovered_step = saved_step
             # The optimizer/scheduler/RNG stay restored; only the new dataset
             # starts at local step zero, so the loop ignores old cursor metadata.
             return 0 if new_shard else saved_step
