@@ -5045,6 +5045,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 raise ValueError("Visual token compression requires Ref2VA or Ref2VA omni")
         self._h3_nan_guard_enabled = self._resolve_h3_nan_guard_enabled(args)
         self._validate_fused_precision(args)
+        if getattr(args, "h3_quartet2_attention", False) and not getattr(args, "h3_quartet2_ffn", False):
+            raise ValueError("--h3_quartet2_attention requires --h3_quartet2_ffn")
         if getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4":
             raise ValueError("--h3_quartet2_backward supports nvfp4 only")
         if getattr(args, "h3_quartet2_mxfp8_tail", 0) != 0 and not getattr(args, "h3_quartet2_ffn", False):

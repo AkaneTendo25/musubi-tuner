@@ -262,6 +262,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 raise ValueError("--h3_linear_cache_blocks with --h3_attention_mxfp8 supports --h3_linear_cache_mode fc1 only")
         if (
             getattr(args, "h3_quartet2_ffn", False)
+            or getattr(args, "h3_quartet2_attention", False)
             or getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4"
             or getattr(args, "h3_quartet2_bf16_tail", 0) != 0
             or getattr(args, "h3_quartet2_mxfp8_tail", 0) != 0
@@ -481,9 +482,9 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             mx_tail = getattr(args, "h3_quartet2_mxfp8_tail", 0)
             mx_mode = getattr(args, "h3_attention_mxfp8", "off")
             validate_quartet2_bf16_tail(bf16_tail, len(transformer.blocks), mx_tail)
-            transformer.enable_quartet2_ffn(backend)
+            transformer.enable_quartet2_ffn(backend, attention=getattr(args, "h3_quartet2_attention", False))
             if bf16_tail or mx_tail:
-                select_quartet2_bf16_tail(transformer, bf16_tail, mx_tail, mxfp8_dw=(mx_mode == "forward_dx_dw"))
+                select_quartet2_bf16_tail(transformer, bf16_tail, mx_tail, mx_mode=mx_mode)
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
         if mx_mode != "off":
             from musubi_tuner.minimax_h3.mxfp8_attention import MXFP8_DW_MODE, install, seed_mxfp8_dw_rng
@@ -491,7 +492,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             if mx_mode == MXFP8_DW_MODE:
                 raw_seed = getattr(args, "seed", None)
                 seed_mxfp8_dw_rng(0 if raw_seed is None else int(raw_seed))
-            install(transformer, mx_mode)
+            if not getattr(args, "h3_quartet2_attention", False):
+                install(transformer, mx_mode)
             logger.info("MiniMax H3 MXFP8 attention training mode: %s", mx_mode)
         if getattr(args, "h3_bf16_tma_dw", False):
             wrapped = transformer.set_bf16_tma_dw(True)
@@ -799,6 +801,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 "ss_block_swap_trainable_ring": str(args.block_swap_trainable_ring),
                 "ss_h3_defer_ring_writeback": str(getattr(args, "h3_defer_ring_writeback", False)),
                 "ss_h3_quartet2_ffn": str(bool(getattr(args, "h3_quartet2_ffn", False))),
+                "ss_h3_quartet2_attention": str(bool(getattr(args, "h3_quartet2_attention", False))),
                 "ss_h3_quartet2_backward": (
                     getattr(args, "h3_quartet2_backward", "nvfp4") if getattr(args, "h3_quartet2_ffn", False) else "disabled"
                 ),

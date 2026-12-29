@@ -533,6 +533,25 @@ class MiniMaxH3AdaLNProjection(nn.Module):
         return self.linear(activated)
 
 
+def _quartet2_input(hidden_states: torch.Tensor, label: str) -> torch.Tensor:
+    device_type = hidden_states.device.type
+    if device_type not in ("cpu", "cuda"):
+        raise RuntimeError(f"Quartet-II {label} requires CUDA")
+    autocast = torch.is_autocast_enabled(device_type)
+    if autocast and torch.get_autocast_dtype(device_type) != torch.bfloat16:
+        raise RuntimeError(f"Quartet-II {label} requires BF16 autocast")
+    if hidden_states.dtype == torch.float32:
+        if not autocast:
+            raise RuntimeError(f"Quartet-II {label} accepts FP32 inputs only under BF16 autocast")
+        hidden_bf16 = hidden_states.to(torch.bfloat16)
+    elif hidden_states.dtype == torch.bfloat16:
+        hidden_bf16 = hidden_states
+    else:
+        raise RuntimeError(f"Quartet-II {label} requires BF16 input, or FP32 with BF16 autocast")
+
+    return hidden_bf16
+
+
 class MiniMaxH3Attention(nn.Module):
     _masked_fallback_warned = False
 
@@ -569,6 +588,7 @@ class MiniMaxH3Attention(nn.Module):
         # outside torch.compile, where both are the same eager code.
         self.opaque_attention = False
         self.attention_cache_enabled = False
+        self._quartet2_engine = None
         self.inner_dim = heads * head_dim
         self.qkv_proj = nn.Linear(hidden_size, 3 * self.inner_dim, bias=False)
         self.q_norm = nn.RMSNorm(head_dim, eps=qk_norm_eps)
@@ -655,14 +675,36 @@ class MiniMaxH3Attention(nn.Module):
             core = self._attention_core_opaque if self.opaque_attention else self._attention_core
             hidden_states = core(query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata)
         with h3_profile_scope("h3.out"):
-            return self.out_proj(hidden_states)
+            return self.project_out(hidden_states)
+
+    def _project_quartet2(self, x: torch.Tensor, layer: nn.Linear, projection: int) -> torch.Tensor:
+        if x.ndim < 2 or x.shape[-1] != layer.in_features:
+            raise ValueError("Quartet-II attention received an incompatible input shape")
+        flat = _quartet2_input(x, "attention").contiguous().view(-1, layer.in_features)
+        rows = flat.shape[0]
+        if rows == 0:
+            raise ValueError("Quartet-II attention does not support zero rows")
+        padding = (-rows) % 128
+        if padding:
+            flat = F.pad(flat, (0, 0, 0, padding))
+        out = self._quartet2_engine.project(flat, layer.weight, projection)
+        return out[:rows].reshape(*x.shape[:-1], layer.out_features)
+
+    def project_out(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self._quartet2_engine is not None and self.training and torch.is_grad_enabled():
+            return self._project_quartet2(hidden_states, self.out_proj, 3)
+        return self.out_proj(hidden_states)
 
     def project_qkv(
         self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Projected, normalised and rotated ``[B, S, heads, head_dim]`` Q/K plus V."""
         with h3_profile_scope("h3.qkv"):
-            query, key, value = self.qkv_proj(hidden_states).chunk(3, dim=-1)
+            if self._quartet2_engine is not None and self.training and torch.is_grad_enabled():
+                qkv = self._project_quartet2(hidden_states, self.qkv_proj, 2)
+            else:
+                qkv = self.qkv_proj(hidden_states)
+            query, key, value = qkv.chunk(3, dim=-1)
         query = query.unflatten(-1, (self.heads, self.head_dim))
         key = key.unflatten(-1, (self.heads, self.head_dim))
         value = materialize_wide_view(value).unflatten(-1, (self.heads, self.head_dim))
@@ -949,20 +991,7 @@ class MiniMaxH3FeedForward(nn.Module):
             raise RuntimeError("Quartet-II FFN cannot use chunking or checkpoint keep=mlp")
         if hidden_states.ndim < 2 or hidden_states.shape[-1] != self.fc1.in_features:
             raise ValueError("Quartet-II FFN received an incompatible input shape")
-        device_type = hidden_states.device.type
-        if device_type not in ("cpu", "cuda"):
-            raise RuntimeError("Quartet-II FFN requires CUDA")
-        autocast = torch.is_autocast_enabled(device_type)
-        if autocast and torch.get_autocast_dtype(device_type) != torch.bfloat16:
-            raise RuntimeError("Quartet-II FFN requires BF16 autocast")
-        if hidden_states.dtype == torch.float32:
-            if not autocast:
-                raise RuntimeError("Quartet-II FFN accepts FP32 inputs only under BF16 autocast")
-            hidden_bf16 = hidden_states.to(torch.bfloat16)
-        elif hidden_states.dtype == torch.bfloat16:
-            hidden_bf16 = hidden_states
-        else:
-            raise RuntimeError("Quartet-II FFN requires BF16 input, or FP32 with BF16 autocast")
+        hidden_bf16 = _quartet2_input(hidden_states, "FFN")
 
         # These are the only activation materializations: one contiguous flatten,
         # one whole-FFN row pad, and a contiguous FC2 input if necessary.
@@ -1166,7 +1195,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
                             query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata
                         )
                     with h3_profile_scope("h3.out"):
-                        attention = attn.out_proj(attention)
+                        attention = attn.project_out(attention)
                 else:
                     attention = attn(norm_hidden_states, rotary_emb, attention_mask, attention_mask_is_padding, varlen_metadata)
             with h3_profile_scope("h3.gate"):
@@ -1414,6 +1443,8 @@ class MiniMaxH3Transformer(nn.Module):
         before; only activations change.
         """
         keep = validate_checkpoint_keep(keep)
+        if self._quartet2_engine is not None and self._quartet2_engine._attention_enabled and keep not in {"none", "attention"}:
+            raise ValueError("Quartet-II attention cannot use checkpoint keep=qkv/adaln/mlp")
         if keep == "mlp" and self._quartet2_engine is not None:
             raise ValueError("Quartet-II FFN cannot use checkpoint keep=mlp")
         attention_modes = {
@@ -1615,15 +1646,19 @@ class MiniMaxH3Transformer(nn.Module):
             if isinstance(module, MiniMaxH3FeedForward):
                 module.fused_swiglu = True
 
-    def enable_quartet2_ffn(self, backend) -> None:
-        """Install the training projection on main-block FFNs only."""
+    def enable_quartet2_ffn(self, backend, *, attention: bool = False) -> None:
+        """Install one shared training engine on main blocks only."""
+        if attention and self.checkpoint_keep not in {"none", "attention"}:
+            raise ValueError("Quartet-II attention cannot use checkpoint keep=qkv/adaln/mlp")
         if self._quartet2_engine is not None:
             raise ValueError("Quartet-II FFN is already enabled")
         if self.checkpoint_keep == "mlp":
             raise ValueError("Quartet-II FFN cannot use checkpoint keep=mlp")
         from musubi_tuner.minimax_h3.quartet2_ffn import install_quartet2_ffns
 
-        self._quartet2_engine = install_quartet2_ffns([block.mlp for block in self.blocks], backend)
+        self._quartet2_engine = install_quartet2_ffns(
+            [block.mlp for block in self.blocks], backend, attns=[block.attn for block in self.blocks] if attention else None
+        )
 
     def set_swiglu_chunk_rows(self, rows: int) -> None:
         if rows < 0:

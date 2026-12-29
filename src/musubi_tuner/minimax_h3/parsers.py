@@ -2079,6 +2079,12 @@ def create_network_parser() -> argparse.ArgumentParser:
 def setup_fft_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser = setup_network_parser(parser)
     parser.add_argument(
+        "--h3_quartet2_attention",
+        action="store_true",
+        default=False,
+        help="use native Quartet-II NVFP4 for main-block attention QKV and output projections with --h3_quartet2_ffn",
+    )
+    parser.add_argument(
         "--h3_resume_precision_transition",
         choices=("bf16_to_quartet2", "quartet2_to_bf16"),
         default=None,

@@ -456,19 +456,20 @@ def install(transformer, mode: str) -> None:
     if not layers or any(references[id(layer.weight)] != 1 for _, layer, _, _ in layers):
         raise ValueError("MXFP8 attention requires nonempty blocks and unaliased projection weights")
 
-    def wrap(attention, layer, original, is_qkv):
-        def forward(value):
-            if attention.training and torch.is_grad_enabled():
-                return project(
-                    value,
-                    layer.weight,
-                    mode != "forward",
-                    mode == TMA_QKV_DW_MODE and is_qkv,
-                    mode == MXFP8_DW_MODE,
-                )
-            return original(value)
-
-        return forward
-
     for attention, layer, original, is_qkv in layers:
-        layer.forward = wrap(attention, layer, original, is_qkv)
+        layer.forward = wrap_projection(attention, layer, original, is_qkv, mode)
+
+
+def wrap_projection(attention, layer, original, is_qkv, mode):
+    def forward(value):
+        if attention.training and torch.is_grad_enabled():
+            return project(
+                value,
+                layer.weight,
+                mode != "forward",
+                mode == TMA_QKV_DW_MODE and is_qkv,
+                mode == MXFP8_DW_MODE,
+            )
+        return original(value)
+
+    return forward

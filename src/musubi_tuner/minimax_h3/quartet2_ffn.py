@@ -41,6 +41,16 @@ def validate_quartet2_training_args(args) -> None:
     tail = getattr(args, "h3_quartet2_bf16_tail", 0)
     mx_tail = getattr(args, "h3_quartet2_mxfp8_tail", 0)
     validate_quartet2_bf16_tail(tail, 50, mx_tail)
+    attention = getattr(args, "h3_quartet2_attention", False)
+    if attention:
+        if not getattr(args, "h3_quartet2_ffn", False):
+            raise ValueError("--h3_quartet2_attention requires --h3_quartet2_ffn")
+        if getattr(args, "h3_checkpoint_keep", "none") not in {"none", "attention"}:
+            raise ValueError("--h3_quartet2_attention cannot use --h3_checkpoint_keep qkv/adaln/mlp")
+        if getattr(args, "h3_bf16_tma_dw", False):
+            raise ValueError("--h3_quartet2_attention cannot use --h3_bf16_tma_dw")
+        if getattr(args, "h3_attention_mxfp8", "off") != "off" and not mx_tail:
+            raise ValueError("--h3_quartet2_attention with --h3_attention_mxfp8 requires --h3_quartet2_mxfp8_tail > 0")
     if mx_tail and not getattr(args, "h3_quartet2_ffn", False):
         raise ValueError("--h3_quartet2_mxfp8_tail requires --h3_quartet2_ffn")
     if backward != "nvfp4":
@@ -90,6 +100,8 @@ def validate_quartet2_training_args(args) -> None:
             raise ValueError(f"invalid --h3_freeze_params pattern {expression!r}: {exc}") from exc
         # The loaded model is checked again; this catches released H3 names before loading.
         for index in range(50):
+            if attention and any(pattern.search(f"blocks.{index}.attn.{name}.weight") for name in ("qkv_proj", "out_proj")):
+                raise ValueError("--h3_quartet2_attention cannot freeze a main-block attention weight via --h3_freeze_params")
             for projection in ("fc1", "fc2"):
                 if pattern.search(f"blocks.{index}.mlp.{projection}.weight"):
                     raise ValueError("--h3_quartet2_ffn cannot freeze a main-block FFN weight")
@@ -320,6 +332,7 @@ class Quartet2Engine:
         self._next = 0
         self._bf16_tail_blocks = 0
         self._mxfp8_tail_blocks = 0
+        self._attention_enabled = False
         self._main_block_count = None
         self._lock = threading.Lock()
 
@@ -352,8 +365,8 @@ class Quartet2Engine:
 
     def seeds_for(self, token, projection: int):
         self._validate_token(token)
-        if projection not in (0, 1):
-            raise ValueError("Quartet-II projection must be FC1 or FC2")
+        if projection not in (0, 1, 2, 3):
+            raise ValueError("Quartet-II projection must be FC1 (0), FC2 (1), QKV (2) or Out (3)")
         payload = struct.pack("<QQQQ", *token, projection)
         with self._lock:
             root = self._root
@@ -409,9 +422,11 @@ class Quartet2Engine:
             state = {"version": 2, "backward": self.backward, "root": self._root.hex(), "next_invocation": self._next}
             if self._root_seed is not None:
                 state["root_seed"] = self._root_seed
-            if self._mxfp8_tail_blocks:
+            if self._attention_enabled:
+                state["attention"] = True
+            if self._attention_enabled or self._mxfp8_tail_blocks:
                 state.update(
-                    version=4,
+                    version=5 if self._attention_enabled else 4,
                     bf16_tail_blocks=self._bf16_tail_blocks,
                     mxfp8_tail_blocks=self._mxfp8_tail_blocks,
                     main_block_count=self._main_block_count,
@@ -433,7 +448,7 @@ class Quartet2Engine:
                     raise ValueError("invalid RNG root seed")
             value = state["next_invocation"]
             version = state["version"]
-            if type(version) is not int or version not in (1, 2, 3, 4) or len(root) != 32:
+            if type(version) is not int or version not in (1, 2, 3, 4, 5) or len(root) != 32:
                 raise ValueError("unsupported RNG state version or root")
             saved_backward = "nvfp4" if version == 1 else state["backward"]
             if version == 1 and state.get("backward", "nvfp4") != "nvfp4":
@@ -443,18 +458,21 @@ class Quartet2Engine:
             if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < _LIMIT:
                 raise ValueError("invalid invocation counter")
             saved_tail, saved_blocks = 0, None
-            saved_mx = state["mxfp8_tail_blocks"] if version == 4 else 0
-            if version != 4 and "mxfp8_tail_blocks" in state:
+            if (version == 5 and state.get("attention") is not True) or (version < 5 and "attention" in state):
+                raise ValueError("invalid saved attention selection")
+            saved_mx = state["mxfp8_tail_blocks"] if version >= 4 else 0
+            if version < 4 and "mxfp8_tail_blocks" in state:
                 raise ValueError("unexpected MXFP8 tail in legacy state")
             if version >= 3:
                 saved_tail, saved_blocks = state["bf16_tail_blocks"], state["main_block_count"]
-                if type(saved_mx) is not int or (version == 4 and saved_mx <= 0):
+                if type(saved_mx) is not int or saved_mx < 0 or (version == 4 and not saved_mx):
                     raise ValueError("invalid saved MXFP8 tail selection")
                 if (
                     type(saved_tail) is not int
                     or type(saved_blocks) is not int
                     or saved_tail < 0
-                    or not 0 < saved_tail + saved_mx < saved_blocks
+                    or (version == 3 and not saved_tail)
+                    or saved_tail + saved_mx >= saved_blocks
                 ):
                     raise ValueError("invalid saved BF16 tail selection")
             elif "bf16_tail_blocks" in state or "main_block_count" in state:
@@ -465,11 +483,13 @@ class Quartet2Engine:
 
     def validate_state_dict(self, state):
         root, value, saved_backward, saved_mx, saved_tail, saved_blocks = self.validate_saved_state(state)
+        if (state["version"] == 5) != self._attention_enabled:
+            raise RuntimeError("Quartet-II resume attention mismatch: check --h3_quartet2_attention")
         if saved_backward != self.backward:
             raise RuntimeError(f"Quartet-II resume backward precision mismatch: state={saved_backward}, current={self.backward}")
         if saved_mx != self._mxfp8_tail_blocks:
             raise RuntimeError("Quartet-II resume MXFP8 tail selection mismatch")
-        if saved_tail != self._bf16_tail_blocks or ((saved_tail or saved_mx) and saved_blocks != self._main_block_count):
+        if saved_tail != self._bf16_tail_blocks or (saved_blocks is not None and saved_blocks != self._main_block_count):
             raise RuntimeError("Quartet-II resume BF16 tail selection mismatch")
         return root, value
 
@@ -480,7 +500,31 @@ class Quartet2Engine:
             self._root_seed = state.get("root_seed")
 
 
-def install_quartet2_ffns(ffns, backend: Quartet2Backend) -> Quartet2Engine:
+def _validate_linear(layer, backend, label):
+    if (
+        type(layer) is not nn.Linear
+        or layer.bias is not None
+        or getattr(layer.forward, "__self__", None) is not layer
+        or getattr(layer.forward, "__func__", None) is not nn.Linear.forward
+    ):
+        raise ValueError(f"{label} requires unmodified bias-free nn.Linear modules")
+    weight = layer.weight
+    if (
+        not isinstance(weight, nn.Parameter)
+        or not weight.requires_grad
+        or weight.dtype != torch.bfloat16
+        or not weight.is_contiguous()
+    ):
+        raise ValueError(f"{label} requires contiguous trainable BF16 master weights")
+    if weight.device.type not in ("cpu", "cuda"):
+        raise ValueError(f"{label} has an unsupported weight device")
+    if weight.device.type == "cuda" and weight.device != backend.device:
+        raise ValueError(f"{label} is on a different CUDA device")
+    if weight.shape != (layer.out_features, layer.in_features) or min(weight.shape) <= 0 or any(dim % 128 for dim in weight.shape):
+        raise ValueError(f"{label} weight dimensions must be divisible by 128")
+
+
+def install_quartet2_ffns(ffns, backend: Quartet2Backend, *, attns=None) -> Quartet2Engine:
     ffns = list(ffns)
     if not ffns:
         raise ValueError("Quartet-II FFN found no main blocks")
@@ -490,29 +534,28 @@ def install_quartet2_ffns(ffns, backend: Quartet2Backend) -> Quartet2Engine:
         if ffn.chunk_rows or ffn.checkpoint_keep_mlp:
             raise ValueError(f"Quartet-II FFN block {index} has an incompatible checkpoint or chunk setting")
         for layer in (ffn.fc1, ffn.fc2):
-            if (
-                type(layer) is not nn.Linear
-                or layer.bias is not None
-                or getattr(layer.forward, "__func__", None) is not nn.Linear.forward
-            ):
-                raise ValueError(f"Quartet-II FFN block {index} requires unmodified bias-free nn.Linear modules")
-            weight = layer.weight
-            if (
-                not isinstance(weight, nn.Parameter)
-                or not weight.requires_grad
-                or weight.dtype != torch.bfloat16
-                or not weight.is_contiguous()
-            ):
-                raise ValueError(f"Quartet-II FFN block {index} requires contiguous trainable BF16 master weights")
-            if weight.device.type not in ("cpu", "cuda"):
-                raise ValueError(f"Quartet-II FFN block {index} has an unsupported weight device")
-            if weight.device.type == "cuda" and weight.device != backend.device:
-                raise ValueError(f"Quartet-II FFN block {index} is on a different CUDA device")
-            if min(weight.shape) <= 0 or any(dim % 128 for dim in weight.shape):
-                raise ValueError(f"Quartet-II FFN block {index} weight dimensions must be divisible by 128")
+            _validate_linear(layer, backend, f"Quartet-II FFN block {index}")
         if ffn.fc1.out_features != 2 * ffn.fc2.in_features or ffn.fc2.out_features != ffn.fc1.in_features:
             raise ValueError(f"Quartet-II FFN block {index} has incompatible SwiGLU dimensions")
+    if attns is not None:
+        attns = list(attns)
+        if len(attns) != len(ffns):
+            raise ValueError("Quartet-II requires one attention per main FFN")
+        for index, attn in enumerate(attns):
+            label = f"Quartet-II attention block {index}"
+            if attn._quartet2_engine is not None:
+                raise ValueError(f"{label} is already enabled")
+            qkv, out = attn.qkv_proj, attn.out_proj
+            for layer in (qkv, out):
+                _validate_linear(layer, backend, label)
+            if qkv.out_features != 3 * attn.inner_dim or out.in_features != attn.inner_dim or out.out_features != qkv.in_features:
+                raise ValueError(f"{label} has incompatible projection dimensions")
     engine = Quartet2Engine(backend)
+    if attns is not None:
+        engine._attention_enabled = True
+        engine._main_block_count = len(ffns)
+        for attn in attns:
+            attn._quartet2_engine = engine
     for ffn in ffns:
         ffn._quartet2_engine = engine
     return engine
@@ -531,8 +574,8 @@ def _wrap_mxfp8_linear(layer: nn.Linear, *, mxfp8_dw: bool = False) -> None:
     layer.forward = forward
 
 
-def select_quartet2_bf16_tail(transformer, tail: int, mx_tail: int = 0, *, mxfp8_dw: bool = False) -> None:
-    """Assign the final FFNs in order to MXFP8 and then BF16 before the first training step."""
+def select_quartet2_bf16_tail(transformer, tail: int, mx_tail: int = 0, *, mxfp8_dw: bool = False, mx_mode: str = "off") -> None:
+    """Assign the final FFNs and optional attention projections in order to MXFP8 and then BF16 before the first training step."""
     ffns = [block.mlp for block in transformer.blocks]
     validate_quartet2_bf16_tail(tail, len(ffns), mx_tail)
     if mx_tail:
@@ -543,6 +586,17 @@ def select_quartet2_bf16_tail(transformer, tail: int, mx_tail: int = 0, *, mxfp8
     engine = getattr(transformer, "_quartet2_engine", None)
     if not isinstance(engine, Quartet2Engine) or any(getattr(ffn, "_quartet2_engine", None) is not engine for ffn in ffns):
         raise RuntimeError("Quartet-II BF16 tail requires the installed engine on every main FFN")
+    attns = [block.attn for block in transformer.blocks] if engine._attention_enabled else []
+    if any(attn._quartet2_engine is not engine for attn in attns):
+        raise RuntimeError("Quartet-II tail requires the installed engine on every main attention")
+    if attns and mx_tail:
+        from musubi_tuner.minimax_h3.mxfp8_attention import VALID_MODES, wrap_projection
+
+        if mx_mode == "off":
+            mx_mode = "forward_dx_dw" if mxfp8_dw else "forward_dx"
+        if mx_mode not in VALID_MODES:
+            raise ValueError(f"unsupported MXFP8 attention mode: {mx_mode}")
+    mxfp8_dw = mxfp8_dw or mx_mode == "forward_dx_dw"
     with engine._lock:
         if engine._next != 0 or engine._bf16_tail_blocks or engine._mxfp8_tail_blocks:
             raise RuntimeError("Quartet-II BF16 tail must be selected once before training")
@@ -551,6 +605,11 @@ def select_quartet2_bf16_tail(transformer, tail: int, mx_tail: int = 0, *, mxfp8
             for ffn in ffns[start : start + mx_tail]:
                 _wrap_mxfp8_linear(ffn.fc1, mxfp8_dw=mxfp8_dw)
                 _wrap_mxfp8_linear(ffn.fc2, mxfp8_dw=mxfp8_dw)
+            for attn in attns[start : start + mx_tail]:
+                for layer in (attn.qkv_proj, attn.out_proj):
+                    layer.forward = wrap_projection(attn, layer, layer.forward, layer is attn.qkv_proj, mx_mode)
+            for attn in attns[start:]:
+                attn._quartet2_engine = None
             engine._mxfp8_tail_blocks = mx_tail
             for ffn in ffns[start:]:
                 ffn._quartet2_engine = None

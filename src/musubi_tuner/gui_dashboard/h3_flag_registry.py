@@ -14,7 +14,7 @@ from .h3_fft_advanced import H3_FFT_ADVANCED_FLAGS
 
 # Run-specific CLI options without persistent dashboard fields.
 TRAINING_CLI_ONLY = frozenset({"resume_lr_policy", "h3_activation_offload_max_pinned_mb", "h3_linear_cache_dtype"})
-DENSE_CLI_ONLY = frozenset({"h3_resume_precision_transition"})
+DENSE_CLI_ONLY = frozenset({"h3_resume_precision_transition", "h3_quartet2_attention"})
 
 _TIERS = ("basic", "advanced", "research")
 _CONFIG_SECTIONS = {"training": "training", "full_finetune": "h3_full_finetune", "caching": "caching", "inference": "inference"}
@@ -265,7 +265,11 @@ _GROUPS = {
             "h3_split_trainable_ring h3_defer_ring_writeback block_swap_pin_pool_blocks h3_short_batch_swap "
             "h3_short_batch_max_latent_frames",
         ),
-        ("research", "runtime", "h3_bf16_tma_dw h3_quartet2_ffn h3_quartet2_backward h3_quartet2_bf16_tail h3_quartet2_mxfp8_tail"),
+        (
+            "research",
+            "runtime",
+            "h3_bf16_tma_dw h3_quartet2_ffn h3_quartet2_attention h3_quartet2_backward h3_quartet2_bf16_tail h3_quartet2_mxfp8_tail",
+        ),
         ("research", "model", "h3_freeze_blocks h3_freeze_params"),
         ("advanced", "conditioning", "h3_one_frame"),
         ("basic", "data", "dataset_config"),
@@ -676,6 +680,7 @@ def get_h3_metadata() -> dict:
         for surface, groups in _GROUPS.items()
         for tier, section, fields in groups
         for field in fields.split()
+        if surface != "full_finetune" or field not in DENSE_CLI_ONLY
     ]
     return {
         "tiers": list(_TIERS),
