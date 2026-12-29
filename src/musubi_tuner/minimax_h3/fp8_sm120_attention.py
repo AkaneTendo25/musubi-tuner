@@ -973,6 +973,11 @@ def _launch_bwd_prequant(
     dq = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
     dk = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
     dv = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
+    from .fp8_sm120_csrc import try_backward
+
+    if try_backward(q8, q8t, k8, k8t, v8, do8, do8t, qs, ks, vs, dos, lse, delta, dq, dk, dv, hadamard=hadamard):
+        return dq, dk, dv
+
     sm_scale = 1.0 / math.sqrt(head_dim)
     sm_scale_log2 = sm_scale * 1.4426950408889634
 
