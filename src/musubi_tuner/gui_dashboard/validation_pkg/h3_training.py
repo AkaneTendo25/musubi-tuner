@@ -1339,8 +1339,9 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         advanced_tokens, advanced = [], {}
         error("h3_advanced_options", f"Invalid dense H3 advanced options: {exc}")
 
-    from musubi_tuner.gui_dashboard.h3_training_validation import validate_attention_cache, validate_dense_options
+    from musubi_tuner.gui_dashboard.h3_training_validation import validate_attention_cache, validate_dense_options, warn_plain_fp8
 
+    warn_plain_fp8(t.h3_attention_kernel, warnings, "h3_full_finetune", "full_finetune")
     validate_dense_options(t, advanced, error)
     _validate_sample_worker(t, errors, "h3_full_finetune", "full_finetune")
     if not _has_text(t.h3_model):
@@ -1545,7 +1546,7 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         or advanced.get("h3_sparse_teacher_loss_weight", 0) > 0
         or advanced.get("h3_miowtion_predictor", None)
         or advanced.get("h3_int8_attention", "off") == "train"
-        or advanced.get("h3_attention_kernel", "default") != "default"
+        or t.h3_attention_kernel != "default"
     ):
         error(
             "h3_pack_clips",
@@ -1637,7 +1638,7 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         _has_text(t.validation_dataset_config) or config.dataset.validation_datasets
     ):
         error("validation_dataset_config", "Configure a validation dataset before scheduling validation.")
-    if advanced_tokens or t.h3_linear_cache_blocks or t.h3_bf16_tma_dw:
+    if advanced_tokens or t.h3_linear_cache_blocks or t.h3_bf16_tma_dw or t.h3_quartet2_ffn or t.h3_attention_kernel != "default":
         # Run the dense trainer's CPU argument gates on the actual generated
         # command. Placeholder paths avoid writing dashboard dataset exports.
         from musubi_tuner.gui_dashboard.command_builder import build_full_finetune_cmd
@@ -1673,5 +1674,6 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
             args.h3_validation_field_probe = False
             trainer.handle_model_specific_args(args)
         except (ValueError, TypeError, OSError, argparse.ArgumentError) as exc:
-            error("h3_advanced_options", f"Dense H3 trainer preflight: {exc}")
+            field = "h3_freeze_params" if t.h3_freeze_params and "cannot freeze" in str(exc) else "h3_advanced_options"
+            error(field, f"Dense H3 trainer preflight: {exc}")
     return _build_report(errors, warnings)

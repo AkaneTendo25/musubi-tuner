@@ -132,7 +132,7 @@ def _add_compile_and_dynamo_args(parser: argparse.ArgumentParser) -> None:
         "--compile_cache_size_limit",
         type=int,
         default=None,
-        help="Set torch._dynamo.config.cache_size_limit (default: PyTorch default, typically 8-32) / torch._dynamo.config.cache_size_limitを設定（デフォルト: PyTorchのデフォルト、通常8-32）",
+        help="Limit Dynamo graph variants (unset by default). Higher limits cost memory but avoid eager fallback for variable lengths without changing precision. Passed to torch.compile as recompile_limit where supported. / torch._dynamo.config.cache_size_limitを設定（デフォルト: PyTorchのデフォルト、通常8-32）",
     )
     parser.add_argument(
         "--compile_auto_cache_size_limit",

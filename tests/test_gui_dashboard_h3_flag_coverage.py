@@ -115,6 +115,7 @@ def test_every_new_h3_training_control_emits_its_flag(tmp_path: Path) -> None:
         "h3_attention_cache_blocks": 12,
         "h3_linear_cache_blocks": 24,
         "h3_linear_cache_mode": "all",
+        "h3_linear_cache_dtype": "fp8",
         "h3_linear_cache_max_ram_gib": 4.5,
         "h3_frozen_nvfp4_compute": "mxfp8",
         "h3_miowtion_backend": "auto",
@@ -367,7 +368,7 @@ h3_guidance_audio_scale h3_guidance_cfg_zero h3_guidance_distillation_probabilit
 h3_guidance_loss_form h3_guidance_loss_schedule h3_guidance_null_anchor_probability h3_guidance_null_anchor_sigma_min
 h3_guidance_null_anchor_weight h3_guidance_null_anchor_weight_end h3_guidance_null_source h3_guidance_scale_range
 h3_guidance_scale_sigma_max h3_guide_specs h3_image_flow_shift h3_image_timestep_sampling h3_int8_attention h3_attention_kernel
-h3_keyframe_anchors h3_keyframe_random_count h3_linear_cache_blocks h3_linear_cache_max_ram_gib h3_linear_cache_mode
+h3_keyframe_anchors h3_keyframe_random_count h3_linear_cache_blocks h3_linear_cache_dtype h3_linear_cache_max_ram_gib h3_linear_cache_mode
 h3_log_step_telemetry h3_lora_fused_bf16 h3_lora_lr_multipliers h3_lora_owned_2d h3_lora_targets h3_lora_token_refiner
 h3_lora_triton_up_add h3_loss_balance h3_loss_mask_normalization h3_mask_audio h3_mask_max_fraction h3_mask_min_fraction
 h3_mask_mode h3_mask_probability h3_max_caption_tokens h3_measured_variance_weight_max h3_measured_variance_weighting
@@ -420,7 +421,7 @@ validation_timestep_bins wandb_api_key wandb_run_name weighting_scheme xformers
 
 DENSE_ADDITIONS = set(
     """
-block_swap_trainable_ring full_bf16 h3_apollo_mini h3_attention_mxfp8 h3_bf16_tma_dw h3_defer_ring_writeback
+block_swap_trainable_ring full_bf16 h3_apollo_mini h3_quartet2_attention h3_attention_mxfp8 h3_bf16_tma_dw h3_defer_ring_writeback
 h3_freeze_blocks h3_freeze_params h3_immiscible h3_multi_timestep_per_clip h3_sequential_draws h3_pack_clips h3_pack_tokens h3_block_stationary_batch h3_short_batch_swap h3_split_trainable_ring
 mem_eff_save no_mem_eff_save skip_final_save
 """.split()
@@ -978,6 +979,7 @@ def test_adapter_linear_cache(tmp_path, settings, error_field):
         ("h3_linear_cache_blocks", -1),
         ("h3_linear_cache_blocks", 51),
         ("h3_linear_cache_mode", "invalid"),
+        ("h3_linear_cache_dtype", "fp16"),
         ("h3_linear_cache_max_ram_gib", -1.0),
         ("h3_linear_cache_max_ram_gib", float("inf")),
         ("h3_linear_cache_max_ram_gib", float("nan")),
@@ -1039,3 +1041,18 @@ def test_sample_worker_options(tmp_path: Path):
     assert command[command.index("--h3_sample_vae_queue_dir") + 1] == "shared jobs"
     assert "--vae" not in command and "--audio_vae" not in command
     assert "caching.h3_video_vae" not in validate_training_config(config)["field_errors"]
+
+
+def test_speed_controls_and_help_follow_training_parsers():
+    from musubi_tuner.gui_dashboard.h3_flag_registry import get_h3_metadata
+
+    flags = {(item["surface"], item["field"]): item for item in get_h3_metadata()["flags"]}
+    for surface, parser in (("training", create_parser()), ("full_finetune", dense_parser())):
+        assert flags[surface, "h3_linear_cache_dtype"]["section"] == "memory"
+        assert "H3_FP8_ATTN_NATIVE_BWD=0" in flags[surface, "h3_attention_kernel"]["hint"]
+        assert "H3_FP8_ATTN_NATIVE_BWD=0" in parser.format_help()
+        assert ((surface, "h3_quartet2_attention") in flags) == (surface == "full_finetune")
+    for route in (TRAIN, FFT):
+        page = (Path(__file__).parents[1] / "src/musubi_tuner/gui_dashboard/frontend/src/routes" / route).read_text("utf8")
+        assert "t.h3_attention_kernel === 'sm120_fp8'" in page
+        assert "degrades convergence" in page and "sm120_fp8_hadamard" in page

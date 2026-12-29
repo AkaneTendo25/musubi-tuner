@@ -13,8 +13,8 @@ from functools import lru_cache
 from .h3_fft_advanced import H3_FFT_ADVANCED_FLAGS
 
 # Run-specific CLI options without persistent dashboard fields.
-TRAINING_CLI_ONLY = frozenset({"resume_lr_policy", "h3_activation_offload_max_pinned_mb", "h3_linear_cache_dtype"})
-DENSE_CLI_ONLY = frozenset({"h3_resume_precision_transition", "h3_quartet2_attention"})
+TRAINING_CLI_ONLY = frozenset({"resume_lr_policy", "h3_activation_offload_max_pinned_mb"})
+DENSE_CLI_ONLY = frozenset({"h3_resume_precision_transition"})
 
 _TIERS = ("basic", "advanced", "research")
 _CONFIG_SECTIONS = {"training": "training", "full_finetune": "h3_full_finetune", "caching": "caching", "inference": "inference"}
@@ -213,7 +213,7 @@ _GROUPS = {
             "research",
             "memory",
             "h3_activation_offload_growth_mib h3_swiglu_chunk_rows h3_attention_cache_blocks "
-            "h3_linear_cache_blocks h3_linear_cache_mode h3_linear_cache_max_ram_gib",
+            "h3_linear_cache_blocks h3_linear_cache_dtype h3_linear_cache_mode h3_linear_cache_max_ram_gib",
         ),
         (
             "advanced",
@@ -260,7 +260,7 @@ _GROUPS = {
         (
             "advanced",
             "memory",
-            "h3_linear_cache_blocks h3_linear_cache_mode h3_linear_cache_max_ram_gib h3_checkpoint_keep "
+            "h3_linear_cache_blocks h3_linear_cache_dtype h3_linear_cache_mode h3_linear_cache_max_ram_gib h3_checkpoint_keep "
             "blocks_to_swap use_pinned_memory_for_block_swap block_swap_ring_size block_swap_trainable_ring "
             "h3_split_trainable_ring h3_defer_ring_writeback block_swap_pin_pool_blocks h3_short_batch_swap "
             "h3_short_batch_max_latent_frames",
@@ -276,7 +276,7 @@ _GROUPS = {
         ("basic", "optimization", "learning_rate max_train_steps gradient_accumulation_steps"),
         ("research", "optimization", "optimizer_args h3_apollo_mini"),
         ("advanced", "optimization", "lr_scheduler lr_warmup_steps adafactor_triton"),
-        ("advanced", "runtime", "full_bf16 h3_attention_mxfp8"),
+        ("advanced", "runtime", "full_bf16 h3_attention_kernel h3_attention_mxfp8"),
         (
             "research",
             "objectives",
@@ -518,6 +518,15 @@ _TERMS = {
 }
 
 _HINTS = {
+    "h3_frozen_nvfp4_compute": (
+        "Frozen NVFP4 LoRA decodes to BF16 by default. Faster native Blackwell MXFP8/W4A4 modes are lossy. "
+        "Try with sm120_fp8_hadamard, FP8 linear cache, Triton up-add and varlen padding."
+    ),
+    "h3_quartet2_ffn": (
+        "Off by default. Native Blackwell NVFP4 speeds BF16 full training with lossy FFN projections. "
+        "No linear cache, fullgraph, chunking or keep=mlp. Try Quartet-II attention, an MXFP8 tail, "
+        "sm120_fp8_hadamard and Triton Adafactor on SM120."
+    ),
     "h3_training_type": "Choose LoRA, learned context or slider training.",
     "h3_training_mode": "Match FL2VA, Ref2VA or Ref2VA Omni to the text cache task.",
     "h3_model": "Path to the MiniMax H3 transformer checkpoint.",
@@ -573,10 +582,9 @@ _HINTS = {
     "h3_compile_dynamic": "Control dynamic shape handling during compilation.",
     "h3_compile_fullgraph": "Require a single graph without graph breaks.",
     "h3_compile_fallback_to_eager": "Allow eager execution if compilation fails.",
-    "h3_compile_cache_size_limit": "Maximum compiler cache entries.",
+    "h3_compile_cache_size_limit": "Maximum compiler cache entries for inference.",
     "h3_compile_auto_cache_size_limit": "Adjust compiler cache capacity automatically.",
     "h3_inductor_config": "Inductor compiler overrides.",
-    "h3_fused_qk_norm_rope": "Combine query and key normalization with rotary embeddings.",
     "h3_text_visual_max_pixels": "Pixel budget for visual inputs to the text encoder.",
     "h3_text_visual_max_tokens": "Total token budget for visual inputs to the text encoder.",
     "h3_image_frame_count": "Number of frames represented by an image.",
@@ -643,7 +651,22 @@ def _cli_help() -> dict[str, dict[str, str]]:
                 if not action.help or action.help == argparse.SUPPRESS:
                     continue
                 hint = action.help.split(" / ")[0].strip()
-                if len(hint) > 160:
+                # Keep requirements and fallback guidance intact for training speed controls.
+                if len(hint) > 160 and action.dest not in {
+                    "h3_attention_kernel",
+                    "h3_linear_cache_blocks",
+                    "h3_linear_cache_dtype",
+                    "h3_quartet2_attention",
+                    "h3_quartet2_mxfp8_tail",
+                    "h3_lora_triton_up_add",
+                    "h3_varlen_padding",
+                    "adafactor_triton",
+                    "compile_cache_size_limit",
+                    "h3_fused_qk_norm_rope",
+                    "h3_fused_indexed_adaln",
+                    "h3_fused_swiglu",
+                    "h3_short_batch_swap",
+                }:
                     hint = hint[:157].rsplit(" ", 1)[0] + "..."
                 for flag in action.option_strings:
                     hints.setdefault(flag, hint)

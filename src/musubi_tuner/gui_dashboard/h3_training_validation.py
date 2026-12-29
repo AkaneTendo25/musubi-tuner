@@ -7,6 +7,27 @@ from typing import Any
 from musubi_tuner.gui_dashboard.project_schema import ProjectConfig
 
 
+def warn_plain_fp8(kernel, warnings, section, page):
+    if kernel == "sm120_fp8":
+        from musubi_tuner.gui_dashboard.validation import _make_issue
+
+        warnings.append(
+            _make_issue(
+                "warning",
+                f"{section}.h3_attention_kernel",
+                "Experimental sm120_fp8 without Hadamard rotation degrades convergence. Prefer sm120_fp8_hadamard.",
+                page=page,
+            )
+        )
+
+
+def _validate_cache_dtype(options, error):
+    if options.h3_linear_cache_dtype not in {"bf16", "fp8"}:
+        error("h3_linear_cache_dtype", "Choose bf16 or fp8.")
+    elif options.h3_linear_cache_dtype == "fp8" and options.h3_linear_cache_blocks <= 0:
+        error("h3_linear_cache_dtype", "FP8 storage requires a positive linear cache block count.")
+
+
 def validate_attention_cache(args, error) -> None:
     blocks = args.h3_attention_cache_blocks
     if not blocks:
@@ -32,6 +53,18 @@ def validate_attention_cache(args, error) -> None:
 def validate_dense_options(t, advanced, error) -> None:
     from musubi_tuner.minimax_h3.options import compile_freeze_patterns, parse_block_spec
 
+    _validate_cache_dtype(t, error)
+    if t.h3_attention_kernel != "default" and t.h3_checkpoint_keep != "none":
+        error("h3_attention_kernel", "SM120 FP8 attention requires checkpoint keep=none.")
+    if t.h3_quartet2_attention:
+        if not t.h3_quartet2_ffn:
+            error("h3_quartet2_attention", "Quartet-II attention requires Quartet-II FFN.")
+        if t.h3_checkpoint_keep not in {"none", "attention"}:
+            error("h3_checkpoint_keep", "Quartet-II attention requires checkpoint keep=none or attention.")
+        if t.h3_bf16_tma_dw:
+            error("h3_bf16_tma_dw", "BF16 TMA weight gradients conflict with Quartet-II attention.")
+        if t.h3_attention_mxfp8 != "off" and t.h3_quartet2_mxfp8_tail <= 0:
+            error("h3_quartet2_mxfp8_tail", "MXFP8 attention projections require a positive tail with Quartet-II attention.")
     blocks = t.h3_linear_cache_blocks
     cap = t.h3_linear_cache_max_ram_gib
     if not 0 <= blocks <= 50:
@@ -66,10 +99,9 @@ def validate_dense_options(t, advanced, error) -> None:
         compile_freeze_patterns(patterns)
     except (ValueError, OverflowError) as exc:
         error("h3_freeze_params", str(exc))
-    if t.h3_quartet2_ffn:
-        for field, value in (("h3_freeze_blocks", t.h3_freeze_blocks), ("h3_freeze_params", patterns)):
-            if value:
-                error(field, "Quartet-II does not support freezing parameters.")
+    if t.h3_quartet2_ffn and t.h3_freeze_blocks:
+        error("h3_freeze_blocks", "Quartet-II requires trainable main blocks.")
+    # The trainer preflight checks regexes against the projections actually using Quartet-II.
 
 
 def _validate_adapter_options(args, method, error) -> None:
@@ -92,6 +124,7 @@ def _validate_adapter_options(args, method, error) -> None:
             if getattr(args, "h3_pack_clips", False):
                 error("extra_args", "Visual token compression is incompatible with clip packing.")
 
+    _validate_cache_dtype(args, error)
     blocks = args.h3_linear_cache_blocks
     cap = float(args.h3_linear_cache_max_ram_gib or 0.0)
     if not 0 <= blocks <= 50:
@@ -178,6 +211,7 @@ def validate_h3_training_options(
         )
         return
     validate_attention_cache(args, error)
+    warn_plain_fp8(args.h3_attention_kernel, warnings, "training", "training")
     _validate_adapter_options(args, method, error)
     if args.block_swap_pin_pool_blocks < 1:
         error("block_swap_pin_pool_blocks", "Pinned allocation size must be at least one block.")

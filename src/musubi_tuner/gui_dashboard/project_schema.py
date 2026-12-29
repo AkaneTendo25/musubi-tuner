@@ -521,6 +521,7 @@ class TrainingConfig(BaseModel):
     h3_checkpoint_keep: Literal["none", "attention", "qkv", "adaln", "mlp"] = "none"
     h3_attention_cache_blocks: int = Field(default=0, ge=0, le=50)
     h3_linear_cache_blocks: int = Field(default=0, ge=0, le=50)
+    h3_linear_cache_dtype: Literal["bf16", "fp8"] = "bf16"
     h3_linear_cache_mode: Literal["out_fc2", "fc1", "ffn_out", "all"] = "ffn_out"
     h3_linear_cache_max_ram_gib: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     h3_base_weights_runtime_attach: bool = False
@@ -1407,6 +1408,7 @@ class H3FullFinetuneConfig(BaseModel):
     h3_loss_balance: Literal["token", "modality"] = "token"
     h3_advanced_options: str = ""
     h3_linear_cache_blocks: int = Field(default=0, ge=0, le=50)
+    h3_linear_cache_dtype: Literal["bf16", "fp8"] = "bf16"
     h3_linear_cache_mode: Literal["out_fc2", "fc1", "ffn_out", "all"] = "ffn_out"
     h3_linear_cache_max_ram_gib: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     h3_bf16_tma_dw: bool = False
@@ -1431,6 +1433,8 @@ class H3FullFinetuneConfig(BaseModel):
     adafactor_triton: bool = False
     h3_apollo_mini: bool = False
     h3_attention_mxfp8: Literal["off", "forward", "forward_dx", "forward_dx_tma_qkv_dw", "forward_dx_dw"] = "off"
+    h3_attention_kernel: Literal["default", "sm120_fp8", "sm120_fp8_hadamard"] = "default"
+    h3_quartet2_attention: bool = False
     h3_quartet2_ffn: bool = False
     h3_quartet2_backward: Literal["nvfp4"] = "nvfp4"
     h3_quartet2_bf16_tail: int = 0

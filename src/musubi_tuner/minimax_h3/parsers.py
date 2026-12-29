@@ -352,7 +352,7 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "--h3_varlen_padding",
         action="store_true",
         help=(
-            "run [B,1,S] key-validity padding masks as a flat flash-attn varlen call: each row's valid tokens are "
+            "off by default. Run [B,1,S] key-validity padding masks as a flat flash-attn varlen call: each row's valid tokens are "
             "gathered, attended once, and scattered back instead of paying the O(S^2) masked SDPA path on every "
             "block. Semantics are identical (pad-row outputs are discarded downstream); requires flash_attn and "
             "falls back to masked SDPA when unavailable or when the mask is pairwise"
@@ -1596,7 +1596,7 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "--h3_frozen_nvfp4_compute",
         choices=("bf16", "mxfp8", "w4a4_mxfp8", "w4a4"),
         default="bf16",
-        help="compute kernel for --h3_frozen_nvfp4 projections: 'bf16' (default, decode to BF16 GEMM), "
+        help="LoRA compute for --h3_frozen_nvfp4 (faster low-bit modes are lossy and require native GPU support): 'bf16' (default, decode to BF16 GEMM), "
         "'mxfp8' (fused NVFP4->MXFP8 W8A8 forward+dX, 0 extra VRAM, SM100+/SM120+), "
         "'w4a4_mxfp8' (native W4A4 4/6 forward + fused MXFP8 dX, 0 extra VRAM), or "
         "'w4a4' (native W4A4 4/6 forward + W4A4 rht128 dX, fastest, 0 extra VRAM)",
@@ -1673,7 +1673,7 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "--h3_lora_triton_up_add",
         action="store_true",
         help=(
-            "fuse BF16 LoRA up-projection and residual addition (org + (lx @ B^T) * scale) in a "
+            "off by default. For ordinary LoRA without SDS, fuse BF16 LoRA up-projection and residual addition (org + (lx @ B^T) * scale) in a "
             "compile-safe Triton kernel; works with --compile, --h3_frozen_nvfp4, and FP32 adapter "
             "weights under BF16 autocast, falling back on unsupported layouts or hooks"
         ),
@@ -1721,7 +1721,7 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         action="store_true",
         default=None,
         help=(
-            "use the Triton kernel that fuses H3 per-head Q/K RMSNorm with split RoPE; "
+            "reduce memory traffic without extra quantization using the Triton kernel that fuses H3 per-head Q/K RMSNorm with split RoPE; "
             "on by default when Triton is available, and unsupported shapes and torch.compile "
             "automatically use the eager/Inductor path"
         ),
@@ -1738,7 +1738,7 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         action="store_true",
         default=None,
         help=(
-            "use the Triton kernel that fuses each main-block RMSNorm with token-indexed AdaLN shift/scale; "
+            "reduce memory traffic without extra quantization using the Triton kernel that fuses each main-block RMSNorm with token-indexed AdaLN shift/scale; "
             "on by default when Triton is available, frozen LoRA bases use the fused forward/backward path and "
             "unsupported cases fall back safely"
         ),
@@ -1757,7 +1757,10 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     parser.add_argument(
         "--adafactor_triton",
         action="store_true",
-        help="use the Triton 2D BF16 Adafactor fast path; requires --fused_backward_pass and manual-LR optimizer args",
+        help=(
+            "Speed up 2D BF16 Adafactor updates with Triton (off, no additional quantization). Requires "
+            "--fused_backward_pass and manual learning rate."
+        ),
     )
     parser.add_argument(
         "--h3_fused_swiglu",
@@ -1765,7 +1768,7 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         action="store_true",
         default=None,
         help=(
-            "use the Triton kernel for the SwiGLU activation in H3 main and token-refiner feed-forward layers; "
+            "reduce memory traffic without extra quantization using the Triton kernel for the SwiGLU activation in H3 main and token-refiner feed-forward layers; "
             "on by default when Triton is available, unsupported cases fall back safely and compiled blocks use "
             "their Inductor path"
         ),
@@ -1774,8 +1777,8 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "--h3_quartet2_ffn",
         action="store_true",
         help=(
-            "experimental BF16 full-fine-tuning main-block FFN projections; requires a separately supplied "
-            "compatible native Quartet-II/FlashInfer cuDNN NVFP4 build and supported GPU"
+            "Accelerate BF16 full training with lossy NVFP4 FFN projections (off by default). Requires native "
+            "Quartet-II on supported Blackwell GPUs. No linear cache, fullgraph, chunking, frozen FFNs or keep=mlp."
         ),
     )
     parser.add_argument(
@@ -1789,14 +1792,18 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         type=int,
         default=0,
         metavar="N",
-        help="use BF16 FFNs for the last N main blocks with --h3_quartet2_ffn",
+        help="use BF16 for FFNs and enabled Quartet-II attention projections in the last N main blocks with --h3_quartet2_ffn",
     )
     parser.add_argument(
         "--h3_quartet2_mxfp8_tail",
         type=int,
         default=0,
         metavar="N",
-        help="use MXFP8 forward and input gradients for N main FFNs immediately before the BF16 tail (Quartet-II only)",
+        help=(
+            "Use higher precision MXFP8 before the BF16 tail (0 off, SM120 Quartet-II, combined tails <50). Covers FFNs "
+            "and enabled Quartet-II QKV/output projections. Use --h3_attention_mxfp8 forward_dx_dw for MXFP8 weight "
+            "gradients."
+        ),
     )
     parser.add_argument(
         "--no_h3_fused_swiglu",
@@ -1890,15 +1897,20 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "--h3_linear_cache_blocks",
         type=int,
         default=0,
-        help="experimental (BF16 full fine-tuning and BF16/--h3_frozen_nvfp4 LoRA): asynchronously offload selected "
-        "main-block linear outputs to reusable pinned CPU slabs during forward and prefetch them one block ahead "
-        "in backward to skip recompute GEMMs for the first N checkpointed main blocks; zero disables",
+        help=(
+            "Skip replay GEMMs for the first N blocks using pinned RAM (0 off, BF16 lossless). Requires checkpointing, "
+            "keep=none and BF16 full training or BF16/frozen NVFP4 LoRA. No CPU offload, fullgraph, chunking, "
+            "Quartet-II or fused BF16 LoRA. Dense MXFP8 requires fc1."
+        ),
     )
     parser.add_argument(
         "--h3_linear_cache_dtype",
         choices=("bf16", "fp8"),
         default="bf16",
-        help="checkpoint linear output storage: lossless bf16 (default) or experimental lossy fp8 with FP32 scales per 128 values",
+        help=(
+            "Store cached activations as lossless bf16 (default) or lossy fp8 with FP32 scales per 128 values to reduce "
+            "host RAM and PCIe traffic. fp8 requires --h3_linear_cache_blocks > 0."
+        ),
     )
     parser.add_argument(
         "--h3_linear_cache_mode",
@@ -2033,11 +2045,10 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         choices=("default", "sm120_fp8", "sm120_fp8_hadamard"),
         default="default",
         help=(
-            "self-contained dense attention kernel for MiniMax H3: experimental 'sm120_fp8' "
-            "(+7.4%% loss drift on the 200-step convergence gate, prefer 'sm120_fp8_hadamard') runs Triton FP8 E4M3 "
-            "FP16-accumulated forward and TMA-fused backward on Blackwell (SM120+, compatible with --compile "
-            "and --h3_attention_cache_blocks); 'sm120_fp8_hadamard' adds fused orthogonal H_128 channel "
-            "rotation for outlier resilience; default 'default' keeps standard SDPA/FlashAttention"
+            "Default uses the standard backend. For faster SM120 dense attention prefer lossy sm120_fp8_hadamard. "
+            "Experimental sm120_fp8 without rotation degrades convergence. Requires SDPA, Triton TMA and keep=none. No "
+            "INT8, sparse, packing or auto-dispatch/autotune. Native SM120a PTX backward is automatic on Linux "
+            "SM120/121 with nvcc. Triton fallback or force it with H3_FP8_ATTN_NATIVE_BWD=0."
         ),
     )
     parser.add_argument(
@@ -2082,7 +2093,10 @@ def setup_fft_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         "--h3_quartet2_attention",
         action="store_true",
         default=False,
-        help="use native Quartet-II NVFP4 for main-block attention QKV and output projections with --h3_quartet2_ffn",
+        help=(
+            "Extend native Quartet-II NVFP4 to QKV and output projections (lossy, off). Requires --h3_quartet2_ffn, "
+            "keep=none or attention and no BF16 TMA dW. Explicit MXFP8 projection modes require a positive MXFP8 tail."
+        ),
     )
     parser.add_argument(
         "--h3_resume_precision_transition",
@@ -2151,7 +2165,11 @@ def setup_fft_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         type=int,
         nargs=2,
         metavar=("SWAP", "MAX_LATENT_FRAMES"),
-        help="use this smaller swap count for video batches within the latent-frame limit",
+        help=(
+            "Reduce PCIe traffic without changing math by keeping more blocks in VRAM on short videos (off). Requires a "
+            "trainable ring, smaller positive swap count, positive latent-frame limit, all blocks checkpointed and one "
+            "microbatch per step."
+        ),
     )
     parser.add_argument(
         "--h3_immiscible",

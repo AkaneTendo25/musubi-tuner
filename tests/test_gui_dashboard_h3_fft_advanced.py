@@ -274,6 +274,7 @@ def test_dense_typed_controls_round_trip(tmp_path):
     config = _config(tmp_path)
     t = config.h3_full_finetune
     t.h3_linear_cache_blocks = 50
+    t.h3_linear_cache_dtype = "fp8"
     t.h3_linear_cache_mode = "fc1"
     t.h3_linear_cache_max_ram_gib = 2.5
     t.h3_bf16_tma_dw = True
@@ -281,6 +282,7 @@ def test_dense_typed_controls_round_trip(tmp_path):
     t.h3_freeze_params = "blocks\\.\\d{1,2}\n\nx y"
     args = _args(ProjectConfig.model_validate_json(config.model_dump_json()))
     assert args.gradient_checkpointing and args.sdpa
+    assert args.h3_linear_cache_dtype == "fp8"
     assert (args.h3_linear_cache_blocks, args.h3_linear_cache_mode, args.h3_linear_cache_max_ram_gib) == (50, "fc1", 2.5)
     assert args.h3_bf16_tma_dw and args.h3_freeze_blocks == "0-2,49"
     assert args.h3_freeze_params == [r"blocks\.\d{1,2}", "x y"]
@@ -313,6 +315,7 @@ def test_shared_fft_switches_round_trip(tmp_path, enabled):
         ("h3_linear_cache_blocks", -1),
         ("h3_linear_cache_blocks", 51),
         ("h3_linear_cache_mode", "invalid"),
+        ("h3_linear_cache_dtype", "fp16"),
         ("h3_linear_cache_max_ram_gib", -1),
         ("h3_linear_cache_max_ram_gib", float("inf")),
         ("h3_linear_cache_max_ram_gib", float("nan")),
@@ -326,6 +329,7 @@ def test_linear_cache_schema_limits(field, value):
 @pytest.mark.parametrize(
     ("settings", "field"),
     [
+        ({"h3_linear_cache_blocks": 0, "h3_linear_cache_dtype": "fp8"}, "h3_linear_cache_dtype"),
         ({"h3_linear_cache_blocks": 0, "h3_linear_cache_max_ram_gib": 1}, "h3_linear_cache_max_ram_gib"),
         ({"h3_advanced_options": "--gradient_checkpointing_cpu_offload"}, "h3_linear_cache_blocks"),
         ({"h3_checkpoint_keep": "attention"}, "h3_linear_cache_blocks"),
@@ -384,6 +388,7 @@ def test_tma_compatible_modes(tmp_path, settings):
     [
         ("h3_freeze_blocks", "0-3", True),
         ("h3_freeze_params", "qkv", True),
+        ("h3_freeze_params", "fc1", True),
         ("h3_freeze_blocks", "5-3", False),
         ("h3_freeze_blocks", "50", False),
         ("h3_freeze_params", "x{99999999999999}", False),
@@ -395,6 +400,7 @@ def test_freeze_validation(tmp_path, field, value, quartet):
     config = _config(tmp_path)
     t = config.h3_full_finetune
     t.h3_quartet2_ffn = quartet
+    t.h3_quartet2_attention = quartet
     t.h3_advanced_options = "--h3_log_step_telemetry"
     setattr(t, field, value)
     assert f"h3_full_finetune.{field}" in validate_full_finetune_config(config)["field_errors"]

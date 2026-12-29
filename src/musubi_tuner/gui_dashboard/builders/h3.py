@@ -1059,6 +1059,7 @@ def _build_h3_training_cmd(config: ProjectConfig, *, prepare_files: bool = True,
             ("h3_checkpoint_keep", "none"),
             ("h3_attention_cache_blocks", 0),
             ("h3_linear_cache_blocks", 0),
+            ("h3_linear_cache_dtype", "bf16"),
             ("h3_linear_cache_mode", "ffn_out"),
             ("h3_linear_cache_max_ram_gib", 0.0),
             ("h3_block_sparse_kv_fraction", 0.0),
@@ -1207,6 +1208,8 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
     for name in (
         "h3_sequential_draws",
         "h3_pack_tokens",
+        "h3_attention_kernel",
+        "h3_linear_cache_dtype",
         "h3_linear_cache_blocks",
         "h3_linear_cache_mode",
         "h3_linear_cache_max_ram_gib",
@@ -1224,6 +1227,8 @@ def _build_h3_full_finetune_cmd(config: ProjectConfig) -> list[str]:
         cmd += ["--h3_attention_mxfp8", t.h3_attention_mxfp8]
     if t.h3_quartet2_ffn:
         cmd += ["--h3_quartet2_ffn", "--h3_quartet2_backward", t.h3_quartet2_backward]
+        if t.h3_quartet2_attention:
+            cmd.append("--h3_quartet2_attention")
         if t.h3_quartet2_mxfp8_tail:
             cmd += ["--h3_quartet2_mxfp8_tail", str(t.h3_quartet2_mxfp8_tail)]
         if t.h3_quartet2_bf16_tail:

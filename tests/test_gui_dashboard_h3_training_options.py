@@ -465,3 +465,22 @@ def test_training_controls_are_visible() -> None:
         "h3_sigma_sqrt_max_weight",
     ):
         assert f'fieldPath="training.{key}"' in source
+
+
+def test_lora_cache_storage_and_attention_warning(tmp_path):
+    config = _config(tmp_path)
+    t = config.training
+    command, args = _parse(config)
+    assert args.h3_linear_cache_dtype == "bf16" and "--h3_linear_cache_dtype" not in command
+    assert "--h3_quartet2_attention" not in lora_parser()._option_string_actions
+    t.h3_linear_cache_dtype = "fp8"
+    assert "training.h3_linear_cache_dtype" in validate_training_config(config)["field_errors"]
+    t.gradient_checkpointing = t.sdpa = True
+    t.h3_linear_cache_blocks = 2
+    assert _parse(config)[1].h3_linear_cache_dtype == "fp8"
+    for mode in ("sm120_fp8", "sm120_fp8_hadamard"):
+        t.h3_attention_kernel = mode
+        report = validate_training_config(config)
+        assert "training.h3_linear_cache_dtype" not in report["field_errors"]
+        assert "training.h3_attention_kernel" not in report["field_errors"]
+        assert ("training.h3_attention_kernel" in report["field_warnings"]) == (mode == "sm120_fp8")

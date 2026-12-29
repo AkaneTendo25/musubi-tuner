@@ -163,10 +163,12 @@ def test_h3_quartet_and_immiscible_match_real_fft_parser(tmp_path: Path) -> None
     t = config.h3_full_finetune
     t.h3_immiscible = True
     t.h3_quartet2_ffn = True
+    t.h3_quartet2_attention = True
+    t.h3_attention_mxfp8 = "forward_dx_dw"
     t.h3_quartet2_bf16_tail = 10
     t.h3_quartet2_mxfp8_tail = 3
     args = _parse(build_full_finetune_cmd(config))
-    assert args.h3_immiscible and args.h3_quartet2_ffn
+    assert args.h3_immiscible and args.h3_quartet2_ffn and args.h3_quartet2_attention
     assert args.h3_quartet2_mxfp8_tail == 3
     assert (args.h3_quartet2_backward, args.h3_quartet2_bf16_tail) == ("nvfp4", 10)
     MiniMaxH3Trainer()._validate_full_finetune_args(args)
@@ -466,3 +468,37 @@ def test_sample_worker_options(tmp_path: Path):
     assert command[command.index("--h3_sample_vae_queue_dir") + 1] == "shared jobs"
     assert "--vae" not in command and "--audio_vae" not in command
     assert "caching.h3_video_vae" not in validate_full_finetune_config(config)["field_errors"]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("h3_quartet2_ffn", False),
+        ("h3_checkpoint_keep", "qkv"),
+        ("h3_checkpoint_keep", "adaln"),
+        ("h3_checkpoint_keep", "mlp"),
+        ("h3_bf16_tma_dw", True),
+        ("h3_attention_mxfp8", "forward_dx_dw"),
+    ],
+)
+def test_quartet_attention_conflicts(tmp_path, field, value):
+    config = _config(tmp_path)
+    t = config.h3_full_finetune
+    t.h3_quartet2_ffn = t.h3_quartet2_attention = True
+    t.h3_checkpoint_keep = "attention"
+    assert validate_full_finetune_config(config)["ok"]
+    setattr(t, field, value)
+    assert not validate_full_finetune_config(config)["ok"]
+
+
+def test_dense_attention_warning_and_defaults(tmp_path):
+    config = _config(tmp_path)
+    command = build_full_finetune_cmd(config)
+    assert not {"--h3_attention_kernel", "--h3_quartet2_attention", "--h3_linear_cache_dtype"}.intersection(command)
+    assert _parse(command).h3_linear_cache_dtype == "bf16"
+    for mode in ("sm120_fp8", "sm120_fp8_hadamard"):
+        config.h3_full_finetune.h3_attention_kernel = mode
+        assert _parse(build_full_finetune_cmd(config)).h3_attention_kernel == mode
+        report = validate_full_finetune_config(config)
+        assert report["ok"], report["errors"]
+        assert ("h3_full_finetune.h3_attention_kernel" in report["field_warnings"]) == (mode == "sm120_fp8")
