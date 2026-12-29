@@ -85,6 +85,10 @@ def _fp8_views(buf, shape):
     return buf[split:].view(torch.float8_e4m3fn), buf[:split].view(torch.float32)
 
 
+def _can_use_triton_fp8(device: torch.device) -> bool:
+    return device.type == "cuda" and triton is not None and torch.cuda.get_device_capability(device) >= (8, 9)
+
+
 def _pack_fp8(x, out: torch.Tensor | None = None):
     width = x.shape[-1] if x.ndim else 1
     count = _groups(x.shape)
@@ -96,7 +100,7 @@ def _pack_fp8(x, out: torch.Tensor | None = None):
             raise ValueError("FP8 pack requires a contiguous byte vector of the packed size on the input device")
         buf = out
     data, scales = _fp8_views(buf, x.shape)
-    if x.is_cuda and triton is not None:
+    if _can_use_triton_fp8(x.device):
         with torch.cuda.device(x.device):
             _fp8_lc_pack_kernel[(triton.cdiv(count, 8),)](x.contiguous(), data, scales, count, width, 8)
     else:
@@ -115,7 +119,7 @@ def _pack_fp8(x, out: torch.Tensor | None = None):
 def _unpack_fp8(buf, shape, dtype):
     width = shape[-1] if shape else 1
     data, scales = _fp8_views(buf, shape)
-    if buf.is_cuda and triton is not None:
+    if _can_use_triton_fp8(buf.device):
         out = torch.empty(shape, device=buf.device, dtype=dtype)
         with torch.cuda.device(buf.device):
             count = scales.numel()

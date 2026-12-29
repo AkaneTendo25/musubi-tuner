@@ -158,6 +158,7 @@ __global__ void __maxnreg__(Limit) backward(const __grid_constant__ Params p,
         issue(dst+step*128,y,0,base+step*next,bar);
     };
     auto compute = [&]<bool Mask>(int t) {
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncthreads();
         if (threadIdx.x==0) {
             if (t==0) {

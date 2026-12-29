@@ -491,6 +491,21 @@ def test_quartet_attention_conflicts(tmp_path, field, value):
     assert not validate_full_finetune_config(config)["ok"]
 
 
+def test_dense_preflight_error_attribution(tmp_path):
+    config = _config(tmp_path)
+    t = config.h3_full_finetune
+    t.h3_attention_kernel = "sm120_fp8_hadamard"
+    t.h3_checkpoint_keep = "attention"
+    report = validate_full_finetune_config(config)
+    assert [issue["field"] for issue in report["errors"]] == ["h3_full_finetune.h3_attention_kernel"]
+
+    t.h3_advanced_options = "--h3_caption_dropout_rate 0.1"
+    assert "h3_full_finetune.h3_advanced_options" in validate_full_finetune_config(config)["field_errors"]
+    t.h3_checkpoint_keep = "none"
+    t.h3_advanced_options = "--h3_caption_dropout_rate invalid"
+    assert "h3_full_finetune.h3_advanced_options" in validate_full_finetune_config(config)["field_errors"]
+
+
 def test_dense_attention_warning_and_defaults(tmp_path):
     config = _config(tmp_path)
     command = build_full_finetune_cmd(config)

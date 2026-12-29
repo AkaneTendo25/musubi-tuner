@@ -17,6 +17,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from musubi_tuner.hv_train_network import setup_parser_common
+from musubi_tuner.minimax_h3 import linear_cache
 from musubi_tuner.minimax_h3.linear_cache import (
     LINEAR_CACHE_MODES,
     LINEAR_CACHE_TAGS,
@@ -264,7 +265,9 @@ def test_linear_cache_cli_validation() -> None:
     fp8_lora = lora_parser.parse_args(base_lora_argv + ["--h3_linear_cache_dtype", "fp8"])
     lora_trainer.handle_model_specific_args(fp8_lora)
     assert lora_trainer.extra_metadata(fp8_lora)["ss_h3_linear_cache_dtype"] == "fp8"
-    assert "+7.4%" in lora_parser.format_help()
+    help_text = " ".join(lora_parser.format_help().split())
+    assert "sm120_fp8_hadamard" in help_text
+    assert "sm120_fp8 without rotation degrades convergence" in help_text
     lora_trainer.handle_model_specific_args(lora_parser.parse_args(base_lora_argv + ["--h3_frozen_nvfp4"]))
     with pytest.raises(ValueError, match="BF16 or --h3_frozen_nvfp4"):
         lora_trainer.handle_model_specific_args(lora_parser.parse_args(base_lora_argv + ["--fp8_base"]))
@@ -550,10 +553,31 @@ def test_linear_cache_cuda_abandoned_forwards_recycle_staging() -> None:
 @pytest.mark.parametrize("kernel", ["default", "sm120_fp8", "sm120_fp8_hadamard"])
 def test_plain_fp8_loss_warning(kernel, caplog):
     MiniMaxH3Trainer().handle_model_specific_args(_base_fft_args(h3_attention_kernel=kernel))
-    warnings = [r.message for r in caplog.records if "+7.4%" in r.message and r.levelname == "WARNING"]
+    warnings = [r.message for r in caplog.records if "plain sm120_fp8" in r.message and r.levelname == "WARNING"]
     assert len(warnings) == int(kernel == "sm120_fp8")
     if warnings:
-        assert "sm120_fp8_hadamard" in warnings[0] and "200-step" in warnings[0]
+        assert "sm120_fp8_hadamard" in warnings[0] and "noticeable loss drift" in warnings[0]
+
+
+def test_triton_fp8_device_gate(monkeypatch):
+    capability = Mock(return_value=(8, 6))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+    monkeypatch.setattr(linear_cache, "triton", object())
+    assert not linear_cache._can_use_triton_fp8(torch.device("cpu"))
+    x = torch.tensor([1.0, -1.0])
+    torch.testing.assert_close(linear_cache._unpack_fp8(_pack_fp8(x), x.shape, x.dtype), x)
+    capability.assert_not_called()
+
+    device = torch.device("cuda:1")
+    assert not linear_cache._can_use_triton_fp8(device)
+    capability.assert_called_once_with(device)
+    for version in ((8, 9), (12, 0)):
+        capability.return_value = version
+        assert linear_cache._can_use_triton_fp8(device)
+    monkeypatch.setattr(linear_cache, "triton", None)
+    capability.reset_mock()
+    assert not linear_cache._can_use_triton_fp8(device)
+    capability.assert_not_called()
 
 
 @pytest.mark.parametrize(

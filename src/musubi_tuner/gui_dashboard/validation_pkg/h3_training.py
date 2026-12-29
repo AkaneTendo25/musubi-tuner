@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import ast
 import math
+import re
 import shlex
 from typing import Any
 
@@ -28,8 +29,6 @@ def _validate_sample_worker(t, errors, section, page):
     if t.h3_sample_vae_queue_dir.strip():
         message = "Choose either a sample VAE device or a sample queue directory."
     else:
-        import re
-
         if re.fullmatch(r"cpu|cuda:[1-9][0-9]*", device):
             return
         message = "Use cpu or another CUDA device such as cuda:1."
@@ -1638,7 +1637,14 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         _has_text(t.validation_dataset_config) or config.dataset.validation_datasets
     ):
         error("validation_dataset_config", "Configure a validation dataset before scheduling validation.")
-    if advanced_tokens or t.h3_linear_cache_blocks or t.h3_bf16_tma_dw or t.h3_quartet2_ffn or t.h3_attention_kernel != "default":
+    if (
+        advanced_tokens
+        or bool(t.h3_freeze_params)
+        or t.h3_linear_cache_blocks
+        or t.h3_bf16_tma_dw
+        or t.h3_quartet2_ffn
+        or t.h3_attention_kernel != "default"
+    ):
         # Run the dense trainer's CPU argument gates on the actual generated
         # command. Placeholder paths avoid writing dashboard dataset exports.
         from musubi_tuner.gui_dashboard.command_builder import build_full_finetune_cmd
@@ -1674,6 +1680,19 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
             args.h3_validation_field_probe = False
             trainer.handle_model_specific_args(args)
         except (ValueError, TypeError, OSError, argparse.ArgumentError) as exc:
-            field = "h3_freeze_params" if t.h3_freeze_params and "cannot freeze" in str(exc) else "h3_advanced_options"
-            error(field, f"Dense H3 trainer preflight: {exc}")
+            field = "h3_advanced_options"
+            if t.h3_freeze_params and "cannot freeze" in str(exc):
+                field = "h3_freeze_params"
+            elif not advanced_tokens:
+                for flag in re.findall(r"--(\w+)", str(exc)):
+                    if flag in type(t).model_fields:
+                        field = flag
+                        break
+            existing = {issue["field"] for issue in errors if issue.get("field", "").startswith("h3_full_finetune.")}
+            if field == "h3_advanced_options":
+                report_error = bool(advanced_tokens) or not existing
+            else:
+                report_error = f"h3_full_finetune.{field}" not in existing
+            if report_error:
+                error(field, f"Dense H3 trainer preflight: {exc}")
     return _build_report(errors, warnings)

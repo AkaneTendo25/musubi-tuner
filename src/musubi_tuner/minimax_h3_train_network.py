@@ -6084,7 +6084,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             raise ValueError(f"unsupported --h3_attention_kernel: {attn_kernel!r}")
         if attn_kernel == "sm120_fp8":
             logger.warning(
-                "Experimental plain sm120_fp8 showed +7.4% loss drift on the 200-step convergence gate. "
+                "Experimental plain sm120_fp8 without Hadamard rotation can exhibit noticeable loss drift. "
                 "Prefer sm120_fp8_hadamard or keep the default BF16 SDPA."
             )
         if attn_kernel != "default":
