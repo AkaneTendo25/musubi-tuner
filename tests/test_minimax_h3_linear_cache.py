@@ -4,6 +4,12 @@ from __future__ import annotations
 
 import copy
 import gc
+import inspect
+import threading
+from argparse import Namespace
+from concurrent.futures import Future
+from functools import wraps
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -15,6 +21,7 @@ from musubi_tuner.minimax_h3.linear_cache import (
     LINEAR_CACHE_MODES,
     LINEAR_CACHE_TAGS,
     LinearOutputOffloader,
+    _pack_fp8,
     linear_cache_context,
     wrap_cached_linear,
 )
@@ -24,6 +31,7 @@ from musubi_tuner.minimax_h3_train import setup_parser as minimax_h3_full_finetu
 from musubi_tuner.minimax_h3_train_network import MiniMaxH3NetworkTrainer
 from musubi_tuner.minimax_h3_train_network import setup_parser as minimax_h3_setup_parser
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
+from musubi_tuner.utils import model_utils
 from musubi_tuner.utils.model_utils import disable_linear_from_compile
 
 
@@ -46,9 +54,9 @@ def _tiny_config(num_layers: int = 4) -> MiniMaxH3TransformerConfig:
     )
 
 
-def _tiny_inputs(cfg: MiniMaxH3TransformerConfig, device: torch.device, dtype: torch.dtype, seed: int = 7) -> dict:
+def _tiny_inputs(cfg: MiniMaxH3TransformerConfig, device: torch.device, dtype: torch.dtype, seed: int = 7, v_len: int = 6) -> dict:
     g = torch.Generator(device="cpu").manual_seed(seed)
-    v_len, a_len, t_len = 6, 4, 3
+    a_len, t_len = 4, 3
     total = v_len + a_len + t_len
     return {
         "video_hidden_states": torch.randn(1, v_len, cfg.in_channels, generator=g).to(device=device, dtype=dtype),
@@ -200,6 +208,14 @@ def test_linear_cache_cli_validation() -> None:
         fft_trainer.handle_model_specific_args(args)
         fft_trainer._validate_full_finetune_args(args)
 
+    assert _base_fft_args().h3_linear_cache_dtype == "bf16"
+    fp8 = _base_fft_args(h3_linear_cache_blocks=2, h3_linear_cache_dtype="fp8")
+    _validate_fft(fp8)
+    assert fft_trainer.extra_metadata(fp8)["ss_h3_linear_cache_dtype"] == "fp8"
+    with pytest.raises(ValueError, match="requires --h3_linear_cache_blocks"):
+        _validate_fft(_base_fft_args(h3_linear_cache_dtype="fp8"))
+    with pytest.raises(ValueError, match="h3_linear_cache_dtype"):
+        _validate_fft(_base_fft_args(h3_linear_cache_dtype="bad"))
     # Valid FFT combinations
     _validate_fft(_base_fft_args(h3_linear_cache_blocks=40, h3_linear_cache_mode="ffn_out"))
     _validate_fft(_base_fft_args(h3_linear_cache_blocks=40, h3_linear_cache_mode="fc1", h3_attention_mxfp8="forward_dx"))
@@ -245,6 +261,10 @@ def test_linear_cache_cli_validation() -> None:
     ]
     lora_trainer = MiniMaxH3NetworkTrainer()
     lora_trainer.handle_model_specific_args(lora_parser.parse_args(base_lora_argv))
+    fp8_lora = lora_parser.parse_args(base_lora_argv + ["--h3_linear_cache_dtype", "fp8"])
+    lora_trainer.handle_model_specific_args(fp8_lora)
+    assert lora_trainer.extra_metadata(fp8_lora)["ss_h3_linear_cache_dtype"] == "fp8"
+    assert "+7.4%" in lora_parser.format_help()
     lora_trainer.handle_model_specific_args(lora_parser.parse_args(base_lora_argv + ["--h3_frozen_nvfp4"]))
     with pytest.raises(ValueError, match="BF16 or --h3_frozen_nvfp4"):
         lora_trainer.handle_model_specific_args(lora_parser.parse_args(base_lora_argv + ["--fp8_base"]))
@@ -525,3 +545,233 @@ def test_linear_cache_cuda_abandoned_forwards_recycle_staging() -> None:
         assert (base_grads[name] - cand_grads[name]).abs().max().item() < 1e-2
     assert off.gpu_staging_fallbacks == 0
     assert off.recompute_hits == 4 * 4
+
+
+@pytest.mark.parametrize("kernel", ["default", "sm120_fp8", "sm120_fp8_hadamard"])
+def test_plain_fp8_loss_warning(kernel, caplog):
+    MiniMaxH3Trainer().handle_model_specific_args(_base_fft_args(h3_attention_kernel=kernel))
+    warnings = [r.message for r in caplog.records if "+7.4%" in r.message and r.levelname == "WARNING"]
+    assert len(warnings) == int(kernel == "sm120_fp8")
+    if warnings:
+        assert "sm120_fp8_hadamard" in warnings[0] and "200-step" in warnings[0]
+
+
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))]
+)
+@pytest.mark.parametrize("shape", [(3, 5, 259), (992, 4096), (7, 1)])
+def test_fp8_cache_roundtrip(device, shape):
+    x = torch.randn(shape, device=device, dtype=torch.bfloat16)
+    x[0] = 0
+    x[1].flatten()[0] = 8192
+    size = x.numel() + 4 * (x.numel() // shape[-1]) * ((shape[-1] + 127) // 128)
+    pool = LinearOutputOffloader(max_ram_gib=size / (1 << 30), dtype_mode="fp8")
+    key = (1, 0, 0)
+    h = pool.offload(key, "fc1", x)
+    assert h.nbytes == h.cpu.nbytes == size
+    assert pool.offload(key, "fc2", x) is None
+    pool.prefetch_last_block()
+    y = pool.materialize(h)
+    assert y.dtype == x.dtype and y.shape == x.shape
+    assert torch.equal(y[0], x[0])
+    assert y[1].flatten()[0] == 8192
+    assert (y[2:].float() - x[2:].float()).norm() < 0.045 * x[2:].float().norm()
+    if shape[-1] == 4096:
+        assert size / x.nbytes == 0.515625
+        if device == "cuda":
+            assert pool.gpu_staging_bytes == size
+            assert pool.pooled_bytes <= 0.55 * x.nbytes
+    default = LinearOutputOffloader()
+    raw = default.offload(key, "fc1", x)
+    assert raw.nbytes == x.nbytes and torch.equal(default.materialize(raw), x)
+
+
+def test_fp8_cache_special_values_and_checkpoint():
+    pool = LinearOutputOffloader(dtype_mode="fp8")
+    x = torch.tensor([[float("nan"), float("inf"), -float("inf"), 17.0, 0.0]])
+    torch.testing.assert_close(pool.materialize(pool.offload((1, 0, 0), "out", x)), x, equal_nan=True)
+    cfg = _tiny_config(num_layers=2)
+    model = MiniMaxH3Transformer(cfg, attention_mode="torch")
+    model.enable_gradient_checkpointing(False)
+    model.set_linear_cache(1, "all", dtype="fp8")
+    _, grads = _run_step(model, _tiny_inputs(cfg, torch.device("cpu"), torch.float32))
+    assert all(g.isfinite().all() for g in grads.values())
+    assert model.linear_cache_offloader.recompute_hits == 4
+
+
+def test_partial_fp8_cache_active_boundaries_varlen():
+    cfg = _tiny_config(num_layers=2)
+    model = MiniMaxH3Transformer(cfg, attention_mode="torch")
+    model.enable_gradient_checkpointing(False)
+    model.set_linear_cache(1, "ffn_out", dtype="fp8")
+    for block in model.blocks:
+        assert not getattr(block.attn.qkv_proj, "_h3_linear_cache_wrapped", False)
+        assert not getattr(block.attn.qkv_proj.forward, "_torchdynamo_disable", False)
+        for layer in (block.attn.out_proj, block.mlp.fc1, block.mlp.fc2):
+            assert layer._h3_linear_cache_wrapped
+            assert getattr(layer.forward, "_torchdynamo_disable", False)
+    for step, length in enumerate((6, 9), 1):
+        _, grads = _run_step(model, _tiny_inputs(cfg, torch.device("cpu"), torch.float32, v_len=length))
+        assert grads and all(g.isfinite().all() for g in grads.values())
+        assert model.linear_cache_offloader.recompute_hits == 3 * step
+
+
+def _compile_cache_block(block, backend, blocks=1, limit=None):
+    args = Namespace(
+        compile_backend=backend,
+        compile_mode=None,
+        compile_dynamic=False,
+        compile_fullgraph=False,
+        h3_linear_cache_blocks=blocks,
+        compile_cache_size_limit=limit,
+    )
+    model = nn.Sequential(block)
+    return model_utils.compile_transformer(args, model, [model], disable_linear=False)
+
+
+@pytest.mark.parametrize("blocks,limit,expected", [(1, None, 64), (0, 37, 37), (1, 23, 23), (0, None, None)])
+def test_compile_cache_limit(monkeypatch, blocks, limit, expected):
+    calls = []
+
+    @wraps(torch.compile)
+    def capture(block, **kwargs):
+        calls.append(kwargs)
+        return block
+
+    monkeypatch.setattr(torch, "compile", capture)
+    with torch._dynamo.config.patch(cache_size_limit=8):
+        _compile_cache_block(nn.Identity(), "eager", blocks, limit)
+        assert torch._dynamo.config.cache_size_limit == (expected or 8)
+    (kwargs,) = calls
+    if expected is not None and "recompile_limit" in inspect.signature(torch.compile).parameters:
+        assert kwargs["recompile_limit"] == expected
+    else:
+        assert "recompile_limit" not in kwargs
+
+
+@pytest.mark.parametrize("opaque", [False, True])
+def test_compile_cache_legacy_signature(monkeypatch, opaque):
+    def legacy_compile(block, *, backend, mode, dynamic, fullgraph):
+        return block
+
+    if opaque:
+        legacy_compile.__signature__ = "unavailable"  # inspect.signature raises TypeError
+    monkeypatch.setattr(torch, "compile", legacy_compile)
+    with torch._dynamo.config.patch(cache_size_limit=8):
+        _compile_cache_block(nn.Identity(), "eager")
+        assert torch._dynamo.config.cache_size_limit == 64
+
+
+@pytest.mark.skipif("recompile_limit" not in inspect.signature(torch.compile).parameters, reason="requires per-compile limit")
+def test_linear_cache_resume_recompiles_on_worker(caplog):
+    widths = []
+
+    def backend(graph, inputs):
+        widths.append(inputs[0].shape[0])
+        return graph.forward
+
+    class Block(nn.Module):
+        @torch.compiler.disable
+        def boundary(self, x):
+            return x.clone()
+
+        def forward(self, x):
+            return self.boundary(x) + 1
+
+    result = Future()
+
+    def run():
+        try:
+            with torch._dynamo.config.patch(recompile_limit=8):
+                for width in range(2, 16):
+                    torch.testing.assert_close(model(torch.zeros(width)), torch.ones(width))
+        except Exception as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(None)
+
+    torch._dynamo.reset()
+    try:
+        with torch._dynamo.config.patch(cache_size_limit=8):
+            model = _compile_cache_block(Block(), backend)
+            worker = threading.Thread(target=run)
+            worker.start()
+            worker.join()
+            result.result()
+        assert widths == list(range(2, 16))
+        assert "recompile_limit (8)" not in caplog.text
+    finally:
+        torch._dynamo.reset()
+
+
+def test_fp8_pack_ring_reuse_growth_and_retirement():
+    pool = LinearOutputOffloader(dtype_mode="fp8")
+    stream = Mock(device=torch.device("cpu"))
+    events = [object() for _ in range(5)]
+    buffers = []
+    for rows, event in zip((4, 3, 2, 7, 4), events, strict=True):
+        x = torch.randn(rows, 259)
+        expected = _pack_fp8(x)
+        slot = pool._acquire_d2h_slot(expected.numel(), stream)
+        view = slot.buf[: expected.numel()]
+        assert _pack_fp8(x, out=view) is view
+        assert torch.equal(view, expected)
+        buffers.append(slot.buf)
+        slot.d2h_event = event
+    assert buffers[0] is buffers[2] is buffers[4]
+    assert buffers[1] is not buffers[3] and buffers[3].numel() > buffers[1].numel()
+    assert len(pool._d2h_slots) == 2
+    assert pool.gpu_staging_bytes == buffers[3].nbytes + buffers[4].nbytes
+    assert stream.wait_event.call_args_list == [call(e) for e in events[:3]]
+    pool.prefetch_last_block()
+    assert not pool._d2h_slots and pool.gpu_staging_bytes == 0
+    assert stream.wait_event.call_args_list == [call(e) for e in events]
+    slot = pool._acquire_d2h_slot(256, stream)
+    slot.d2h_event = events[0]
+    pool.begin_forward()
+    pool.release_gpu_staging()
+    assert not pool._d2h_slots and pool.gpu_staging_bytes == 0
+    stream.wait_event.assert_called_with(events[0])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fp8_d2h_varlen_then_prefetch():
+    pool = LinearOutputOffloader(dtype_mode="fp8")
+    handles = []
+    for i, rows in enumerate((512, 256, 128, 513, 512)):
+        x = torch.full((rows, 259), i + 1.0, device="cuda", dtype=torch.bfloat16)
+        handles.append((pool.offload((1, 0, 0), "fc1", x), x))
+        if i == 0:
+            first = pool._d2h_slots[-1].buf.data_ptr()
+        elif i % 2 == 0:
+            assert pool._d2h_slots[-1].buf.data_ptr() == first
+    assert len(pool._d2h_slots) == 2
+    with torch.cuda.stream(torch.cuda.Stream()):
+        pool.prefetch_last_block()
+    assert not pool._d2h_slots
+    for handle, expected in handles:
+        torch.testing.assert_close(pool.materialize(handle), expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fp8_cache_cross_stream_reuse_and_fallback():
+    pool = LinearOutputOffloader(dtype_mode="fp8")
+    readers = [torch.cuda.Stream(), torch.cuda.Stream()]
+    pool.begin_forward()
+    results = []
+    for i in range(6):
+        key = (1, 0, i)
+        x = torch.full((256, 513), float(i + 1), device="cuda", dtype=torch.bfloat16)
+        x[0, :3] = torch.tensor([float("inf"), -float("inf"), float("nan")], device="cuda")
+        handles = [pool.offload(key, tag, x) for tag in ("out", "fc2")]
+        pool.prefetch_block(key)
+        for reader, h in zip(readers, handles, strict=True):
+            with torch.cuda.stream(reader):
+                results.append((pool.materialize(h), x))
+        if i >= 2:
+            pool.retire_active_block((1, 0, i - 2))
+    assert pool.gpu_staging_fallbacks > 0
+    for reader in readers:
+        torch.cuda.current_stream().wait_stream(reader)
+    for actual, expected in results:
+        torch.testing.assert_close(actual, expected, equal_nan=True, atol=0, rtol=0)

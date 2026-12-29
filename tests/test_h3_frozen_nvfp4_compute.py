@@ -275,3 +275,29 @@ def test_backend_and_integration_accept_frozen_nvfp4_compute() -> None:
         sig = inspect.signature(getattr(mod, fn_name))
         assert "frozen_nvfp4_compute" in sig.parameters
         assert sig.parameters["frozen_nvfp4_compute"].default == "bf16"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_absmax_and_unit_scale_streams_and_graph():
+    from musubi_tuner.minimax_h3.frozen_nvfp4_quant import _abs_max_bf16
+    from musubi_tuner.minimax_h3.nvfp4.linear import _unit_scale
+
+    results = []
+    for stream in (torch.cuda.Stream(), torch.cuda.Stream()):
+        with torch.cuda.stream(stream):
+            x = torch.empty(4096 * 513 + 1, device="cuda", dtype=torch.bfloat16)
+            unit = _unit_scale(x.device)
+            assert _unit_scale(x.device) is unit
+            for value in (91.0, -3.0, 0.0, float("inf"), float("nan")):
+                x.zero_()
+                x[-1] = value
+                results.append((_abs_max_bf16(x), x.abs().max().float().clamp_min(1e-12)))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                y = _abs_max_bf16(x, clamp_min_eps=False) * _unit_scale(x.device)
+            x.fill_(-5)
+            graph.replay()
+            results.append((y, x.abs().max().float()))
+        torch.cuda.current_stream().wait_stream(stream)
+    for y, expected in results:
+        torch.testing.assert_close(y, expected, rtol=0, atol=0, equal_nan=True)

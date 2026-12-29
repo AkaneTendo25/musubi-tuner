@@ -5977,6 +5977,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         linear_cache_blocks = getattr(args, "h3_linear_cache_blocks", 0)
         linear_cache_mode = getattr(args, "h3_linear_cache_mode", "ffn_out")
         linear_cache_max_ram_gib = float(getattr(args, "h3_linear_cache_max_ram_gib", 0.0) or 0.0)
+        from musubi_tuner.minimax_h3.linear_cache import validate_linear_cache_dtype
+
+        linear_cache_dtype = validate_linear_cache_dtype(getattr(args, "h3_linear_cache_dtype", "bf16"))
+        if linear_cache_dtype == "fp8" and linear_cache_blocks <= 0:
+            raise ValueError("--h3_linear_cache_dtype fp8 requires --h3_linear_cache_blocks > 0")
         if linear_cache_blocks < 0:
             raise ValueError("--h3_linear_cache_blocks must be nonnegative")
         if linear_cache_max_ram_gib < 0.0:
@@ -6075,6 +6080,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         attn_kernel = getattr(args, "h3_attention_kernel", "default") or "default"
         if attn_kernel not in ("default", "sm120_fp8", "sm120_fp8_hadamard"):
             raise ValueError(f"unsupported --h3_attention_kernel: {attn_kernel!r}")
+        if attn_kernel == "sm120_fp8":
+            logger.warning(
+                "Experimental plain sm120_fp8 showed +7.4% loss drift on the 200-step convergence gate. "
+                "Prefer sm120_fp8_hadamard or keep the default BF16 SDPA."
+            )
         if attn_kernel != "default":
             if not args.sdpa:
                 raise ValueError("--h3_attention_kernel requires --sdpa")
@@ -6929,6 +6939,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             transformer.set_linear_cache(
                 args.h3_linear_cache_blocks,
                 mode=getattr(args, "h3_linear_cache_mode", "ffn_out"),
+                dtype=getattr(args, "h3_linear_cache_dtype", "bf16"),
                 max_ram_gib=float(getattr(args, "h3_linear_cache_max_ram_gib", 0.0) or 0.0),
             )
         checkpoint_keep = getattr(args, "h3_checkpoint_keep", "none")
@@ -13582,6 +13593,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_attn_autotune": str(bool(getattr(args, "h3_attn_autotune", False))),
             "ss_h3_attention_cache_blocks": str(getattr(args, "h3_attention_cache_blocks", 0)),
             "ss_h3_linear_cache_blocks": str(getattr(args, "h3_linear_cache_blocks", 0)),
+            "ss_h3_linear_cache_dtype": str(getattr(args, "h3_linear_cache_dtype", "bf16")),
             "ss_h3_linear_cache_mode": str(getattr(args, "h3_linear_cache_mode", "ffn_out")),
             "ss_h3_varlen_padding": str(bool(getattr(args, "h3_varlen_padding", False))),
             **({"ss_h3_fused_trainable_adaln": "True"} if getattr(args, "h3_fused_trainable_adaln", False) else {}),

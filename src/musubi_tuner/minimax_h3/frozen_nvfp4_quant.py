@@ -425,7 +425,8 @@ def _pad_rows_128(x_2d: torch.Tensor) -> tuple[torch.Tensor, int]:
     x_bf16 = x_2d if x_2d.dtype == torch.bfloat16 else x_2d.to(torch.bfloat16)
     if m_pad == m:
         return x_bf16.contiguous(), m
-    padded = torch.zeros((m_pad, k), device=x_2d.device, dtype=torch.bfloat16)
+    padded = torch.empty((m_pad, k), device=x_2d.device, dtype=torch.bfloat16)
+    padded[m:].zero_()
     padded[:m].copy_(x_bf16)
     return padded, m
 

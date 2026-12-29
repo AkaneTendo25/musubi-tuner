@@ -5,11 +5,12 @@ projections (``qkv_proj``, ``out_proj``, ``fc1``, ``fc2``) solely to reproduce a
 needed by downstream backward kernels (RoPE/attention, SwiGLU, gated residuals). Offloading
 selected linear outputs to reusable pinned CPU slabs on a dedicated D2H stream during forward
 and prefetching them one block ahead into a two-slot GPU staging ring during backward skips
-those recompute GEMMs with bit-exact BF16 backward math and minimal persistent VRAM.
+those recompute GEMMs with bit-exact BF16 storage by default and minimal persistent VRAM.
 """
 
 from __future__ import annotations
 
+import math
 import threading
 import types
 import weakref
@@ -21,6 +22,110 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+
+LINEAR_CACHE_DTYPES = ("bf16", "fp8")
+_GROUP = 128
+
+
+def validate_linear_cache_dtype(dtype_mode: str) -> str:
+    if dtype_mode not in LINEAR_CACHE_DTYPES:
+        raise ValueError(f"unsupported --h3_linear_cache_dtype {dtype_mode!r}; expected one of {LINEAR_CACHE_DTYPES}")
+    return dtype_mode
+
+
+def _groups(shape):
+    width = shape[-1] if shape else 1
+    return ((width + _GROUP - 1) // _GROUP) * math.prod(shape[:-1])
+
+
+if triton is not None:
+
+    @triton.jit
+    def _fp8_lc_pack_kernel(x, data, scales, count, WIDTH: tl.constexpr, G: tl.constexpr):
+        group = tl.program_id(0) * G + tl.arange(0, G)
+        per_row: tl.constexpr = (WIDTH + 127) // 128
+        col = (group % per_row)[:, None] * 128 + tl.arange(0, 128)[None, :]
+        offset = (group // per_row).to(tl.int64)[:, None] * WIDTH + col
+        mask = (group < count)[:, None] & (col < WIDTH)
+        v = tl.load(x + offset, mask, other=0.0).to(tl.float32)
+        mag = tl.abs(v)
+        peak = tl.max(tl.where(mag < float("inf"), mag, 0.0), 1)
+        has_inf = tl.max((mag == float("inf")).to(tl.int32), 1) != 0
+        # A negative scale reserves +/-448 for infinities only in affected groups.
+        limit = tl.where(has_inf, 416.0, 448.0)
+        scale = tl.where(peak == 0, 1.0, tl.maximum(tl.div_rn(peak, limit), 1.1754943508222875e-38))
+        q = tl.div_rn(v, tl.broadcast_to(scale[:, None], G, 128))
+        q = tl.maximum(-limit[:, None], tl.minimum(limit[:, None], q))
+        q = tl.where(mag == float("inf"), tl.where(v < 0, -448.0, 448.0), q)
+        tl.store(data + offset, tl.where(v != v, float("nan"), q).to(tl.float8e4nv), mask)
+        tl.store(scales + group, tl.where(has_inf, -scale, scale), group < count)
+
+    @triton.jit
+    def _fp8_lc_unpack_kernel(data, scales, out, count, WIDTH: tl.constexpr, G: tl.constexpr):
+        group = tl.program_id(0) * G + tl.arange(0, G)
+        per_row: tl.constexpr = (WIDTH + 127) // 128
+        col = (group % per_row)[:, None] * 128 + tl.arange(0, 128)[None, :]
+        offset = (group // per_row).to(tl.int64)[:, None] * WIDTH + col
+        mask = (group < count)[:, None] & (col < WIDTH)
+        v = tl.load(data + offset, mask, other=0.0).to(tl.float32)
+        scale = tl.load(scales + group, group < count, other=1.0)[:, None]
+        value = v * tl.abs(scale)
+        tl.store(out + offset, tl.where((scale < 0) & (tl.abs(v) == 448), v * float("inf"), value), mask)
+
+
+def _fp8_views(buf, shape):
+    # Scales first so even odd row widths keep the float32 view aligned.
+    split = 4 * _groups(shape)
+    return buf[split:].view(torch.float8_e4m3fn), buf[:split].view(torch.float32)
+
+
+def _pack_fp8(x, out: torch.Tensor | None = None):
+    width = x.shape[-1] if x.ndim else 1
+    count = _groups(x.shape)
+    size = x.numel() + count * 4
+    if out is None:
+        buf = torch.empty(size, device=x.device, dtype=torch.uint8)
+    else:
+        if out.device != x.device or out.dtype != torch.uint8 or out.shape != (size,) or not out.is_contiguous():
+            raise ValueError("FP8 pack requires a contiguous byte vector of the packed size on the input device")
+        buf = out
+    data, scales = _fp8_views(buf, x.shape)
+    if x.is_cuda and triton is not None:
+        with torch.cuda.device(x.device):
+            _fp8_lc_pack_kernel[(triton.cdiv(count, 8),)](x.contiguous(), data, scales, count, width, 8)
+    else:
+        v = F.pad(x.float().reshape(-1, width), (0, -width % _GROUP)).reshape(count, _GROUP)
+        peak = torch.where(v.isfinite(), v.abs(), 0.0).amax(1)
+        has_inf = v.isinf().any(1)
+        limit = torch.where(has_inf, 416.0, 448.0)
+        scale = torch.where(peak == 0, 1.0, (peak / limit).clamp_min(torch.finfo(torch.float32).tiny))
+        scales.copy_(torch.where(has_inf, -scale, scale))
+        q = (v / scale[:, None]).clamp(-limit[:, None], limit[:, None])
+        q = torch.where(v.isinf(), v.sign() * 448, q)
+        data.copy_(q.view(-1, width + (-width % _GROUP))[:, :width].reshape(-1))
+    return buf
+
+
+def _unpack_fp8(buf, shape, dtype):
+    width = shape[-1] if shape else 1
+    data, scales = _fp8_views(buf, shape)
+    if buf.is_cuda and triton is not None:
+        out = torch.empty(shape, device=buf.device, dtype=dtype)
+        with torch.cuda.device(buf.device):
+            count = scales.numel()
+            _fp8_lc_unpack_kernel[(triton.cdiv(count, 8),)](data, scales, out, count, width, 8)
+        return out
+    v = data.float().view(-1, width)
+    s = scales.view(v.shape[0], -1).repeat_interleave(_GROUP, dim=1)[:, :width]
+    value = torch.where((s < 0) & (v.abs() == 448), v * float("inf"), v * s.abs())
+    return value.reshape(shape).to(dtype)
+
 
 LINEAR_CACHE_MODES = ("out_fc2", "fc1", "ffn_out", "all")
 LINEAR_CACHE_TAGS: dict[str, tuple[str, ...]] = {
@@ -79,6 +184,24 @@ class _LinearOffloadHandle:
 
 
 @dataclass
+class _D2HSlot:
+    buf: torch.Tensor
+    allocation_stream: torch.cuda.Stream
+    d2h_event: torch.cuda.Event | None = None
+
+    def retire(self) -> None:
+        # The allocator can recycle storage on its original stream immediately
+        # after the final reference drops, even if another stream calls release.
+        if self.d2h_event is not None:
+            self.allocation_stream.wait_event(self.d2h_event)
+            self.d2h_event = None
+
+    def __del__(self):
+        # A forward may be abandoned before prefetch or explicit release.
+        self.retire()
+
+
+@dataclass
 class _GpuStagingSlot:
     buf: torch.Tensor
     owner_key: tuple[int, int, int] | None = None
@@ -95,7 +218,8 @@ class _GpuStagingSlot:
 class LinearOutputOffloader:
     """Reusable pinned CPU slab pool + 2-slot GPU staging ring for checkpointed linear outputs."""
 
-    def __init__(self, max_ram_gib: float = 0.0) -> None:
+    def __init__(self, max_ram_gib: float = 0.0, dtype_mode: str = "bf16") -> None:
+        self.dtype_mode = validate_linear_cache_dtype(dtype_mode)
         if max_ram_gib < 0.0:
             raise ValueError("H3 linear cache max_ram_gib must be non-negative")
         self._max_ram_bytes = int(max_ram_gib * (1024**3)) if max_ram_gib > 0.0 else 0
@@ -113,6 +237,7 @@ class LinearOutputOffloader:
         self._h2d_stream: torch.cuda.Stream | None = None
         self._stream_device: torch.device | None = None
         self._pending_d2h_events: deque[torch.cuda.Event] = deque()
+        self._d2h_slots: deque[_D2HSlot] = deque()
         self._gpu_slots: list[_GpuStagingSlot] = []
         self._gpu_slot_by_key: dict[tuple[int, int, int], _GpuStagingSlot] = {}
         self.recompute_hits = 0
@@ -120,6 +245,7 @@ class LinearOutputOffloader:
 
     def _ensure_streams(self, device: torch.device) -> tuple[torch.cuda.Stream, torch.cuda.Stream]:
         if self._d2h_stream is None or self._h2d_stream is None or self._stream_device != device:
+            self._release_d2h_slots()
             self._d2h_stream = torch.cuda.Stream(device=device)
             self._h2d_stream = torch.cuda.Stream(device=device)
             self._stream_device = device
@@ -140,7 +266,7 @@ class LinearOutputOffloader:
         self._pending_d2h_events.clear()
         for slot in self._gpu_slots:
             if not slot.retired:
-                if self._stream_device is not None:
+                if self.dtype_mode != "fp8" and self._stream_device is not None:
                     ev = torch.cuda.Event()
                     ev.record(torch.cuda.current_stream(self._stream_device))
                     slot.free_event = ev
@@ -153,8 +279,24 @@ class LinearOutputOffloader:
             slot.owner_handles.clear()
         self._gpu_slot_by_key.clear()
 
+    def _acquire_d2h_slot(self, nbytes: int, stream: torch.cuda.Stream) -> _D2HSlot:
+        slot = self._d2h_slots.popleft() if len(self._d2h_slots) == _GPU_STAGING_SLOTS else None
+        if slot is not None:
+            slot.retire()
+        if slot is None or slot.buf.numel() < nbytes or slot.allocation_stream != stream:
+            slot = None  # Release the old storage before allocating a larger buffer.
+            slot = _D2HSlot(torch.empty(nbytes, dtype=torch.uint8, device=stream.device), stream)
+        self._d2h_slots.append(slot)
+        return slot
+
+    def _release_d2h_slots(self) -> None:
+        for slot in self._d2h_slots:
+            slot.retire()
+        self._d2h_slots.clear()
+
     def release_gpu_staging(self) -> None:
         """Drop transient GPU staging buffers before inference/sampling/checkpointing."""
+        self._release_d2h_slots()
         for handles in self._handles_by_key.values():
             for h in handles:
                 h.gpu = None
@@ -189,6 +331,8 @@ class LinearOutputOffloader:
         nbytes = detached.numel() * detached.element_size()
         if nbytes == 0:
             return None
+        if self.dtype_mode == "fp8":
+            nbytes = detached.numel() + 4 * _groups(detached.shape)
         if self._max_ram_bytes > 0 and self._pass_offloaded_bytes + nbytes > self._max_ram_bytes:
             return None
         self._pass_offloaded_bytes += nbytes
@@ -196,12 +340,14 @@ class LinearOutputOffloader:
 
         src = detached if detached.is_contiguous() else detached.contiguous()
         if src.device.type != "cuda":
+            if self.dtype_mode == "fp8":
+                src = _pack_fp8(src)
             handle = _LinearOffloadHandle(
                 block_key=block_key,
                 tag=tag,
-                cpu=src.clone(),
-                shape=tuple(src.shape),
-                dtype=src.dtype,
+                cpu=src if self.dtype_mode == "fp8" else src.clone(),
+                shape=tuple(detached.shape),
+                dtype=detached.dtype,
                 device=src.device,
                 d2h_event=None,
                 slot=None,
@@ -211,6 +357,11 @@ class LinearOutputOffloader:
             return handle
 
         d2h_stream, _ = self._ensure_streams(src.device)
+        compute_stream = torch.cuda.current_stream(src.device)
+        staging = None
+        if self.dtype_mode == "fp8":
+            staging = self._acquire_d2h_slot(nbytes, compute_stream)
+            src = _pack_fp8(src, out=staging.buf[:nbytes])
         block_index = block_key[2]
         pool_key = (block_index, tag, src.dtype)
         required = src.numel()
@@ -227,7 +378,6 @@ class LinearOutputOffloader:
                 capacity = _pinned_capacity(required, src.element_size())
                 slot.storage = torch.empty(capacity, dtype=src.dtype, device="cpu", pin_memory=True)
             cpu_view = slot.storage[:required].view(src.shape)
-            compute_stream = torch.cuda.current_stream(src.device)
             produced = torch.cuda.Event()
             produced.record(compute_stream)
             d2h_event = torch.cuda.Event()
@@ -238,13 +388,16 @@ class LinearOutputOffloader:
                     slot.last_read = None
                 cpu_view.copy_(src, non_blocking=True)
                 d2h_event.record(d2h_stream)
-            src.record_stream(d2h_stream)
+            if staging is None:
+                src.record_stream(d2h_stream)
+            else:
+                staging.d2h_event = d2h_event
             handle = _LinearOffloadHandle(
                 block_key=block_key,
                 tag=tag,
                 cpu=cpu_view,
-                shape=tuple(src.shape),
-                dtype=src.dtype,
+                shape=tuple(detached.shape),
+                dtype=detached.dtype,
                 device=src.device,
                 d2h_event=d2h_event,
                 slot=slot,
@@ -273,6 +426,9 @@ class LinearOutputOffloader:
         self._pending_d2h_events.append(ev)
 
     def prefetch_last_block(self) -> None:
+        # Return pack buffers before allocating backward staging. Each handle
+        # retains its own completion event for H2D, even across nested forwards.
+        self._release_d2h_slots()
         if self._last_block_key is not None:
             self.prefetch_block(self._last_block_key)
 
@@ -281,7 +437,7 @@ class LinearOutputOffloader:
         if prev_key is not None and prev_key != new_block_key:
             slot = self._gpu_slot_by_key.get(prev_key)
             if slot is not None:
-                if self._stream_device is not None:
+                if self.dtype_mode != "fp8" and self._stream_device is not None:
                     ev = torch.cuda.Event()
                     ev.record(torch.cuda.current_stream(self._stream_device))
                     slot.free_event = ev
@@ -356,7 +512,7 @@ class LinearOutputOffloader:
                 for h, offset in zip(pending, offsets):
                     if h.d2h_event is not None:
                         h2d_stream.wait_event(h.d2h_event)
-                    view = slot.buf[offset : offset + h.nbytes].view(h.dtype).view(h.shape)
+                    view = slot.buf[offset : offset + h.nbytes].view(h.cpu.dtype).view(h.cpu.shape)
                     view.copy_(h.cpu, non_blocking=True)
                     ev = torch.cuda.Event()
                     ev.record(h2d_stream)
@@ -372,7 +528,7 @@ class LinearOutputOffloader:
                 for h in pending:
                     if h.d2h_event is not None:
                         h2d_stream.wait_event(h.d2h_event)
-                    buf = torch.empty(h.shape, dtype=h.dtype, device=h.device)
+                    buf = torch.empty_like(h.cpu, device=h.device)
                     buf.copy_(h.cpu, non_blocking=True)
                     ev = torch.cuda.Event()
                     ev.record(h2d_stream)
@@ -384,7 +540,7 @@ class LinearOutputOffloader:
     def materialize(self, handle: _LinearOffloadHandle) -> torch.Tensor:
         if handle.device.type != "cuda":
             handle.consumed = True
-            return handle.cpu
+            return _unpack_fp8(handle.cpu, handle.shape, handle.dtype) if self.dtype_mode == "fp8" else handle.cpu
         if handle.gpu is None:
             self.prefetch_block(handle.block_key)
             if handle.gpu is None:
@@ -393,7 +549,7 @@ class LinearOutputOffloader:
                 with torch.cuda.stream(h2d_stream):
                     if handle.d2h_event is not None:
                         h2d_stream.wait_event(handle.d2h_event)
-                    buf = torch.empty(handle.shape, dtype=handle.dtype, device=handle.device)
+                    buf = torch.empty_like(handle.cpu, device=handle.device)
                     buf.copy_(handle.cpu, non_blocking=True)
                     ev = torch.cuda.Event()
                     ev.record(h2d_stream)
@@ -407,6 +563,15 @@ class LinearOutputOffloader:
         compute_stream.wait_event(handle.h2d_event)
         result = handle.gpu
         result.record_stream(compute_stream)
+        if self.dtype_mode == "fp8":
+            # Reuse is safe as soon as the last unpack has read the packed bytes.
+            # Chain readers even if checkpoint execution switches compute streams.
+            slot = self._gpu_slot_by_key.get(handle.block_key)
+            if slot is not None and slot.free_event is not None:
+                compute_stream.wait_event(slot.free_event)
+            result = _unpack_fp8(result, handle.shape, handle.dtype)
+            if slot is not None:
+                slot.free_event = compute_stream.record_event()
         handle.gpu = None
         handle.h2d_event = None
         handle.consumed = True
@@ -419,7 +584,7 @@ class LinearOutputOffloader:
 
     @property
     def gpu_staging_bytes(self) -> int:
-        return sum(s.buf.nbytes for s in self._gpu_slots)
+        return sum(s.buf.nbytes for s in self._gpu_slots) + sum(s.buf.nbytes for s in self._d2h_slots)
 
 
 class LinearOutputCache:

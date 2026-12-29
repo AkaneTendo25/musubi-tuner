@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import inspect
 from functools import lru_cache
 from io import BytesIO
 from typing import Any, Callable, Optional
@@ -323,7 +324,7 @@ def _collect_compile_targets(target_blocks):
     return targets
 
 
-def _configure_compile_cache(args: argparse.Namespace, target_count: int) -> None:
+def _configure_compile_cache(args: argparse.Namespace, target_count: int) -> int | None:
     limit = getattr(args, "compile_cache_size_limit", None)
     if limit is None and getattr(args, "h3_linear_cache_blocks", 0):
         # @torch.compiler.disable linear-cache boundaries split compiled LoRA wrappers
@@ -339,6 +340,7 @@ def _configure_compile_cache(args: argparse.Namespace, target_count: int) -> Non
     if limit is not None:
         torch._dynamo.config.cache_size_limit = limit
         logger.info("Set torch._dynamo.config.cache_size_limit to %s", limit)
+    return limit
 
 
 def _parse_compile_config_value(raw: str) -> Any:
@@ -395,7 +397,16 @@ def compile_transformer(
             disable_linear_from_compile(block)
 
     _apply_inductor_config(args)
-    _configure_compile_cache(args, len(targets))
+    cache_limit = _configure_compile_cache(args, len(targets))
+    compile_kwargs = {}
+    if cache_limit is not None:
+        # Autograd workers may not inherit the caller's Dynamo config ContextVar.
+        try:
+            parameters = inspect.signature(torch.compile).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if "recompile_limit" in parameters:
+            compile_kwargs["recompile_limit"] = cache_limit
     dynamic = compile_dynamic_arg(args)
     logger.info(
         "Compiling %d transformer blocks: backend=%s mode=%s dynamic=%s fullgraph=%s",
@@ -414,6 +425,7 @@ def compile_transformer(
                 mode=args.compile_mode,
                 dynamic=dynamic,
                 fullgraph=args.compile_fullgraph,
+                **compile_kwargs,
             )
             compiled.append((blocks, index, block))
     except Exception as error:

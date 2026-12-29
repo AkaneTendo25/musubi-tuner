@@ -1895,6 +1895,12 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "in backward to skip recompute GEMMs for the first N checkpointed main blocks; zero disables",
     )
     parser.add_argument(
+        "--h3_linear_cache_dtype",
+        choices=("bf16", "fp8"),
+        default="bf16",
+        help="checkpoint linear output storage: lossless bf16 (default) or experimental lossy fp8 with FP32 scales per 128 values",
+    )
+    parser.add_argument(
         "--h3_linear_cache_mode",
         choices=("out_fc2", "fc1", "ffn_out", "all"),
         default="ffn_out",
@@ -2027,7 +2033,8 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         choices=("default", "sm120_fp8", "sm120_fp8_hadamard"),
         default="default",
         help=(
-            "self-contained dense attention kernel for MiniMax H3: 'sm120_fp8' runs Triton FP8 E4M3 "
+            "self-contained dense attention kernel for MiniMax H3: experimental 'sm120_fp8' "
+            "(+7.4%% loss drift on the 200-step convergence gate, prefer 'sm120_fp8_hadamard') runs Triton FP8 E4M3 "
             "FP16-accumulated forward and TMA-fused backward on Blackwell (SM120+, compatible with --compile "
             "and --h3_attention_cache_blocks); 'sm120_fp8_hadamard' adds fused orthogonal H_128 channel "
             "rotation for outlier resilience; default 'default' keeps standard SDPA/FlashAttention"

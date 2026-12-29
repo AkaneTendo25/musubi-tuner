@@ -45,11 +45,26 @@ def rerotate_hadamard(hadamard_matrix, *, generator=None):
     return hadamard_matrix * signs[None, :]  # NOTE: rerotate along last dim, inner dim for TN GEMM
 
 
+_units: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _unit_scale(device: torch.device) -> torch.Tensor:
+    # First use is ordered on the consumer stream. Never publish graph-private allocations.
+    with torch.cuda.device(device):
+        key = (device, torch.cuda.current_stream(device).cuda_stream)
+        unit = _units.get(key)
+        if unit is None:
+            unit = torch.ones((), device=device, dtype=torch.float32)
+            if not torch.cuda.is_current_stream_capturing():
+                unit = _units.setdefault(key, unit)
+        return unit
+
+
 @torch.library.custom_op("h3nvfp4::fp4_mm", mutates_args=())
 def _fp4_mm(x_fp4: torch.Tensor, w_fp4: torch.Tensor, x_mx: torch.Tensor, w_mx: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
     m, packed_k = x_fp4.shape
     n = w_fp4.shape[0]
-    unit = torch.ones((), device=x_fp4.device, dtype=torch.float32)
+    unit = _unit_scale(x_fp4.device)
     return F.scaled_mm(
         x_fp4.view(torch.float4_e2m1fn_x2),
         w_fp4.view(torch.float4_e2m1fn_x2).t(),

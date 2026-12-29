@@ -42,6 +42,7 @@ from musubi_tuner.minimax_h3.linear_cache import (
     LINEAR_CACHE_TAGS,
     LinearOutputOffloader,
     linear_cache_context,
+    validate_linear_cache_dtype,
     validate_linear_cache_mode,
     wrap_cached_linear,
 )
@@ -1292,6 +1293,7 @@ class MiniMaxH3Transformer(nn.Module):
         self.attention_cache_blocks = 0
         self.linear_cache_blocks = 0
         self.linear_cache_mode = "ffn_out"
+        self.linear_cache_dtype = "bf16"
         self.linear_cache_max_ram_gib = 0.0
         self.linear_cache_offloader: LinearOutputOffloader | None = None
         self._linear_cache_enabled_blocks: set[int] = set()
@@ -1447,14 +1449,18 @@ class MiniMaxH3Transformer(nn.Module):
             raise ValueError("H3 attention cache block count must be between zero and the number of main blocks")
         self.attention_cache_blocks = blocks
 
-    def set_linear_cache(self, blocks: int, mode: str = "ffn_out", max_ram_gib: float = 0.0) -> None:
+    def set_linear_cache(self, blocks: int, mode: str = "ffn_out", max_ram_gib: float = 0.0, dtype: str = "bf16") -> None:
         if blocks < 0 or blocks > len(self.blocks):
             raise ValueError("H3 linear cache block count must be between zero and the number of main blocks")
         mode = validate_linear_cache_mode(mode)
+        dtype = validate_linear_cache_dtype(dtype)
+        if dtype == "fp8" and not blocks:
+            raise ValueError("fp8 linear cache requires positive blocks")
         if max_ram_gib < 0.0:
             raise ValueError("H3 linear cache max_ram_gib must be non-negative")
         self.linear_cache_blocks = blocks
         self.linear_cache_mode = mode
+        self.linear_cache_dtype = dtype
         self.linear_cache_max_ram_gib = float(max_ram_gib)
         if blocks == 0:
             if self.linear_cache_offloader is not None:
@@ -1462,7 +1468,7 @@ class MiniMaxH3Transformer(nn.Module):
             self.linear_cache_offloader = None
             self._linear_cache_enabled_blocks.clear()
             return
-        self.linear_cache_offloader = LinearOutputOffloader(max_ram_gib=self.linear_cache_max_ram_gib)
+        self.linear_cache_offloader = LinearOutputOffloader(max_ram_gib=self.linear_cache_max_ram_gib, dtype_mode=dtype)
         active_tags = set(LINEAR_CACHE_TAGS[self.linear_cache_mode])
         for block in self.blocks:
             if "qkv" in active_tags:
