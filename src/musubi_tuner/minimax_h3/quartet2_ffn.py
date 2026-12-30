@@ -8,6 +8,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import os
 import re
 import struct
 import threading
@@ -21,8 +22,69 @@ from torch import nn
 
 _RNG_LOCK = threading.RLock()
 _SCOPE = contextvars.ContextVar("h3_quartet2_block_scope", default=None)
+_ACTIVE_PROJECTION = contextvars.ContextVar("h3_quartet2_active_projection", default=None)
+_REPLAY_PROJ_NAMES = {"fc1": 0, "fc2": 1, "qkv": 2, "out": 3}
 _STATE_FILE = "h3_quartet2_rng.json"
 _LIMIT = 1 << 64
+
+
+def parse_quartet2_replay_cache(spec: str | None) -> dict[int, int]:
+    """Parse a replay output cache spec such as 'fc2:46,out:46' or 'fc2:46,out:46,qkv:10'."""
+    if spec is None:
+        return {}
+    if not isinstance(spec, str):
+        raise ValueError("--h3_quartet2_replay_cache must be a string")
+    raw = spec.strip()
+    if not raw:
+        return {}
+    limits: dict[int, int] = {}
+    for item in raw.split(","):
+        token = item.strip().lower()
+        if not token:
+            continue
+        if ":" not in token:
+            raise ValueError(
+                f"Invalid --h3_quartet2_replay_cache entry {token!r}; expected NAME:BLOCKS (for example 'fc2:46,out:46')"
+            )
+        name, count_s = token.split(":", 1)
+        name = name.strip()
+        if name not in _REPLAY_PROJ_NAMES:
+            raise ValueError(f"Unknown Quartet-II replay cache projection {name!r}; expected one of {tuple(_REPLAY_PROJ_NAMES)}")
+        try:
+            count = int(count_s.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid --h3_quartet2_replay_cache block count in {token!r}") from exc
+        if count < 0 or count > 50:
+            raise ValueError(f"--h3_quartet2_replay_cache block count for {name!r} must be between 0 and 50")
+        proj_id = _REPLAY_PROJ_NAMES[name]
+        if proj_id in limits:
+            raise ValueError(f"Duplicate --h3_quartet2_replay_cache projection {name!r}")
+        if count > 0:
+            limits[proj_id] = count
+    return limits
+
+
+def _env_replay_cache_limits() -> dict[int, int]:
+    raw_projs = os.environ.get("H3_QUARTET2_REPLAY_CACHE_PROJS", "").strip()
+    if not raw_projs:
+        return {}
+    default_blocks = int(os.environ.get("H3_QUARTET2_REPLAY_CACHE_BLOCKS", "0") or "0")
+    limits: dict[int, int] = {}
+    for item in raw_projs.split(","):
+        token = item.strip().lower()
+        if not token:
+            continue
+        if ":" in token:
+            name, count_s = token.split(":", 1)
+            count = int(count_s.strip())
+        else:
+            name = token
+            count = default_blocks
+        if name not in _REPLAY_PROJ_NAMES:
+            raise ValueError(f"Unknown Quartet-II replay cache projection {name!r}; expected one of {tuple(_REPLAY_PROJ_NAMES)}")
+        if count > 0:
+            limits[_REPLAY_PROJ_NAMES[name]] = count
+    return limits
 
 
 def validate_quartet2_bf16_tail(tail: int, main_blocks: int | None = None, mx_tail: int = 0) -> None:
@@ -42,6 +104,12 @@ def validate_quartet2_training_args(args) -> None:
     mx_tail = getattr(args, "h3_quartet2_mxfp8_tail", 0)
     validate_quartet2_bf16_tail(tail, 50, mx_tail)
     attention = getattr(args, "h3_quartet2_attention", False)
+    replay_cache = parse_quartet2_replay_cache(getattr(args, "h3_quartet2_replay_cache", ""))
+    if replay_cache:
+        if not getattr(args, "h3_quartet2_ffn", False):
+            raise ValueError("--h3_quartet2_replay_cache requires --h3_quartet2_ffn")
+        if (2 in replay_cache or 3 in replay_cache) and not attention:
+            raise ValueError("--h3_quartet2_replay_cache qkv/out requires --h3_quartet2_attention")
     if attention:
         if not getattr(args, "h3_quartet2_ffn", False):
             raise ValueError("--h3_quartet2_attention requires --h3_quartet2_ffn")
@@ -194,10 +262,36 @@ class _NativeProjection(torch.autograd.Function):
         ctx._h3_explicit_rng = backend.mode is not None and backend.mode is getattr(backend.fn, "explicit_rng_mode", None)
         with contextlib.nullcontext() if ctx._h3_explicit_rng else _isolated_rng(x.device, seeds[0], seeds[1]):
             scope = _SCOPE.get()
+            projection = _ACTIVE_PROJECTION.get()
             maxima = (None, None)
+            replay_outputs = None
+            replay_key = None
+            cached_out = None
             if backend.native and scope is not None and scope[2] is not None:
                 maxima = _checkpoint_maxima(scope[2], seeds, x, weight)
-            result = backend.fn.forward(ctx, x, weight, backend.had, backend.mode, False, *maxima, None)
+                if projection is not None:
+                    limits = scope[0]._replay_cache_limits or _env_replay_cache_limits()
+                    block_limit = limits.get(projection, 0)
+                    if block_limit > 0 and scope[1][1] < block_limit:
+                        replay_outputs = scope[2].setdefault("_h3_replay_outputs", {})
+                        replay_key = (seeds, id(weight), weight._version, x.shape, x.device)
+                        entry = replay_outputs.pop(replay_key, None)
+                        if entry is not None:
+                            tensor, saved_ver = entry
+                            if (
+                                tensor._version == saved_ver
+                                and tensor.device == x.device
+                                and tensor.shape == (ctx._h3_x_shape[0], weight.shape[0])
+                            ):
+                                cached_out = tensor
+            ctx._h3_cached_output = cached_out
+            try:
+                result = backend.fn.forward(ctx, x, weight, backend.had, backend.mode, False, *maxima, None)
+            finally:
+                ctx._h3_cached_output = None
+            if replay_outputs is not None and cached_out is None:
+                detached = result.detach()
+                replay_outputs[replay_key] = (detached, detached._version)
         if not isinstance(result, torch.Tensor) or result.shape != (ctx._h3_x_shape[0], weight.shape[0]):
             raise RuntimeError("Quartet-II native forward returned an incompatible shape")
         if result.device != x.device or result.dtype != torch.bfloat16:
@@ -328,7 +422,7 @@ def _transition_root(seed):
 
 
 class Quartet2Engine:
-    def __init__(self, backend: Quartet2Backend):
+    def __init__(self, backend: Quartet2Backend, *, replay_cache: dict[int, int] | None = None):
         self.backend = backend
         self.backward = getattr(backend, "backward", "nvfp4")
         if self.backward != "nvfp4":
@@ -351,6 +445,7 @@ class Quartet2Engine:
         self._mxfp8_tail_blocks = 0
         self._attention_enabled = False
         self._main_block_count = None
+        self._replay_cache_limits: dict[int, int] = dict(replay_cache) if replay_cache else {}
         self._lock = threading.Lock()
 
     def next_invocation(self) -> int:
@@ -434,7 +529,11 @@ class Quartet2Engine:
         elif x.shape[0] % 128:
             x = torch.nn.functional.pad(x, (0, 0, 0, -x.shape[0] % 128))
         seeds = self.seeds_for(scope[1], projection)
-        return _NativeProjection.apply(x, weight, self.backend, seeds)
+        proj_token = _ACTIVE_PROJECTION.set(projection)
+        try:
+            return _NativeProjection.apply(x, weight, self.backend, seeds)
+        finally:
+            _ACTIVE_PROJECTION.reset(proj_token)
 
     def state_dict(self):
         with self._lock:
@@ -543,7 +642,9 @@ def _validate_linear(layer, backend, label):
         raise ValueError(f"{label} weight dimensions must be divisible by 128")
 
 
-def install_quartet2_ffns(ffns, backend: Quartet2Backend, *, attns=None) -> Quartet2Engine:
+def install_quartet2_ffns(
+    ffns, backend: Quartet2Backend, *, attns=None, replay_cache: dict[int, int] | None = None
+) -> Quartet2Engine:
     ffns = list(ffns)
     if not ffns:
         raise ValueError("Quartet-II FFN found no main blocks")
@@ -569,7 +670,7 @@ def install_quartet2_ffns(ffns, backend: Quartet2Backend, *, attns=None) -> Quar
                 _validate_linear(layer, backend, label)
             if qkv.out_features != 3 * attn.inner_dim or out.in_features != attn.inner_dim or out.out_features != qkv.in_features:
                 raise ValueError(f"{label} has incompatible projection dimensions")
-    engine = Quartet2Engine(backend)
+    engine = Quartet2Engine(backend, replay_cache=replay_cache)
     if attns is not None:
         engine._attention_enabled = True
         engine._main_block_count = len(ffns)

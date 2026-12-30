@@ -2099,6 +2099,17 @@ def setup_fft_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser
         ),
     )
     parser.add_argument(
+        "--h3_quartet2_replay_cache",
+        type=str,
+        default="",
+        metavar="SPEC",
+        help=(
+            "Opt-in GPU cache of forward Quartet-II projection outputs to skip replay GEMMs during gradient "
+            "checkpointing (off by default). Comma-separated NAME:BLOCKS entries such as 'fc2:46,out:46' or "
+            "'fc2:46,out:46,qkv:10' (names: fc1, fc2, qkv, out; counts 0..50). Uses extra VRAM; requires --h3_quartet2_ffn."
+        ),
+    )
+    parser.add_argument(
         "--h3_resume_precision_transition",
         choices=("bf16_to_quartet2", "quartet2_to_bf16"),
         default=None,

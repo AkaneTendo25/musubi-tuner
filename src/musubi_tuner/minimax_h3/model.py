@@ -1639,7 +1639,7 @@ class MiniMaxH3Transformer(nn.Module):
             if isinstance(module, MiniMaxH3FeedForward):
                 module.fused_swiglu = True
 
-    def enable_quartet2_ffn(self, backend, *, attention: bool = False) -> None:
+    def enable_quartet2_ffn(self, backend, *, attention: bool = False, replay_cache: dict[int, int] | None = None) -> None:
         """Install one shared training engine on main blocks only."""
         if attention and self.checkpoint_keep not in {"none", "attention"}:
             raise ValueError("Quartet-II attention cannot use checkpoint keep=qkv/adaln/mlp")
@@ -1650,7 +1650,10 @@ class MiniMaxH3Transformer(nn.Module):
         from musubi_tuner.minimax_h3.quartet2_ffn import install_quartet2_ffns
 
         self._quartet2_engine = install_quartet2_ffns(
-            [block.mlp for block in self.blocks], backend, attns=[block.attn for block in self.blocks] if attention else None
+            [block.mlp for block in self.blocks],
+            backend,
+            attns=[block.attn for block in self.blocks] if attention else None,
+            replay_cache=replay_cache,
         )
 
     def set_swiglu_chunk_rows(self, rows: int) -> None:

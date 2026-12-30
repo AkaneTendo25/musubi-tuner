@@ -266,6 +266,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             or getattr(args, "h3_quartet2_backward", "nvfp4") != "nvfp4"
             or getattr(args, "h3_quartet2_bf16_tail", 0) != 0
             or getattr(args, "h3_quartet2_mxfp8_tail", 0) != 0
+            or bool(getattr(args, "h3_quartet2_replay_cache", ""))
         ):
             from musubi_tuner.minimax_h3.quartet2_ffn import validate_quartet2_training_args
 
@@ -474,6 +475,7 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             if backend is None:
                 raise RuntimeError("Quartet-II native preflight was not run before model loading")
             from musubi_tuner.minimax_h3.quartet2_ffn import (
+                parse_quartet2_replay_cache,
                 select_quartet2_bf16_tail,
                 validate_quartet2_bf16_tail,
             )
@@ -481,8 +483,16 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             bf16_tail = getattr(args, "h3_quartet2_bf16_tail", 0)
             mx_tail = getattr(args, "h3_quartet2_mxfp8_tail", 0)
             mx_mode = getattr(args, "h3_attention_mxfp8", "off")
+            replay_spec = getattr(args, "h3_quartet2_replay_cache", "")
+            replay_cache = parse_quartet2_replay_cache(replay_spec)
             validate_quartet2_bf16_tail(bf16_tail, len(transformer.blocks), mx_tail)
-            transformer.enable_quartet2_ffn(backend, attention=getattr(args, "h3_quartet2_attention", False))
+            transformer.enable_quartet2_ffn(
+                backend,
+                attention=getattr(args, "h3_quartet2_attention", False),
+                replay_cache=replay_cache,
+            )
+            if replay_cache:
+                logger.info("MiniMax H3 Quartet-II checkpoint replay cache: %s", replay_spec)
             if bf16_tail or mx_tail:
                 select_quartet2_bf16_tail(transformer, bf16_tail, mx_tail, mx_mode=mx_mode)
         mx_mode = getattr(args, "h3_attention_mxfp8", "off")
@@ -809,6 +819,8 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
                 "ss_h3_quartet2_bf16_tail": str(getattr(args, "h3_quartet2_bf16_tail", 0)),
             }
         )
+        if getattr(args, "h3_quartet2_replay_cache", ""):
+            metadata["ss_h3_quartet2_replay_cache"] = args.h3_quartet2_replay_cache
         if getattr(args, "h3_attention_mxfp8", "off") != "off":
             metadata["ss_h3_attention_mxfp8"] = args.h3_attention_mxfp8
         if getattr(args, "h3_bf16_tma_dw", False):

@@ -954,3 +954,155 @@ def test_native_projection_matches_explicit_padding(rows):
         for result, ref in zip(evaluate(x, cache), expected):
             assert torch.isfinite(result).all() and torch.equal(result, ref)
     assert not cache
+
+
+def test_parse_and_validate_quartet2_replay_cache():
+    parse = quartet2_ffn.parse_quartet2_replay_cache
+    assert parse("") == {}
+    assert parse(None) == {}
+    assert parse("fc2:46,out:46,qkv:10") == {1: 46, 3: 46, 2: 10}
+    assert parse("fc1:0,fc2:8") == {1: 8}
+
+    for bad in ("fc2", "bad:4", "fc2:-1", "fc2:51", "fc2:abc", "fc2:4,fc2:8"):
+        with pytest.raises(ValueError):
+            parse(bad)
+
+    from musubi_tuner.minimax_h3_train import create_parser
+
+    parser = create_parser()
+    assert parser.parse_args([]).h3_quartet2_replay_cache == ""
+    parsed = parser.parse_args(["--h3_quartet2_replay_cache", "fc2:46,out:46"])
+    assert parsed.h3_quartet2_replay_cache == "fc2:46,out:46"
+
+    with pytest.raises(ValueError, match="requires --h3_quartet2_ffn"):
+        quartet2_ffn.validate_quartet2_training_args(parsed)
+
+    parsed_ffn = parser.parse_args(
+        ["--mixed_precision", "bf16", "--full_bf16", "--h3_quartet2_ffn", "--h3_quartet2_replay_cache", "fc2:46,out:46"]
+    )
+    with pytest.raises(ValueError, match="requires --h3_quartet2_attention"):
+        quartet2_ffn.validate_quartet2_training_args(parsed_ffn)
+
+    parsed_ok = parser.parse_args(
+        [
+            "--mixed_precision",
+            "bf16",
+            "--full_bf16",
+            "--h3_quartet2_ffn",
+            "--h3_quartet2_attention",
+            "--h3_quartet2_replay_cache",
+            "fc2:46,out:46,qkv:10",
+        ]
+    )
+    quartet2_ffn.validate_quartet2_training_args(parsed_ok)
+
+
+def test_quartet2_replay_cache_skips_second_mm_and_invalidates_on_version(monkeypatch):
+    mm_calls = []
+
+    class _StubFn:
+        @staticmethod
+        def forward(ctx, x, weight, had, mode, _flag, w_amax, x_amax, _extra):
+            ctx.save_for_backward(x, weight)
+            cached = getattr(ctx, "_h3_cached_output", None)
+            if cached is not None:
+                ctx._h3_cached_output = None
+                return cached.view_as(cached)
+            mm_calls.append(x.shape)
+            return torch.matmul(x, weight.t())
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            x, weight = ctx.saved_tensors
+            return torch.matmul(grad_output, weight), torch.matmul(grad_output.t(), x), None, None, None, None, None, None
+
+    backend = Quartet2Backend(
+        fn=_StubFn,
+        had=torch.eye(128, dtype=torch.bfloat16),
+        mode=None,
+        device=torch.device("cpu"),
+        native=False,
+    )
+    engine = Quartet2Engine(backend, replay_cache={1: 2})
+    # Exercise native checkpoint replay path on CPU by toggling native flag after init.
+    backend = Quartet2Backend(
+        fn=_StubFn,
+        had=backend.had,
+        mode=None,
+        device=torch.device("cpu"),
+        native=True,
+    )
+    engine.backend = backend
+    monkeypatch.setattr("musubi_tuner.minimax_h3.nvfp4.linear.abs_max", lambda t: t.abs().max())
+    monkeypatch.setattr("musubi_tuner.minimax_h3.nvfp4.quant._check_extent", lambda *a, **kw: None)
+
+    x = torch.randn(128, 128, dtype=torch.bfloat16, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(128, 128, dtype=torch.bfloat16))
+    dy = torch.randn(128, 128, dtype=torch.bfloat16)
+
+    cache = {}
+    # Pass 1 (block 0 < limit 2): computes and caches output.
+    with engine.block_scope((0, 0, 0), cache):
+        y1 = engine.project(x, w, 1)
+    assert len(mm_calls) == 1
+    assert "_h3_replay_outputs" in cache and len(cache["_h3_replay_outputs"]) == 1
+
+    # Pass 2 (checkpoint recompute, same block & version): hits cache, skips mm, bit-exact grads.
+    with engine.block_scope((0, 0, 0), cache):
+        y2 = engine.project(x, w, 1)
+        dx2, dw2 = torch.autograd.grad(y2, (x, w), dy)
+    assert len(mm_calls) == 1
+    assert torch.equal(y1, y2)
+    assert len(cache["_h3_replay_outputs"]) == 0
+
+    # Compare gradients against uncached baseline.
+    with engine.block_scope((0, 0, 0), None):
+        y_ref = engine.project(x, w, 1)
+        dx_ref, dw_ref = torch.autograd.grad(y_ref, (x, w), dy)
+    assert torch.equal(dx2, dx_ref) and torch.equal(dw2, dw_ref)
+
+    # Weight version bump must invalidate cached entry.
+    mm_calls.clear()
+    cache2 = {}
+    with engine.block_scope((0, 0, 0), cache2):
+        engine.project(x, w, 1)
+    with torch.no_grad():
+        w.add_(0.01)
+    with engine.block_scope((0, 0, 0), cache2):
+        engine.project(x, w, 1)
+    assert len(mm_calls) == 2
+
+    # Block index >= limit must not cache.
+    mm_calls.clear()
+    cache3 = {}
+    with engine.block_scope((0, 2, 0), cache3):
+        engine.project(x, w, 1)
+    assert len(mm_calls) == 1
+    assert "_h3_replay_outputs" not in cache3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_native_projection_replay_cache_bit_exact():
+    from musubi_tuner.minimax_h3.nvfp4 import _build
+
+    if torch.cuda.get_device_capability() not in _build._ARCHES:
+        pytest.skip("requires native NVFP4")
+    backend = quartet2_ffn.load_quartet2_backend("cuda")
+    engine = Quartet2Engine(backend, replay_cache={1: 1, 3: 1})
+    x = torch.randn(257, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(384, 256, device="cuda", dtype=torch.bfloat16))
+    dy = torch.randn(257, 384, device="cuda", dtype=torch.bfloat16)
+
+    def eval_once(cache):
+        with engine.block_scope((0, 0, 0), cache):
+            y = engine.project(x, w, 1)[:257]
+        return y, *torch.autograd.grad(y, (x, w), dy)
+
+    ref = eval_once(None)
+    cache = {}
+    first = eval_once(cache)
+    second = eval_once(cache)
+    for pair in (first, second):
+        for got, exp in zip(pair, ref):
+            assert torch.isfinite(got).all() and torch.equal(got, exp)
+    assert not cache.get("_h3_replay_outputs")
