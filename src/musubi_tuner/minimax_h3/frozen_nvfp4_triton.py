@@ -49,12 +49,23 @@ if triton is not None:
         tl.store(output + index, value, mask=mask)
 
 
+_FP8_TRITON_MIN_CAPABILITY = (8, 9)
+
+
+def _supports_fp8_triton(device: torch.device) -> bool:
+    """Return True if the CUDA device supports Triton tl.float8e4nv (SM89+)."""
+    if device.type != "cuda":
+        return False
+    return torch.cuda.get_device_capability(device) >= _FP8_TRITON_MIN_CAPABILITY
+
+
 def _can_decode_static(payload, rows, width, dtype) -> bool:
     """Trace-safe layout/device/shape checks (excludes runtime data_ptr alignment)."""
     if triton is None or not isinstance(payload, torch.Tensor):
         return False
     return not (
         payload.device.type != "cuda"
+        or not _supports_fp8_triton(payload.device)
         or payload.dtype != torch.uint8
         or payload.ndim != 1
         or not payload.is_contiguous()
@@ -87,6 +98,9 @@ def _decode_custom_op(payload: torch.Tensor, rows: int, width: int, dtype: torch
         unexpected = payload.device.type == "cuda"
     elif payload.device.type != "cuda":
         reason = "non_cuda"
+        unexpected = False
+    elif not _supports_fp8_triton(payload.device):
+        reason = "unsupported_arch"
         unexpected = False
     else:
         reason = "layout_or_alignment"
@@ -124,6 +138,9 @@ def decode_or_reference(payload, rows, width, dtype, reference):
             unexpected = isinstance(payload, torch.Tensor) and payload.device.type == "cuda"
         elif not isinstance(payload, torch.Tensor) or payload.device.type != "cuda":
             reason = "non_cuda"
+            unexpected = False
+        elif not _supports_fp8_triton(payload.device):
+            reason = "unsupported_arch"
             unexpected = False
         else:
             reason = "layout_or_alignment"

@@ -229,6 +229,8 @@ def test_unsupported_streaming_and_precision_options(change):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_frozen_nvfp4_cuda_decoder_bits():
     pytest.importorskip("triton")
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("Triton tl.float8e4nv decode requires SM89+")
     from musubi_tuner.minimax_h3.frozen_nvfp4 import _decode_weight_reference
     from musubi_tuner.minimax_h3.frozen_nvfp4_triton import can_decode
 
@@ -334,6 +336,8 @@ def test_frozen_nvfp4_compile_routes_to_custom_op_not_python_reference(monkeypat
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_frozen_linear_cuda_fullgraph_compile_uses_triton():
     pytest.importorskip("triton")
+    if torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("Triton tl.float8e4nv decode requires SM89+")
     from musubi_tuner.minimax_h3 import perf_telemetry
 
     torch.manual_seed(19)
@@ -392,3 +396,63 @@ def test_resident_zero_swap_mode_skips_payload_clone(monkeypatch):
     assert clone_calls == 0
     torch.testing.assert_close(y, y_ref, rtol=0, atol=0)
     torch.testing.assert_close(x.grad, x_ref.grad, rtol=0, atol=0)
+
+
+def test_frozen_nvfp4_triton_sm86_fallback(monkeypatch):
+    from musubi_tuner.minimax_h3 import frozen_nvfp4_triton, perf_telemetry
+    from musubi_tuner.minimax_h3.frozen_nvfp4 import _decode_weight_reference
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (8, 6))
+    assert not frozen_nvfp4_triton._supports_fp8_triton(torch.device("cuda:0"))
+    assert not frozen_nvfp4_triton._supports_fp8_triton(torch.device("cpu"))
+
+    if torch.cuda.is_available():
+        pytest.importorskip("triton")
+        torch.manual_seed(55)
+        weight = torch.randn(16, 32, device="cuda", dtype=torch.bfloat16)
+        payload = pack_weight(weight)
+        perf_telemetry.reset_fallback_counts()
+        assert not frozen_nvfp4_triton.can_decode(payload, 16, 32, torch.bfloat16)
+        decoded = decode_weight(payload, 16, 32, torch.bfloat16)
+        wanted = _decode_weight_reference(payload, 16, 32, torch.bfloat16)
+        assert torch.equal(decoded, wanted)
+        counts = perf_telemetry.get_fallback_counts()
+        assert counts.get(("frozen_nvfp4_decode", "unsupported_arch"), 0) >= 1
+
+
+def test_pack_weight_modes_and_quantizer_validation(tmp_path):
+    torch.manual_seed(123)
+    weight = torch.randn(64, 128, dtype=torch.bfloat16)
+    p_rtn = pack_weight(weight, pack_mode="rtn")
+    p_46 = pack_weight(weight, pack_mode="four_over_six")
+    p_pm1 = pack_weight(weight, pack_mode="fp8_pm1")
+
+    err_rtn = (weight.float() - decode_weight(p_rtn, 64, 128, torch.float32)).norm().item()
+    err_46 = (weight.float() - decode_weight(p_46, 64, 128, torch.float32)).norm().item()
+    err_pm1 = (weight.float() - decode_weight(p_pm1, 64, 128, torch.float32)).norm().item()
+    assert err_pm1 < err_46 < err_rtn
+
+    with pytest.raises(ValueError, match="h3_frozen_nvfp4_pack_mode"):
+        validate_options(
+            blocks_to_swap=0,
+            h2d_only=False,
+            granularity="block",
+            fp8_base=False,
+            int8_base=False,
+            convrot_int8=False,
+            pack_mode="fp8_pm1",
+            calibrated_file="packed.safetensors",
+        )
+    with pytest.raises(ValueError, match="h3_frozen_nvfp4_pack_mode"):
+        FrozenNvfp4Quantizer(MiniModel(), calibrated_file="packed.safetensors", pack_mode="fp8_pm1")
+
+    source = MiniModel().to(torch.bfloat16)
+    path = tmp_path / "model.safetensors"
+    save_file(source.state_dict(), str(path))
+    model = MiniModel().to(torch.bfloat16)
+    quantizer = FrozenNvfp4Quantizer(model, pack_mode="fp8_pm1")
+    state = quantizer.load_and_quantize([str(path)], torch.device("cpu"))
+    assert torch.equal(
+        state["blocks.0.attn.qkv_proj.weight"],
+        pack_weight(source.blocks[0].attn.qkv_proj.weight.detach(), pack_mode="fp8_pm1"),
+    )

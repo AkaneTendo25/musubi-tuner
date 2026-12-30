@@ -2313,6 +2313,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             identity["h3_frozen_nvfp4"] = True
             if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
                 identity["h3_frozen_nvfp4_compute"] = compute
+            if (pack_mode := getattr(args, "h3_frozen_nvfp4_pack_mode", "rtn")) != "rtn":
+                identity["h3_frozen_nvfp4_pack_mode"] = pack_mode
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 identity["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
         if getattr(args, "h3_overlay_weights", None):
@@ -4062,6 +4064,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             fingerprint["h3_frozen_nvfp4"] = "True"
             if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
                 fingerprint["h3_frozen_nvfp4_compute"] = str(compute)
+            if (pack_mode := getattr(args, "h3_frozen_nvfp4_pack_mode", "rtn")) != "rtn":
+                fingerprint["h3_frozen_nvfp4_pack_mode"] = str(pack_mode)
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 fingerprint["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
         return fingerprint
@@ -5733,6 +5737,9 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
         frozen_nvfp4_compute = getattr(args, "h3_frozen_nvfp4_compute", "bf16")
         if frozen_nvfp4_compute != "bf16" and not getattr(args, "h3_frozen_nvfp4", False):
             raise ValueError("--h3_frozen_nvfp4_compute requires --h3_frozen_nvfp4")
+        frozen_nvfp4_pack_mode = getattr(args, "h3_frozen_nvfp4_pack_mode", "rtn")
+        if frozen_nvfp4_pack_mode != "rtn" and not getattr(args, "h3_frozen_nvfp4", False):
+            raise ValueError("--h3_frozen_nvfp4_pack_mode requires --h3_frozen_nvfp4")
         if getattr(args, "h3_frozen_nvfp4", False):
             from musubi_tuner.minimax_h3.frozen_nvfp4 import validate_options
             from musubi_tuner.minimax_h3.frozen_nvfp4_quant import preflight_frozen_nvfp4_compute
@@ -5745,6 +5752,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
                 int8_base=args.int8_convrot_base,
                 convrot_int8=args.h3_convrot_int8,
                 compute_mode=frozen_nvfp4_compute,
+                pack_mode=frozen_nvfp4_pack_mode,
+                calibrated_file=getattr(args, "h3_frozen_nvfp4_file", None),
             )
             if frozen_nvfp4_compute != "bf16":
                 preflight_frozen_nvfp4_compute(frozen_nvfp4_compute)
@@ -6561,6 +6570,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             identity["precision"]["h3_frozen_nvfp4"] = True
             if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
                 identity["precision"]["h3_frozen_nvfp4_compute"] = compute
+            if (pack_mode := getattr(args, "h3_frozen_nvfp4_pack_mode", "rtn")) != "rtn":
+                identity["precision"]["h3_frozen_nvfp4_pack_mode"] = pack_mode
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 identity["precision"]["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
         if getattr(args, "h3_overlay_weights", None):
@@ -7562,6 +7573,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             configuration["h3_frozen_nvfp4"] = True
             if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
                 configuration["h3_frozen_nvfp4_compute"] = compute
+            if (pack_mode := getattr(args, "h3_frozen_nvfp4_pack_mode", "rtn")) != "rtn":
+                configuration["h3_frozen_nvfp4_pack_mode"] = pack_mode
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 configuration["h3_frozen_nvfp4_file"] = _nvfp4_identity(path)
 
@@ -8144,6 +8157,8 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             backend_kwargs["frozen_nvfp4"] = True
             if (compute := getattr(args, "h3_frozen_nvfp4_compute", "bf16")) != "bf16":
                 backend_kwargs["frozen_nvfp4_compute"] = compute
+            if (pack_mode := getattr(args, "h3_frozen_nvfp4_pack_mode", "rtn")) != "rtn":
+                backend_kwargs["frozen_nvfp4_pack_mode"] = pack_mode
             if path := getattr(args, "h3_frozen_nvfp4_file", None):
                 backend_kwargs["frozen_nvfp4_file"] = path
         reference_image_short_edge = int(getattr(args, "reference_image_short_edge", REFERENCE_IMAGE_SHORT_EDGE))
@@ -13575,6 +13590,11 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             **(
                 {"ss_h3_frozen_nvfp4_compute": str(args.h3_frozen_nvfp4_compute)}
                 if getattr(args, "h3_frozen_nvfp4", False) and getattr(args, "h3_frozen_nvfp4_compute", "bf16") != "bf16"
+                else {}
+            ),
+            **(
+                {"ss_h3_frozen_nvfp4_pack_mode": str(args.h3_frozen_nvfp4_pack_mode)}
+                if getattr(args, "h3_frozen_nvfp4", False) and getattr(args, "h3_frozen_nvfp4_pack_mode", "rtn") != "rtn"
                 else {}
             ),
             **(

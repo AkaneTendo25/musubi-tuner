@@ -239,4 +239,227 @@ def test_cli_calibration_flags(tmp_path, monkeypatch):
             str(output),
         ]
     )
-    assert seen == dict(captured=True, bins=8, lambda_dx=0.3, normalize_lambda=True, four_over_six=True)
+    assert seen == dict(
+        captured=True,
+        bins=8,
+        lambda_dx=0.3,
+        normalize_lambda=True,
+        four_over_six=True,
+        scale_search="default",
+        av_gram_lambda=0.0,
+        av_dx_floor=0.0,
+    )
+
+    seen.clear()
+    output = tmp_path / "packed_av.safetensors"
+    cli.main(
+        [
+            "--dit",
+            str(checkpoint),
+            "--seed",
+            "42",
+            "--network_module",
+            "networks.lora_minimax_h3",
+            "--calibration_dir",
+            str(tmp_path / "shards_av"),
+            "--calibration_output",
+            str(output),
+            "--av_gram_lambda",
+            "0.35",
+            "--av_dx_floor",
+            "0.25",
+            "--scale_search",
+            "fp8_pm1",
+        ]
+    )
+    assert seen == dict(
+        captured=True,
+        bins=8,
+        lambda_dx=0.3,
+        normalize_lambda=True,
+        four_over_six=True,
+        scale_search="fp8_pm1",
+        av_gram_lambda=0.35,
+        av_dx_floor=0.25,
+    )
+
+
+def test_calibration_rejects_chunked_ffn_and_bad_av_flags(tmp_path, capsys):
+    from musubi_tuner import minimax_h3_calibrate_nvfp4 as cli
+
+    base_argv = [
+        "--dit",
+        "base",
+        "--seed",
+        "42",
+        "--network_module",
+        "networks.lora_minimax_h3",
+        "--calibration_dir",
+        str(tmp_path / "shards"),
+        "--calibration_output",
+        str(tmp_path / "packed"),
+    ]
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*base_argv, "--h3_swiglu_chunk_rows", "128"])
+    assert exc.value.code == 2 and "chunked FFN" in capsys.readouterr().err
+
+    for bad_args in (["--av_gram_lambda", "-0.1"], ["--av_dx_floor", "1.0"], ["--av_dx_floor", "-0.1"]):
+        with pytest.raises(SystemExit) as exc:
+            cli.main([*base_argv, *bad_args])
+        assert exc.value.code == 2
+
+
+def test_capture_token_tags_modality_split_and_chunk_guard(tmp_path):
+    from musubi_tuner.minimax_h3.model import MiniMaxH3TokenTag
+
+    layer = nn.Linear(16, 8, bias=False)
+    capture = CaptureTrainer()
+    capture.directory, capture.step = tmp_path, 0
+    capture.seen, capture.completed = set(), set()
+    tags = torch.tensor(
+        [int(MiniMaxH3TokenTag.VIDEO)] * 6 + [int(MiniMaxH3TokenTag.TEXT)] * 2 + [int(MiniMaxH3TokenTag.AUDIO)] * 3 + [-1],
+        dtype=torch.long,
+    )
+    capture._capture_token_tags(None, (), {"token_tags": tags})
+    assert torch.equal(load_file(tmp_path / "0.token_tags")["token_tags"], tags.to(torch.int8))
+
+    handle = layer.register_forward_hook(capture._hook("proj"))
+    x = torch.randn(1, 12, 16, requires_grad=True)
+    y = layer(x)
+    grad = torch.randn_like(y)
+    y.backward(grad)
+    handle.remove()
+
+    g_shard = load_file(tmp_path / "0.proj.g")
+    g_flat = grad[0].float().square()
+    torch.testing.assert_close(g_shard["energy_non_audio"], g_flat[:8].sum(0))
+    torch.testing.assert_close(g_shard["energy_audio"], g_flat[8:11].sum(0))
+    torch.testing.assert_close(g_shard["energy"], g_flat.sum(0))
+
+    # Mismatched row count (as produced by chunked FFN) must fail loudly instead of silently dropping chunks.
+    capture.seen, capture.completed = set(), set()
+    handle = layer.register_forward_hook(capture._hook("proj"))
+    with pytest.raises(ValueError, match="token count mismatch"):
+        layer(torch.randn(1, 6, 16, requires_grad=True))
+    handle.remove()
+
+
+def test_av_gram_balance_and_e_floor_statistics(tmp_path):
+    from musubi_tuner.minimax_h3.model import MiniMaxH3TokenTag
+    from musubi_tuner.minimax_h3_calibrate_nvfp4 import statistics
+
+    rng = torch.Generator().manual_seed(31)
+    n_vid, n_aud, k, n = 40, 2, 16, 8
+    tags = torch.tensor([int(MiniMaxH3TokenTag.VIDEO)] * n_vid + [int(MiniMaxH3TokenTag.AUDIO)] * n_aud, dtype=torch.int8)
+    x = torch.randn(n_vid + n_aud, k, generator=rng)
+    e_na_starved = torch.full((n,), 99.0)
+    e_a_starved = torch.full((n,), 1.0)
+    save_file({"token_tags": tags}, tmp_path / "0.token_tags")
+    save_file({"x": x}, tmp_path / "0.starved.x")
+    save_file(
+        {"energy": e_na_starved + e_a_starved, "energy_non_audio": e_na_starved, "energy_audio": e_a_starved},
+        tmp_path / "0.starved.g",
+    )
+
+    gram_av, energy_floor = statistics(tmp_path, "starved", 1, "cpu", av_gram_lambda=0.35, av_dx_floor=0.25)
+    # Trace of trace-normalized mix equals K exactly.
+    torch.testing.assert_close(gram_av.diagonal().sum(), torch.tensor(float(k)))
+    # Audio energy share is lifted from 1% to 25% -> sum_a_boosted = sum_na / 3 = 33 per channel.
+    torch.testing.assert_close(energy_floor, torch.full((n,), 99.0 + 33.0))
+
+    # Naturally audio-rich layer (70% >= 25%) must remain untouched by av_dx_floor.
+    e_na_rich = torch.full((n,), 30.0)
+    e_a_rich = torch.full((n,), 70.0)
+    save_file({"x": x}, tmp_path / "0.rich.x")
+    save_file(
+        {"energy": e_na_rich + e_a_rich, "energy_non_audio": e_na_rich, "energy_audio": e_a_rich},
+        tmp_path / "0.rich.g",
+    )
+    _, energy_rich = statistics(tmp_path, "rich", 1, "cpu", av_gram_lambda=0.35, av_dx_floor=0.25)
+    torch.testing.assert_close(energy_rich, e_na_rich + e_a_rich)
+
+    # Video-only batch (0 audio tokens) degrades gracefully without NaN/Inf.
+    save_file({"token_tags": torch.zeros(n_vid + n_aud, dtype=torch.int8)}, tmp_path / "0.token_tags")
+    save_file(
+        {"energy": e_na_rich.clone(), "energy_non_audio": e_na_rich, "energy_audio": torch.zeros(n)},
+        tmp_path / "0.rich.g",
+    )
+    gram_vo, energy_vo = statistics(tmp_path, "rich", 1, "cpu", av_gram_lambda=0.35, av_dx_floor=0.25)
+    assert gram_vo.isfinite().all() and energy_vo.isfinite().all()
+    torch.testing.assert_close(gram_vo, x.T @ x)
+
+    # Flag independence and legacy backward compatibility with a non-zero padding row (tag == -1).
+    pad_tags = torch.cat([tags, torch.tensor([-1], dtype=torch.int8)])
+    pad_row = torch.full((1, k), 3.0)
+    x_pad = torch.cat([x, pad_row], dim=0)
+    e_pad = torch.full((n,), 50.0)
+    e_all = e_na_starved + e_a_starved + e_pad
+    save_file({"token_tags": pad_tags}, tmp_path / "0.token_tags")
+    save_file({"x": x_pad}, tmp_path / "0.pad.x")
+    save_file(
+        {"energy": e_all, "energy_non_audio": e_na_starved, "energy_audio": e_a_starved},
+        tmp_path / "0.pad.g",
+    )
+    gram_leg, energy_leg = statistics(tmp_path, "pad", 1, "cpu", av_gram_lambda=0.0, av_dx_floor=0.0)
+    torch.testing.assert_close(gram_leg, x_pad.T @ x_pad)
+    torch.testing.assert_close(energy_leg, e_all)
+
+    gram_dx_only, energy_dx_only = statistics(tmp_path, "pad", 1, "cpu", av_gram_lambda=0.0, av_dx_floor=0.25)
+    torch.testing.assert_close(gram_dx_only, x_pad.T @ x_pad)
+    torch.testing.assert_close(energy_dx_only, torch.full((n,), 99.0 + 33.0))
+
+    gram_av_only, energy_av_only = statistics(tmp_path, "pad", 1, "cpu", av_gram_lambda=0.35, av_dx_floor=0.0)
+    torch.testing.assert_close(gram_av_only, gram_av)
+    torch.testing.assert_close(energy_av_only, e_all)
+
+    # Overflow-safe scaling when audio energy is tiny compared to non-audio energy.
+    e_na_huge = torch.full((n,), 1e10)
+    e_a_tiny = torch.zeros(n)
+    e_a_tiny[0] = 1e-35
+    save_file({"x": x}, tmp_path / "0.extreme.x")
+    save_file(
+        {"energy": e_na_huge + e_a_tiny, "energy_non_audio": e_na_huge, "energy_audio": e_a_tiny},
+        tmp_path / "0.extreme.g",
+    )
+    _, energy_ext = statistics(tmp_path, "extreme", 1, "cpu", av_gram_lambda=0.0, av_dx_floor=0.25)
+    assert energy_ext.isfinite().all()
+    expected_boost = float(e_na_huge.sum().item()) / 3.0
+    torch.testing.assert_close(energy_ext[0], torch.tensor(1e10 + expected_boost, dtype=torch.float32), rtol=1e-5, atol=0.0)
+    torch.testing.assert_close(energy_ext[1:], e_na_huge[1:])
+
+
+def test_fp8_pm1_scale_search_and_fp64_fallback(monkeypatch):
+    from musubi_tuner.minimax_h3 import frozen_nvfp4_gptq as gptq
+
+    rng = torch.Generator().manual_seed(99)
+    w = torch.randn(64, 128, generator=rng)
+    w[0].zero_()
+    x = torch.randn(192, 32, generator=rng) @ torch.randn(32, 128, generator=rng)
+    gram = x.T @ x
+    energy = torch.logspace(-2, 2, len(w))
+    shifts = energy / energy.mean() * gram.diagonal().mean() * 0.3
+
+    def loss(p):
+        err = w - frozen.decode_weight(p, *w.shape, torch.float32)
+        return (err @ x.T).square().sum() + (err.square().sum(1) * shifts).sum()
+
+    p_def = calibrate_weight(w, gram, energy, lambda_dx=0.3, scale_search="default")
+    p_pm1 = calibrate_weight(w, gram, energy, lambda_dx=0.3, scale_search="fp8_pm1")
+    q_pm1 = frozen.decode_weight(p_pm1, *w.shape, torch.float32)
+    assert q_pm1.isfinite().all() and not q_pm1[0].any()
+    assert loss(p_pm1) < loss(p_def)
+
+    # Verify _factor falls back to FP64 when FP32 Cholesky fails.
+    orig = gptq._factor_dtype
+    calls = []
+
+    def _force_fp64(g, s, d, dtype):
+        calls.append(dtype)
+        if dtype == torch.float32:
+            return None
+        return orig(g, s, d, dtype)
+
+    monkeypatch.setattr(gptq, "_factor_dtype", _force_fp64)
+    upper = gptq._factor(torch.eye(16), torch.tensor(0.0), 0.01)
+    assert calls == [torch.float32, torch.float64]
+    assert upper.dtype == torch.float32 and upper.isfinite().all()

@@ -1602,6 +1602,15 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "'w4a4' (native W4A4 4/6 forward + W4A4 rht128 dX, fastest, 0 extra VRAM)",
     )
     parser.add_argument(
+        "--h3_frozen_nvfp4_pack_mode",
+        choices=("rtn", "four_over_six", "fp8_pm1"),
+        default="rtn",
+        help="online weight-only packing for --h3_frozen_nvfp4 (mutually exclusive with --h3_frozen_nvfp4_file): "
+        "'rtn' (default, Comfy /6 RTN for bf16 or native 4/6 on SM100+), "
+        "'four_over_six' (weight-only /6 vs /4), or "
+        "'fp8_pm1' (+-1 FP8 ULP scale search around /6 and /4, zero runtime overhead)",
+    )
+    parser.add_argument(
         "--crepa",
         nargs="*",
         metavar="KEY=VALUE",

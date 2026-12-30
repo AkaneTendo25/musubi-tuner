@@ -28,10 +28,31 @@ logger = logging.getLogger(__name__)
 
 _BLOCK = 16
 _CHUNK_ELEMENTS = 16 * 1024 * 1024
+FROZEN_NVFP4_PACK_MODES = ("rtn", "four_over_six", "fp8_pm1")
 
 
-def validate_options(*, blocks_to_swap, h2d_only, granularity, fp8_base, int8_base, convrot_int8, compute_mode="bf16"):
+def validate_pack_mode(pack_mode: str) -> str:
+    if pack_mode not in FROZEN_NVFP4_PACK_MODES:
+        raise ValueError(f"unsupported --h3_frozen_nvfp4_pack_mode={pack_mode!r}; expected one of {FROZEN_NVFP4_PACK_MODES}")
+    return pack_mode
+
+
+def validate_options(
+    *,
+    blocks_to_swap,
+    h2d_only,
+    granularity,
+    fp8_base,
+    int8_base,
+    convrot_int8,
+    compute_mode="bf16",
+    pack_mode="rtn",
+    calibrated_file=None,
+):
     validate_compute_mode(compute_mode)
+    validate_pack_mode(pack_mode)
+    if pack_mode != "rtn" and calibrated_file:
+        raise ValueError("--h3_frozen_nvfp4_pack_mode cannot be combined with --h3_frozen_nvfp4_file")
     if fp8_base or int8_base or convrot_int8:
         raise ValueError("frozen NVFP4 cannot be combined with FP8 or ConvRot INT8")
     blocks_to_swap = 0 if blocks_to_swap is None else int(blocks_to_swap)
@@ -42,9 +63,15 @@ def validate_options(*, blocks_to_swap, h2d_only, granularity, fp8_base, int8_ba
 
 
 @torch.no_grad()
-def pack_weight(weight):
+def pack_weight(weight, pack_mode="rtn"):
+    validate_pack_mode(pack_mode)
     if weight.ndim != 2 or weight.shape[1] % _BLOCK:
         raise ValueError("frozen NVFP4 requires a 2D weight with width divisible by 16")
+    if pack_mode != "rtn":
+        from musubi_tuner.minimax_h3.frozen_nvfp4_gptq import calibrate_weight
+
+        scale_search = "fp8_pm1" if pack_mode == "fp8_pm1" else "default"
+        return calibrate_weight(weight, None, None, four_over_six=True, gptq=False, scale_search=scale_search)
     rows, width = weight.shape
     packed, scales, global_scale = quantize_nvfp4_weight(weight)
     scales = unswizzle_nvfp4_scales(scales, rows, width // _BLOCK)
@@ -214,9 +241,12 @@ def validate_calibrated_file(path, enabled, base_weights):
 class FrozenNvfp4Quantizer:
     """Quantize selected model Linear weights as safetensors are streamed."""
 
-    def __init__(self, model, calibrated_file=None, compute_mode="bf16"):
+    def __init__(self, model, calibrated_file=None, compute_mode="bf16", pack_mode="rtn"):
         self.calibrated_file = calibrated_file
         self.compute_mode = validate_compute_mode(compute_mode)
+        self.pack_mode = validate_pack_mode(pack_mode)
+        if self.pack_mode != "rtn" and self.calibrated_file:
+            raise ValueError("--h3_frozen_nvfp4_pack_mode cannot be combined with --h3_frozen_nvfp4_file")
         self._native_layout = uses_native_payload(self.compute_mode)
         suffixes = PROJECTIONS
         self.modules = {}
@@ -317,7 +347,17 @@ class FrozenNvfp4Quantizer:
                         ):
                             raise ValueError(f"invalid dense source for frozen NVFP4: {key}")
                         src = value.to(calc_device) if calc_device is not None else value
-                        value = pack_weight_native(src) if self._native_layout else pack_weight(src)
+                        if self._native_layout:
+                            if self.pack_mode == "rtn":
+                                value = pack_weight_native(src)
+                            else:
+                                value = convert_comfy_payload_to_native(
+                                    pack_weight(src, pack_mode=self.pack_mode),
+                                    module.out_features,
+                                    module.in_features,
+                                )
+                        else:
+                            value = pack_weight(src, pack_mode=self.pack_mode)
                         self.packed_keys.add(key)
                     target = calc_device if move_to_device and calc_device is not None else original_device
                     if placement_fn is not None:
