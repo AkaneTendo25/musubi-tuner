@@ -49,6 +49,17 @@ __device__ __forceinline__ Frag load16(U base, int row, int k) {
     return f;
 }
 
+__device__ __forceinline__ Frag load_b(U base, int row, int k) {
+    // Swap octets 1 and 2 to put both halves of each MMA operand together.
+    int r=(threadIdx.x&7)+((threadIdx.x&16)>>1);
+    U offset=r*128+k+((threadIdx.x&8)<<1);
+    U addr=base+row*128+swizzle(offset);
+    Frag f;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared::cta.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(f.x),"=r"(f.z),"=r"(f.y),"=r"(f.w) : "r"(addr) : "memory");
+    return f;
+}
+
 __device__ __forceinline__ C mma(Frag a, U b0, U b1, C c = {}) {
     asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 "
         "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
