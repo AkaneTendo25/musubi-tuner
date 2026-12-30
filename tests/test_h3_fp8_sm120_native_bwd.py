@@ -429,7 +429,8 @@ def test_graph_and_strided_outputs(native, monkeypatch):
     lib = _native._library(do.device)
     for output in outputs:
         output.fill_(float("nan"))
-    ptrs = (ct.c_void_p * 16)(*(t.data_ptr() for t in (*saved, *outputs)))
+    assert saved[6] is None  # Native backward path skips unused dO transpose.
+    ptrs = (ct.c_void_p * 16)(*(0 if t is None else t.data_ptr() for t in (*saved, *outputs)))
     args = (ptrs, 2, 129, 2, *outputs[0].stride()[:3], 1, 1, torch.cuda.current_stream().cuda_stream)
     for i in (1, 3, 6):
         ptrs[i] = None  # Neither native kernel consumes a transposed tensor.
