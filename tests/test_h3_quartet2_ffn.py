@@ -1106,3 +1106,155 @@ def test_native_projection_replay_cache_bit_exact():
         for got, exp in zip(pair, ref):
             assert torch.isfinite(got).all() and torch.equal(got, exp)
     assert not cache.get("_h3_replay_outputs")
+
+
+def test_project_output_rows_validation_and_trimmed_grad_fn():
+    class _FakeFn:
+        explicit_rng_mode = object()
+
+        @staticmethod
+        def forward(ctx, x, weight, had, mode, disable_bwd, w_amax, x_amax, scratch):
+            ctx.save_for_backward(x, weight)
+            return x @ weight.t()
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            x, weight = ctx.saved_tensors
+            return grad_output @ weight, grad_output.t() @ x, None, None, None, None, None, None
+
+    backend = quartet2_ffn.Quartet2Backend(
+        fn=_FakeFn,
+        mode=_FakeFn.explicit_rng_mode,
+        had=torch.eye(128, dtype=torch.bfloat16),
+        device=torch.device("cpu"),
+        native=False,
+    )
+    engine = Quartet2Engine(backend)
+    w = torch.nn.Parameter(torch.randn(128, 128, dtype=torch.bfloat16))
+    x = torch.randn(135, 128, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn(135, 128, dtype=torch.bfloat16)
+
+    with engine.block_scope((0, 0, 0)):
+        with pytest.raises(ValueError, match="output_rows must be an integer"):
+            engine.project(x, w, 2, output_rows=True)
+        with pytest.raises(ValueError, match="must pad to 256"):
+            engine.project(x, w, 2, output_rows=128)
+        with pytest.raises(ValueError, match="must pad to 256"):
+            engine.project(x, w, 2, output_rows=257)
+        y_trim = engine.project(x, w, 2, output_rows=135)
+    assert y_trim.shape == (135, 128)
+    assert type(y_trim.grad_fn).__name__ == "_NativeProjectionBackward"
+    dx_trim, dw_trim = torch.autograd.grad(y_trim, (x, w), dy)
+
+    with engine.block_scope((0, 0, 0)):
+        y_slice = engine.project(x, w, 2)[:135]
+    dx_slice, dw_slice = torch.autograd.grad(y_slice, (x, w), dy)
+    assert torch.equal(y_trim, y_slice)
+    assert torch.equal(dx_trim, dx_slice)
+    assert torch.equal(dw_trim, dw_slice)
+
+    # FC2 pattern: padded input (256 rows with zero tail) + trimmed output_rows=135.
+    x_pad = torch.nn.functional.pad(x.detach(), (0, 0, 0, 256 - 135)).requires_grad_(True)
+    with engine.block_scope((0, 0, 0)):
+        y_fc2 = engine.project(x_pad, w, 1, output_rows=135)
+    assert y_fc2.shape == (135, 128)
+    dx_fc2, dw_fc2 = torch.autograd.grad(y_fc2, (x_pad, w), dy)
+    assert dx_fc2.shape == (256, 128)
+    assert torch.equal(dx_fc2[:135], dx_trim)
+    assert torch.equal(dx_fc2[135:], torch.zeros_like(dx_fc2[135:]))
+    assert torch.equal(dw_fc2, dw_trim)
+
+    # Non-reentrant checkpoint with trimmed output and non-contiguous upstream gradient.
+    dy_noncontig = torch.randn(128, 135, dtype=torch.bfloat16).t()
+    assert not dy_noncontig.is_contiguous()
+    x_ref = x.detach().clone().requires_grad_(True)
+    with engine.block_scope((0, 0, 0)):
+        y_ref = engine.project(x_ref, w, 2)[:135]
+    dx_ref, dw_ref = torch.autograd.grad(y_ref, (x_ref, w), dy_noncontig)
+    x_ckpt = x.detach().clone().requires_grad_(True)
+
+    def _run_ckpt(inp):
+        with engine.block_scope((0, 0, 0)):
+            return engine.project(inp, w, 2, output_rows=135)
+
+    y_ckpt = checkpoint(_run_ckpt, x_ckpt, use_reentrant=False)
+    dx_ckpt, dw_ckpt = torch.autograd.grad(y_ckpt, (x_ckpt, w), dy_noncontig)
+    assert torch.equal(y_ckpt, y_ref)
+    assert torch.equal(dx_ckpt, dx_ref)
+    assert torch.equal(dw_ckpt, dw_ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("padded_input", [False, True])
+def test_native_projection_output_rows_bit_exact_cuda(padded_input):
+    from musubi_tuner.minimax_h3.nvfp4 import _build
+
+    if torch.cuda.get_device_capability() not in _build._ARCHES:
+        pytest.skip("requires native NVFP4")
+    torch.manual_seed(9001 + int(padded_input))
+    backend = quartet2_ffn.load_quartet2_backend("cuda")
+    engine = Quartet2Engine(backend, replay_cache={1: 1, 2: 1})
+    valid_rows = 257
+    padded_rows = 384
+    raw_x = torch.randn(valid_rows, 256, device="cuda", dtype=torch.bfloat16)
+    x_base = torch.nn.functional.pad(raw_x, (0, 0, 0, padded_rows - valid_rows)) if padded_input else raw_x
+    w = torch.nn.Parameter(torch.randn(384, 256, device="cuda", dtype=torch.bfloat16))
+    dy = torch.randn(valid_rows, 384, device="cuda", dtype=torch.bfloat16)
+    proj = 1 if padded_input else 2
+
+    x_ref = x_base.clone().requires_grad_(True)
+    with engine.block_scope((0, 0, 0), None):
+        y_ref = engine.project(x_ref, w, proj)[:valid_rows]
+    dx_ref, dw_ref = torch.autograd.grad(y_ref, (x_ref, w), dy)
+
+    cache = {}
+    for _ in range(2):
+        x_got = x_base.clone().requires_grad_(True)
+        with engine.block_scope((0, 0, 0), cache):
+            y_got = engine.project(x_got, w, proj, output_rows=valid_rows)
+        assert y_got.shape == (valid_rows, 384)
+        assert type(y_got.grad_fn).__name__ == "_NativeProjectionBackward"
+        dx_got, dw_got = torch.autograd.grad(y_got, (x_got, w), dy)
+        for got, exp in ((y_got, y_ref), (dx_got, dx_ref), (dw_got, dw_ref)):
+            assert torch.isfinite(got).all() and torch.equal(got, exp)
+    assert not cache.get("_h3_replay_outputs")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("padded_input", [False, True])
+def test_native_projection_nonreentrant_checkpoint_trimmed_cuda(padded_input):
+    from musubi_tuner.minimax_h3.nvfp4 import _build
+
+    if torch.cuda.get_device_capability() not in _build._ARCHES:
+        pytest.skip("requires native NVFP4")
+    torch.manual_seed(9101 + int(padded_input))
+    backend = quartet2_ffn.load_quartet2_backend("cuda")
+    engine = Quartet2Engine(backend, replay_cache={1: 1, 2: 1})
+    valid_rows = 257
+    padded_rows = 384
+    raw_x = torch.randn(valid_rows, 256, device="cuda", dtype=torch.bfloat16)
+    x_base = torch.nn.functional.pad(raw_x, (0, 0, 0, padded_rows - valid_rows)) if padded_input else raw_x
+    w = torch.nn.Parameter(torch.randn(384, 256, device="cuda", dtype=torch.bfloat16))
+    dy = torch.randn(384, valid_rows, device="cuda", dtype=torch.bfloat16).t()
+    assert not dy.is_contiguous()
+    proj = 1 if padded_input else 2
+    token = (0, 0, 0)
+
+    x_ref = x_base.clone().requires_grad_(True)
+    with engine.block_scope(token, None):
+        y_ref = engine.project(x_ref, w, proj)[:valid_rows]
+    dx_ref, dw_ref = torch.autograd.grad(y_ref, (x_ref, w), dy)
+
+    cache = {}
+    x_ckpt = x_base.clone().requires_grad_(True)
+
+    def _run(inp):
+        with engine.block_scope(token, cache):
+            return engine.project(inp, w, proj, output_rows=valid_rows)
+
+    y_ckpt = checkpoint(_run, x_ckpt, use_reentrant=False)
+    assert y_ckpt.shape == (valid_rows, 384)
+    dx_ckpt, dw_ckpt = torch.autograd.grad(y_ckpt, (x_ckpt, w), dy)
+    for got, exp in ((y_ckpt, y_ref), (dx_ckpt, dx_ref), (dw_ckpt, dw_ref)):
+        assert torch.isfinite(got).all() and torch.equal(got, exp)
+    assert not cache.get("_h3_replay_outputs")

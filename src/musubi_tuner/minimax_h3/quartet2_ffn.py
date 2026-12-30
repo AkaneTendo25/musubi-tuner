@@ -250,12 +250,17 @@ def _checkpoint_maxima(cache, seeds, x, weight):
 
 class _NativeProjection(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, backend, seeds):
+    def forward(ctx, x, weight, backend, seeds, out_rows):
+        padded_rows = x.shape[0] + (-x.shape[0] % 128)
+        resolved_out_rows = padded_rows if out_rows is None else int(out_rows)
+        if not (max(1, padded_rows - 127) <= resolved_out_rows <= padded_rows):
+            raise ValueError(f"Quartet-II output_rows ({resolved_out_rows}) must pad to {padded_rows}")
         ctx._h3_backend = backend
         ctx._h3_device = x.device
         ctx._h3_backward_seeds = seeds[2:]
         ctx._h3_valid_rows = x.shape[0]
-        ctx._h3_x_shape = (x.shape[0] + (-x.shape[0] % 128), x.shape[1])
+        ctx._h3_out_rows = resolved_out_rows
+        ctx._h3_x_shape = (padded_rows, x.shape[1])
         ctx._h3_w_shape = tuple(weight.shape)
         # The native method saves its own quantized X/W and Hadamard using this
         # actual autograd context. No raw weight or ring view is stored on ctx.
@@ -296,7 +301,7 @@ class _NativeProjection(torch.autograd.Function):
             raise RuntimeError("Quartet-II native forward returned an incompatible shape")
         if result.device != x.device or result.dtype != torch.bfloat16:
             raise RuntimeError("Quartet-II native forward returned an incompatible device or dtype")
-        return result
+        return result[:resolved_out_rows] if resolved_out_rows < padded_rows else result
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -304,11 +309,13 @@ class _NativeProjection(torch.autograd.Function):
             raise RuntimeError("Quartet-II native backward does not support higher-order gradients")
         if grad_output.device != ctx._h3_device or grad_output.dtype != torch.bfloat16:
             raise RuntimeError("Quartet-II native backward requires BF16 gradient output on the projection device")
-        if tuple(grad_output.shape) != (ctx._h3_x_shape[0], ctx._h3_w_shape[0]):
+        if tuple(grad_output.shape) != (ctx._h3_out_rows, ctx._h3_w_shape[0]):
             raise RuntimeError("Quartet-II native backward received an incompatible gradient shape")
         # Slice/expand backward may produce a non-contiguous gradient. This
         # explicit activation copy is required by the native RHT kernels.
         grad_output = grad_output.contiguous()
+        if not ctx._h3_backend.native and ctx._h3_out_rows < ctx._h3_x_shape[0]:
+            grad_output = torch.nn.functional.pad(grad_output, (0, 0, 0, ctx._h3_x_shape[0] - ctx._h3_out_rows))
         with contextlib.nullcontext() if ctx._h3_explicit_rng else _isolated_rng(ctx._h3_device, *ctx._h3_backward_seeds):
             result = ctx._h3_backend.fn.backward(ctx, grad_output)
         if not isinstance(result, (tuple, list)) or len(result) != 8:
@@ -319,13 +326,13 @@ class _NativeProjection(torch.autograd.Function):
                 raise RuntimeError(f"Quartet-II native {name} has an incompatible shape")
             if grad.device != ctx._h3_device or grad.dtype != torch.bfloat16:
                 raise RuntimeError(f"Quartet-II native {name} has an incompatible device or dtype")
-        return dx[: ctx._h3_valid_rows], dw, None, None
+        return dx[: ctx._h3_valid_rows], dw, None, None, None
 
 
 def _probe_once(backend, x, weight, grad):
     seeds = (0x12345678, 0x23456789, 0x3456789A, 0x456789AB)
     with torch.enable_grad():
-        y = _NativeProjection.apply(x, weight, backend, seeds)
+        y = _NativeProjection.apply(x, weight, backend, seeds, None)
         dx, dw = torch.autograd.grad(y, (x, weight), grad_outputs=grad)
     return y.detach(), dx.detach(), dw.detach()
 
@@ -492,7 +499,7 @@ class Quartet2Engine:
         return tuple(seed(label) for label in (b"forward-cpu", b"forward-cuda", b"backward-cpu", b"backward-cuda"))
 
     @torch.compiler.disable(recursive=True)
-    def project(self, x: torch.Tensor, weight: torch.Tensor, projection: int) -> torch.Tensor:
+    def project(self, x: torch.Tensor, weight: torch.Tensor, projection: int, *, output_rows: int | None = None) -> torch.Tensor:
         scope = _SCOPE.get()
         if scope is None or scope[0] is not self:
             raise RuntimeError("Quartet-II projection requires its outer block invocation scope")
@@ -513,13 +520,18 @@ class Quartet2Engine:
             raise RuntimeError("Quartet-II projection requires contiguous input and weight")
         if not isinstance(weight, nn.Parameter) or not weight.requires_grad:
             raise RuntimeError("Quartet-II projection requires a trainable original Linear weight")
+        padded_rows = x.shape[0] + (-x.shape[0] % 128)
+        if output_rows is not None:
+            if isinstance(output_rows, bool) or not isinstance(output_rows, int):
+                raise ValueError("Quartet-II output_rows must be an integer")
+            if not (max(1, padded_rows - 127) <= output_rows <= padded_rows):
+                raise ValueError(f"Quartet-II output_rows ({output_rows}) must pad to {padded_rows}")
         if self.backend.native:
             # Preflight the forward allocations and both orientations of dY
             # before saving quantized operands for an impossible backward.
             from .nvfp4.quant import _check_extent
 
-            m, k = x.shape
-            m += -m % 128
+            m, k = padded_rows, x.shape[1]
             n = weight.shape[0]
             _check_extent(m, k, "input")
             _check_extent(n, k, "weight")
@@ -531,7 +543,7 @@ class Quartet2Engine:
         seeds = self.seeds_for(scope[1], projection)
         proj_token = _ACTIVE_PROJECTION.set(projection)
         try:
-            return _NativeProjection.apply(x, weight, self.backend, seeds)
+            return _NativeProjection.apply(x, weight, self.backend, seeds, output_rows)
         finally:
             _ACTIVE_PROJECTION.reset(proj_token)
 

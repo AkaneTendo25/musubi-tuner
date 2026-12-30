@@ -183,22 +183,24 @@ def _check_rht_eden_layout(o, s, t, scratch, max_scale, h, x, transpose):
 
 def _check_rht_eden_layout_padded(o, s, t, scratch, max_scale, h, x, transpose):
     """Validation of zero-copy row-padded rht128_eden_padded."""
-    if transpose:
-        return _check_rht_eden_layout(o, s, t, scratch, max_scale, h, x, transpose)
     op = "rht128_eden_padded"
     _check_meta(x, "x", op, dtype=torch.bfloat16, dims=2)
     _check_meta(h, "h", op, dtype=torch.bfloat16)
     _check_rht_outputs(o, s, t, scratch, max_scale, op)
-    padded_rows = o.shape[0]
+    padded_rows = o.shape[1] * 2 if transpose else o.shape[0]
     valid_rows, cols = x.shape
     if padded_rows <= 0 or padded_rows % 128 != 0 or cols % 128 != 0:
-        raise _bad(op, "o rows and x cols must be positive multiples of 128")
+        raise _bad(op, "padded rows and x cols must be positive multiples of 128")
     if not (0 < valid_rows <= padded_rows):
         raise _bad(op, f"x rows ({valid_rows}) must be in [1, {padded_rows}]")
-    _check_extent(padded_rows, cols, op, transpose=False)
+    _check_extent(padded_rows, cols, op, transpose=transpose)
     if h.numel() != 16 * 16 * 8:
         raise _bad(op, f"h must hold the 16x128 hadamard slice, got {h.numel()} elements")
-    want_o, want_s = (padded_rows, cols // 2), (padded_rows, cols // 16)
+    want_o, want_s = (
+        ((cols, padded_rows // 2), (cols, padded_rows // 16))
+        if transpose
+        else ((padded_rows, cols // 2), (padded_rows, cols // 16))
+    )
     if tuple(o.shape) != want_o:
         raise _bad(op, f"o must have shape {want_o}, got {tuple(o.shape)}")
     if tuple(s.shape) != want_s:
@@ -368,7 +370,7 @@ def _transform_rht128_eden_padded(
     transpose: bool,
 ) -> None:
     h, x = _check_rht_eden_layout_padded(o, s, t, scratch_scales, scratch_max, h, x, transpose)
-    padded_rows = x.shape[0] if transpose else o.shape[0]
+    padded_rows = o.shape[1] * 2 if transpose else o.shape[0]
     native_call(
         "rht128_eden_padded",
         o,
@@ -506,7 +508,7 @@ def rht128_quant_eden(
     :param seed: seed to use for deterministic stochastic rounding (int or CPU int64 scalar tensor).
     :param scale_override: Modulate the scaling factor to use when converting to fp4.
     :param transpose: transpose `x` before transforming
-    :param pad_rows: zero-pad non-multiple-of-128 rows in hardware TMA without copying `x` (transpose=False only)
+    :param pad_rows: zero-pad non-multiple-of-128 rows in hardware TMA without copying `x`
     :return: (out, group_scales, tensor_scale)
     """
     seed = _resolve_seed(seed, "rht128_eden")
@@ -518,10 +520,8 @@ def rht128_quant_eden(
     assert x.shape[1] % 128 == 0
     use_padded = pad_rows and (x.shape[0] % 128 != 0)
     if use_padded:
-        if transpose:
-            raise ValueError("pad_rows=True is only supported when transpose=False")
-        rows = ((x.shape[0] + 127) // 128) * 128
-        cols = x.shape[1]
+        padded_m = ((x.shape[0] + 127) // 128) * 128
+        rows, cols = (x.shape[1], padded_m) if transpose else (padded_m, x.shape[1])
     else:
         assert x.shape[0] % 128 == 0
         rows, cols = x.shape

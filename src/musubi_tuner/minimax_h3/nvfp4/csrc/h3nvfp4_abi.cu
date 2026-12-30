@@ -215,8 +215,6 @@ extern "C" const char* h3nvfp4_rht128_eden_padded(
         check_rht(padded_rows, cols, transpose != 0, y, scales, global_scale, scratch_scales, max_scale, h, x);
         if (valid_rows <= 0 || valid_rows > padded_rows)
             throw std::invalid_argument("RHT128 valid_rows must be in [1, padded_rows]");
-        if (transpose != 0 && valid_rows != padded_rows)
-            throw std::invalid_argument("RHT128 transposed padded rows are unsupported");
         transform_rht128_eden_padded(
             reinterpret_cast<__nv_fp4x2_storage_t*>(y),
             reinterpret_cast<__nv_fp8_e4m3*>(scales),

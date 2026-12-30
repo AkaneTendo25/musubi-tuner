@@ -150,13 +150,12 @@ void rht128_eden_launcher(
     if (N % 128 != 0) throw std::runtime_error("rht128_tma: N must be divisible by 128");
     if (M % 128 != 0) throw std::runtime_error("rht128_tma: M must be divisible by 128");
     if (valid_M <= 0 || valid_M > M) throw std::runtime_error("rht128_tma: valid_M must be in [1, M]");
-    if (Transpose && valid_M != M) throw std::runtime_error("rht128_tma: transposed padded rows are unsupported");
 
     static RhtLaunchCache cache;
     constexpr int smem = 8 * 16 * 128 * 2 * sizeof(nv_bfloat16);
     const int blocks = cache.grid_size(device, rht128_eden_tma_kernel<Transpose>, 32*8, smem);
     CUDA_CHECK(cudaMemsetAsync(max_scale, 0, sizeof(unsigned), stream));
-    auto tmap = Transpose ? create_xT_tensor_map(x, M, N) : create_x_tensor_map(x, valid_M, N);
+    auto tmap = Transpose ? create_xT_tensor_map(x, valid_M, N) : create_x_tensor_map(x, valid_M, N);
     rht128_eden_tma_kernel<Transpose><<<blocks, dim3(32, 8), smem, stream>>>(y, scratch_scales, max_scale, h, tmap, M, N, 1.f / fp4_max);
     CUDA_CHECK(cudaGetLastError());
     launch_eden_convert_scales_kernel(scales_fp8, global_scale_ptr, scratch_scales, max_scale, seed, 1.f / fp8_max, Transpose ? N : M, Transpose ? M / 16 : N / 16, stream);

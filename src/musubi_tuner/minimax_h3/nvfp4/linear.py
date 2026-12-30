@@ -279,11 +279,17 @@ class Quartet_II_fn(torch.autograd.Function):
             ).tolist()
         had = rerotate_hadamard(had, generator=rotation)
         flat_grad_output = grad_output.reshape(-1, grad_output.shape[-1])
+        pad_grad = flat_grad_output.shape[0] != xfp4.shape[0]
+        if pad_grad and ((flat_grad_output.shape[0] + 127) // 128) * 128 != xfp4.shape[0]:
+            raise ValueError(f"grad_output rows ({flat_grad_output.shape[0]}) must pad to input rows ({xfp4.shape[0]})")
 
         if ctx.disable_backward_quant:
             xr = _dq_fp4(xfp4, xs, xm)
             wr = _dq_fp4(wfp4, ws, wm)
             grad_input = flat_grad_output @ wr
+            if pad_grad:
+                grad_input = torch.nn.functional.pad(grad_input, (0, 0, 0, xfp4.shape[0] - flat_grad_output.shape[0]))
+                xr = xr[: flat_grad_output.shape[0]]
             grad_weight = flat_grad_output.T @ xr
             return grad_input.reshape(ctx.orig_shape), grad_weight, None, None, None, None, None, None
 
@@ -295,6 +301,7 @@ class Quartet_II_fn(torch.autograd.Function):
                 scale_override=backward_scale_override,
                 scratch_amax=ctx.scratch_amax,
                 seed=e_seed,
+                pad_rows=pad_grad,
             )
             wt_ht_fp4, wt_ht_ms, wt_ht_ts = rht128_requant(
                 x=wfp4,
@@ -317,6 +324,7 @@ class Quartet_II_fn(torch.autograd.Function):
                 scale_override=backward_scale_override,
                 transpose=True,
                 scratch_amax=ctx.scratch_amax,
+                pad_rows=pad_grad,
             )
             xt_ht_fp4, xt_ht_ms, xt_ht_ts = rht128_requant(
                 x=xfp4,

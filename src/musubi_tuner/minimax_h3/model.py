@@ -684,8 +684,8 @@ class MiniMaxH3Attention(nn.Module):
         rows = flat.shape[0]
         if rows == 0:
             raise ValueError("Quartet-II attention does not support zero rows")
-        out = self._quartet2_engine.project(flat, layer.weight, projection)
-        return out[:rows].reshape(*x.shape[:-1], layer.out_features)
+        out = self._quartet2_engine.project(flat, layer.weight, projection, output_rows=rows)
+        return out.reshape(*x.shape[:-1], layer.out_features)
 
     def project_out(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._quartet2_engine is not None and self.training and torch.is_grad_enabled():
@@ -1003,8 +1003,8 @@ class MiniMaxH3FeedForward(nn.Module):
             if activated is None:
                 gate, value = projected.chunk(2, dim=-1)
                 activated = F.silu(gate) * value
-        output = self._quartet2_engine.project(activated.contiguous(), self.fc2.weight, 1)
-        return output[:rows].reshape(*hidden_states.shape[:-1], self.fc2.out_features)
+        output = self._quartet2_engine.project(activated.contiguous(), self.fc2.weight, 1, output_rows=rows)
+        return output.reshape(*hidden_states.shape[:-1], self.fc2.out_features)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # Inference and no-grad teacher arms retain the ordinary BF16 path.

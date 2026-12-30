@@ -111,7 +111,7 @@ def test_launch_cache_per_device_and_specialization(kind):
     assert launch.index("cache.grid_size(device,") < launch.index("auto tmap =") < launch.index("<<<blocks, dim3(32,")
     if kind == "eden":
         assert "template<bool Transpose>\nvoid rht128_eden_launcher" in launch
-        assert "create_xT_tensor_map(x, M, N) : create_x_tensor_map(x, valid_M, N)" in launch
+        assert "create_xT_tensor_map(x, valid_M, N) : create_x_tensor_map(x, valid_M, N)" in launch
     else:
         assert "create_xT_fp4_tensor_map(x, M, N)" in launch
 
@@ -297,7 +297,10 @@ def test_projection_replay_and_original_blake2_draws(monkeypatch, projection):
 
 
 def _assert_same_pack(a, b):
+    assert len(a) == len(b)
     for actual, expected in zip(a, b):
+        assert actual.shape == expected.shape
+        assert actual.dtype == expected.dtype
         assert torch.equal(actual.reshape(-1).view(torch.uint8), expected.reshape(-1).view(torch.uint8))
 
 
@@ -428,3 +431,75 @@ def test_rht_outputs_reject_overlapping_buffers():
     max_scale = torch.empty((), dtype=torch.uint32)
     with pytest.raises(RuntimeError, match="must not alias"):
         quant._check_rht_outputs(o, s_overlap, t, scratch, max_scale, "rht128_eden")
+
+
+def test_rht128_eden_padded_transposed_layout_validation():
+    x = torch.empty((129, 256), dtype=torch.bfloat16)
+    h = torch.empty((16, 128), dtype=torch.bfloat16)
+    t = torch.empty((), dtype=torch.float32)
+    scratch = torch.empty(256 * 256 // 16, dtype=torch.bfloat16)
+    max_scale = torch.empty((), dtype=torch.uint32)
+    # Wrong o shape for transposed padded rows (256 padded rows -> (256, 128)).
+    bad_o = torch.empty((256, 64), dtype=torch.uint8)
+    s = torch.empty((256, 16), dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="x rows \\(129\\) must be in \\[1, 128\\]"):
+        quant._check_rht_eden_layout_padded(bad_o, s, t, scratch, max_scale, h, x, transpose=True)
+    # Valid dimensions reach the CUDA device check cleanly.
+    good_o = torch.empty((256, 128), dtype=torch.uint8)
+    with pytest.raises(RuntimeError, match="must be a CUDA tensor"):
+        quant._check_rht_eden_layout_padded(good_o, s, t, scratch, max_scale, h, x, transpose=True)
+
+
+def test_quartet_ii_disable_backward_quant_padded_grad(monkeypatch):
+    from types import SimpleNamespace
+
+    torch.manual_seed(42)
+    xr = torch.randn(256, 128, dtype=torch.bfloat16)
+    wr = torch.randn(192, 128, dtype=torch.bfloat16)
+    xfp4 = torch.empty(256, 64, dtype=torch.uint8)
+    wfp4 = torch.empty(192, 64, dtype=torch.uint8)
+    xs = torch.empty(256, 8, dtype=torch.uint8)
+    ws = torch.empty(192, 8, dtype=torch.uint8)
+    xm = torch.ones((), dtype=torch.float32)
+    wm = torch.ones((), dtype=torch.float32)
+    had = linear.get_hadamard_matrix(128, torch.bfloat16, torch.device("cpu"))
+
+    def fake_dq(fp4, scales, tensor_scale):
+        return xr if fp4 is xfp4 else wr
+
+    monkeypatch.setattr(linear, "_dq_fp4", fake_dq)
+    dy_trim = torch.randn(135, 192, dtype=torch.bfloat16)
+    dy_pad = torch.nn.functional.pad(dy_trim, (0, 0, 0, 256 - 135))
+    ctx = SimpleNamespace(
+        saved_tensors=(xfp4, xs, xm, wfp4, ws, wm, had),
+        disable_backward_quant=True,
+        orig_shape=(256, 128),
+        scratch_amax=None,
+    )
+
+    dx_trim, dw_trim = linear.Quartet_II_fn.backward(ctx, dy_trim)[:2]
+    dx_pad, dw_pad = linear.Quartet_II_fn.backward(ctx, dy_pad)[:2]
+    assert dx_trim.shape == (256, 128)
+    assert torch.equal(dx_trim, dx_pad)
+    assert torch.equal(dx_trim[135:], torch.zeros_like(dx_trim[135:]))
+    assert torch.equal(dw_trim, dw_pad)
+
+    with pytest.raises(ValueError, match="must pad to input rows"):
+        linear.Quartet_II_fn.backward(ctx, torch.randn(128, 192, dtype=torch.bfloat16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("rows", [1, 127, 128, 129, 256, 257, 383])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_cuda_rht128_eden_padded_bit_exact(rows, transpose):
+    if torch.cuda.get_device_capability() not in _build._ARCHES:
+        pytest.skip("requires native NVFP4")
+    torch.manual_seed(1234 + rows)
+    cols = 256
+    padded_rows = ((rows + 127) // 128) * 128
+    x = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+    x_padded = torch.nn.functional.pad(x, (0, 0, 0, padded_rows - rows))
+    h = linear.get_hadamard_matrix(128, torch.bfloat16, x.device)[:16, :].contiguous()
+    ref = quant.rht128_quant_eden(x=x_padded, h=h, seed=77, transpose=transpose)
+    got = quant.rht128_quant_eden(x=x, h=h, seed=77, transpose=transpose, pad_rows=True)
+    _assert_same_pack(got, ref)
