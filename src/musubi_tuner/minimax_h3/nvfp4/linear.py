@@ -192,7 +192,8 @@ class Quartet_II_fn(torch.autograd.Function):
         input_amax: torch.Tensor = None,
         scratch_amax: torch.Tensor = None,
     ):
-        ctx.orig_shape = input.shape
+        # H3 slices the output after the projection and trims dX in its wrapper.
+        ctx.orig_shape = getattr(ctx, "_h3_x_shape", input.shape)
 
         flat_input = input.reshape(-1, input.shape[-1])
 
@@ -218,7 +219,13 @@ class Quartet_II_fn(torch.autograd.Function):
                 weight_amax = abs_max(weight)
 
         with nvtx_annotate("Quant", color="yellow"):
-            input_fp4 = quant_fp4(flat_input, amax=input_amax, scale_override=forward_scale_override, mode=mode)
+            input_fp4 = quant_fp4(
+                flat_input,
+                amax=input_amax,
+                scale_override=forward_scale_override,
+                mode=mode,
+                pad_rows=ctx.orig_shape != input.shape,
+            )
             weight_fp4 = quant_fp4(weight, amax=weight_amax, scale_override=forward_scale_override, mode=mode)
         ctx.save_for_backward(
             input_fp4.fp4,

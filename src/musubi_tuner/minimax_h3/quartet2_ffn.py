@@ -168,20 +168,37 @@ def _load_native_modules():
         ) from exc
 
 
+def _checkpoint_maxima(cache, seeds, x, weight):
+    from .nvfp4.linear import abs_max
+
+    # A checkpoint closure replays each projection with the same operands.
+    # Ring storage can move. Keep only scalar maxima, never a view of a slot.
+    key = (seeds, id(weight), weight._version, x.shape, x.device)
+    pair = cache.pop(key, None)
+    if pair is None:
+        pair = cache[key] = (abs_max(weight), abs_max(x))
+    return pair
+
+
 class _NativeProjection(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, backend, seeds):
         ctx._h3_backend = backend
         ctx._h3_device = x.device
         ctx._h3_backward_seeds = seeds[2:]
-        ctx._h3_x_shape = tuple(x.shape)
+        ctx._h3_valid_rows = x.shape[0]
+        ctx._h3_x_shape = (x.shape[0] + (-x.shape[0] % 128), x.shape[1])
         ctx._h3_w_shape = tuple(weight.shape)
         # The native method saves its own quantized X/W and Hadamard using this
         # actual autograd context. No raw weight or ring view is stored on ctx.
         ctx._h3_explicit_rng = backend.mode is not None and backend.mode is getattr(backend.fn, "explicit_rng_mode", None)
         with contextlib.nullcontext() if ctx._h3_explicit_rng else _isolated_rng(x.device, seeds[0], seeds[1]):
-            result = backend.fn.forward(ctx, x, weight, backend.had, backend.mode, False, None, None, None)
-        if not isinstance(result, torch.Tensor) or result.shape != (x.shape[0], weight.shape[0]):
+            scope = _SCOPE.get()
+            maxima = (None, None)
+            if backend.native and scope is not None and scope[2] is not None:
+                maxima = _checkpoint_maxima(scope[2], seeds, x, weight)
+            result = backend.fn.forward(ctx, x, weight, backend.had, backend.mode, False, *maxima, None)
+        if not isinstance(result, torch.Tensor) or result.shape != (ctx._h3_x_shape[0], weight.shape[0]):
             raise RuntimeError("Quartet-II native forward returned an incompatible shape")
         if result.device != x.device or result.dtype != torch.bfloat16:
             raise RuntimeError("Quartet-II native forward returned an incompatible device or dtype")
@@ -208,7 +225,7 @@ class _NativeProjection(torch.autograd.Function):
                 raise RuntimeError(f"Quartet-II native {name} has an incompatible shape")
             if grad.device != ctx._h3_device or grad.dtype != torch.bfloat16:
                 raise RuntimeError(f"Quartet-II native {name} has an incompatible device or dtype")
-        return dx, dw, None, None
+        return dx[: ctx._h3_valid_rows], dw, None, None
 
 
 def _probe_once(backend, x, weight, grad):
@@ -355,9 +372,9 @@ class Quartet2Engine:
             raise ValueError("Quartet-II token must be (invocation, block, arm) unsigned integers")
 
     @contextlib.contextmanager
-    def block_scope(self, token):
+    def block_scope(self, token, maxima=None):
         self._validate_token(token)
-        previous = _SCOPE.set((self, token))
+        previous = _SCOPE.set((self, token, maxima))
         try:
             yield
         finally:
@@ -389,11 +406,10 @@ class Quartet2Engine:
             or weight.ndim != 2
             or x.shape[1] != weight.shape[1]
             or min(x.shape[0], x.shape[1], weight.shape[0]) <= 0
-            or x.shape[0] % 128
             or x.shape[1] % 128
             or weight.shape[0] % 128
         ):
-            raise ValueError("Quartet-II projection requires positive 2D M/N/K divisible by 128")
+            raise ValueError("Quartet-II projection requires positive 2D operands with N/K divisible by 128")
         if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
             raise RuntimeError("Quartet-II projection requires BF16 operands and BF16 master weights")
         if x.device != self.backend.device or weight.device != x.device:
@@ -408,12 +424,15 @@ class Quartet2Engine:
             from .nvfp4.quant import _check_extent
 
             m, k = x.shape
+            m += -m % 128
             n = weight.shape[0]
             _check_extent(m, k, "input")
             _check_extent(n, k, "weight")
             _check_extent(m, n, "gradient", transpose=False)
             _check_extent(m, n, "gradient", transpose=True)
             _check_extent(m, k, "requant", transpose=True)  # Both X and W transpose to K rows.
+        elif x.shape[0] % 128:
+            x = torch.nn.functional.pad(x, (0, 0, 0, -x.shape[0] % 128))
         seeds = self.seeds_for(scope[1], projection)
         return _NativeProjection.apply(x, weight, self.backend, seeds)
 

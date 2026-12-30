@@ -684,9 +684,6 @@ class MiniMaxH3Attention(nn.Module):
         rows = flat.shape[0]
         if rows == 0:
             raise ValueError("Quartet-II attention does not support zero rows")
-        padding = (-rows) % 128
-        if padding:
-            flat = F.pad(flat, (0, 0, 0, padding))
         out = self._quartet2_engine.project(flat, layer.weight, projection)
         return out[:rows].reshape(*x.shape[:-1], layer.out_features)
 
@@ -993,15 +990,11 @@ class MiniMaxH3FeedForward(nn.Module):
             raise ValueError("Quartet-II FFN received an incompatible input shape")
         hidden_bf16 = _quartet2_input(hidden_states, "FFN")
 
-        # These are the only activation materializations: one contiguous flatten,
-        # one whole-FFN row pad, and a contiguous FC2 input if necessary.
+        # FC1 returns padded rows so FC2 and both backwards stay aligned.
         flat = hidden_bf16.contiguous().view(-1, self.fc1.in_features)
         rows = flat.shape[0]
         if rows == 0:
             raise ValueError("Quartet-II FFN does not support zero rows")
-        padding = (-rows) % 128
-        if padding:
-            flat = F.pad(flat, (0, 0, 0, padding))
         projected = self._quartet2_engine.project(flat, self.fc1.weight, 0)
         with h3_profile_scope("h3.swiglu"):
             activated = None
@@ -1893,12 +1886,12 @@ class MiniMaxH3Transformer(nn.Module):
             self.offloader.set_forward_only(False)
             self.prepare_block_swap_before_forward()
 
-    def _quartet2_block_scope(self, token: tuple[int, int, int] | None):
+    def _quartet2_block_scope(self, token: tuple[int, int, int] | None, maxima=None):
         if token is None:
             return nullcontext()
         if self._quartet2_engine is None:
             raise RuntimeError("Quartet-II block token without an engine")
-        return self._quartet2_engine.block_scope(token)
+        return self._quartet2_engine.block_scope(token, maxima)
 
     def _checkpointed_block(
         self,
@@ -1916,6 +1909,7 @@ class MiniMaxH3Transformer(nn.Module):
     ) -> torch.Tensor:
         # This invocation (including a fused arm) owns its cache. The closure
         # outlives forward until backward/graph disposal, independently of ring slots.
+        maxima = {} if quartet_token is not None else None
         cache = AttentionCache() if block.attn.attention_cache_enabled else None
         mx_scope = new_mxfp8_replay_scope() if mxfp8_weight_cache_enabled() else None
         lin_cache = None
@@ -1935,7 +1929,7 @@ class MiniMaxH3Transformer(nn.Module):
                 lin_cache.on_recompute_enter()
             block.attn.reference_sparse_layout = reference_sparse_layout
             with (
-                self._quartet2_block_scope(quartet_token),
+                self._quartet2_block_scope(quartet_token, maxima),
                 attention_cache_context(cache),
                 linear_cache_context(lin_cache),
                 mxfp8_replay_scope_context(mx_scope),

@@ -909,3 +909,48 @@ def test_disabled_cleanup_failure_leaves_dense_transaction_pending(monkeypatch, 
     with pytest.raises(OSError, match="simulated cleanup failure"):
         disabled.save_state(tmp_path, [network])
     assert disabled.dense_pending and marker.is_file()
+
+
+def test_checkpoint_maxima_replay_and_invalidation():
+    maxima = quartet2_ffn._checkpoint_maxima
+    cache = {}
+    seeds = (1, 2, 3, 4)
+    weight = torch.nn.Parameter(torch.tensor([2.0]))
+    x = torch.tensor([-3.0])
+    with torch.no_grad():
+        pair = maxima(cache, seeds, x, weight)
+        assert tuple(map(float, pair)) == (2, 3)
+        assert maxima(cache, seeds, x.clone(), weight) is pair
+        assert not cache
+        maxima(cache, seeds, x, weight)
+        weight.grad = torch.tensor([-5.0])
+        torch.optim.SGD([weight], lr=1.0).step()
+        assert float(maxima(cache, seeds, x, weight)[0]) == 7
+        assert float(maxima({}, seeds, x * 2, weight)[1]) == 6
+        replacement = torch.nn.Parameter(torch.tensor([11.0]))
+        assert float(maxima(cache, seeds, x, replacement)[0]) == 11
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("rows", [1, 127, 128, 129, 7033])
+def test_native_projection_matches_explicit_padding(rows):
+    from musubi_tuner.minimax_h3.nvfp4 import _build
+
+    if torch.cuda.get_device_capability() not in _build._ARCHES:
+        pytest.skip("requires native NVFP4")
+    engine = Quartet2Engine(quartet2_ffn.load_quartet2_backend("cuda"))
+    x = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(384, 256, device="cuda", dtype=torch.bfloat16))
+    dy = torch.randn(rows, 384, device="cuda", dtype=torch.bfloat16)
+
+    def evaluate(value, cache):
+        with engine.block_scope((0, 0, 0), cache):
+            y = engine.project(value, w, 2)[:rows]
+        return y, *torch.autograd.grad(y, (x, w), dy)
+
+    expected = evaluate(F.pad(x, (0, 0, 0, -rows % 128)), None)
+    cache = {}
+    for _ in range(2):
+        for result, ref in zip(evaluate(x, cache), expected):
+            assert torch.isfinite(result).all() and torch.equal(result, ref)
+    assert not cache
