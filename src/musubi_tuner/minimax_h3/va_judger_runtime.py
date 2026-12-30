@@ -5,9 +5,10 @@ import hashlib
 import logging
 import math
 import random
+import re
 import struct
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterator
@@ -15,12 +16,13 @@ from typing import Iterator
 import numpy as np
 import torch
 
-from musubi_tuner.minimax_h3.architecture import temporal_shape
+from musubi_tuner.minimax_h3.architecture import is_valid_frame_count, temporal_shape
 from musubi_tuner.minimax_h3.cache import H3_TEXT_HIDDEN_KEY, H3_TEXT_TOKEN_TAGS_KEY
 from musubi_tuner.minimax_h3.component_loader import load_audio_vae_decoder, load_video_vae_decoder
 from musubi_tuner.minimax_h3.inference import (
     AUDIO_FLOW_SHIFT,
     VIDEO_FLOW_SHIFT,
+    H3NullGuidance,
     decode_latents_sequentially,
     denoise_fl2va,
     save_av_mp4,
@@ -38,6 +40,7 @@ from musubi_tuner.minimax_h3.packing import (
 )
 from musubi_tuner.minimax_h3.va_judger import (
     VAJudgerClient,
+    apply_advantage_gates,
     dimension_normalized_advantages,
     nft_mixture_loss,
     reward_components,
@@ -75,9 +78,13 @@ class VAJudgerTrainConfig:
     max_steps: int = 100
     group_size: int = 4
     duration: int = 5
+    frame_count: int | None = None
     height: int = 512
     width: int = 896
     inference_steps: int = 20
+    rollout_null_guidance_scale: float = 0.0
+    nft_policy: str = "conditional"
+    old_policy_ema_decay: float = 0.0
     learning_rate: float = 3e-5
     network_dim: int = 32
     network_alpha: float = 32.0
@@ -115,8 +122,26 @@ class VAJudgerTrainConfig:
             raise ValueError("max_steps must be positive and inference_steps must be at least 2")
         if self.duration < 1 or self.height < 64 or self.width < 64:
             raise ValueError("duration and canvas dimensions must be positive")
+        if self.frame_count is not None and not is_valid_frame_count(self.frame_count):
+            raise ValueError("frame_count must be an integer >= 5 satisfying frame_count % 17 == 5")
         if self.height % 64 or self.width % 64:
             raise ValueError("height and width must be multiples of 64")
+        if (
+            isinstance(self.rollout_null_guidance_scale, bool)
+            or not math.isfinite(self.rollout_null_guidance_scale)
+            or self.rollout_null_guidance_scale < 0
+        ):
+            raise ValueError("rollout_null_guidance_scale must be finite and nonnegative")
+        if self.nft_policy not in {"conditional", "cfg"}:
+            raise ValueError("nft_policy must be 'conditional' or 'cfg'")
+        if self.nft_policy == "cfg" and self.rollout_null_guidance_scale <= 0:
+            raise ValueError("nft_policy='cfg' requires rollout_null_guidance_scale > 0")
+        if (
+            isinstance(self.old_policy_ema_decay, bool)
+            or not math.isfinite(self.old_policy_ema_decay)
+            or not (0.0 <= self.old_policy_ema_decay < 1.0)
+        ):
+            raise ValueError("old_policy_ema_decay must be finite and in [0.0, 1.0)")
         if self.learning_rate <= 0 or self.network_dim < 1 or self.network_alpha <= 0:
             raise ValueError("learning_rate, network_dim, and network_alpha must be positive")
         if self.beta_mix <= 0 or self.kl_beta < 0 or self.advantage_clip <= 0:
@@ -231,10 +256,50 @@ def _cpu_state_dict(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     return {name: value.detach().cpu().clone() for name, value in state.items()}
 
 
+def _blend_policy_ema(
+    old_state: dict[str, torch.Tensor],
+    current_state: dict[str, torch.Tensor],
+    decay: float,
+) -> dict[str, torch.Tensor]:
+    """Update old LoRA weights with CPU FP32 EMA, returning each tensor's original dtype."""
+    if isinstance(decay, bool) or not math.isfinite(decay) or not (0.0 <= decay < 1.0):
+        raise ValueError("old_policy_ema_decay must be finite and in [0.0, 1.0)")
+    if decay == 0.0:
+        return {name: value.detach().cpu().clone() for name, value in current_state.items()}
+    if set(old_state) != set(current_state):
+        raise ValueError("old_policy and current_policy state keys do not match")
+    blended: dict[str, torch.Tensor] = {}
+    weight_old = float(decay)
+    weight_cur = 1.0 - weight_old
+    for name, current in current_state.items():
+        cur_cpu = current.detach().cpu()
+        old_cpu = old_state[name].detach().cpu()
+        if cur_cpu.shape != old_cpu.shape:
+            raise ValueError(f"old_policy shape mismatch for {name}: {tuple(old_cpu.shape)} vs {tuple(cur_cpu.shape)}")
+        if cur_cpu.is_floating_point():
+            mixed = weight_old * old_cpu.to(torch.float32) + weight_cur * cur_cpu.to(torch.float32)
+            blended[name] = mixed.to(dtype=cur_cpu.dtype)
+        else:
+            blended[name] = cur_cpu.clone()
+    return blended
+
+
+_LEGACY_SEMANTIC_DEFAULTS: dict[str, object] = {
+    "frame_count": None,
+    "rollout_null_guidance_scale": 0.0,
+    "nft_policy": "conditional",
+    "old_policy_ema_decay": 0.0,
+}
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _semantic_config(config: VAJudgerTrainConfig) -> dict[str, object]:
     values: dict[str, object] = {}
     for key, value in asdict(config).items():
         if key in _RESUME_RUNTIME_KEYS:
+            continue
+        if key in _LEGACY_SEMANTIC_DEFAULTS and value == _LEGACY_SEMANTIC_DEFAULTS[key]:
             continue
         values[key] = str(value.resolve()) if isinstance(value, Path) else value
     return values
@@ -307,10 +372,16 @@ class VAJudgerRuntime:
         self.generator = self._make_generator()
         # Qwen and the DiT do not coexist on the GPU: cache every unique prompt
         # on CPU first, then load the transformer for the training loop.
-        self.conditioning = {
-            prompt: {key: value.detach().cpu() for key, value in self.generator._encode_prompt(prompt).items()}
-            for prompt in dict.fromkeys(self.prompts)
-        }
+        self.conditioning: dict[str, dict[str, torch.Tensor]] = {}
+        self.null_conditioning: dict[str, dict[str, torch.Tensor]] = {}
+        for prompt in dict.fromkeys(self.prompts):
+            encoded = self.generator._encode_prompt(prompt)
+            self.conditioning[prompt] = {key: value.detach().cpu() for key, value in encoded.items()}
+            if self.config.rollout_null_guidance_scale > 0:
+                null_encoded = getattr(self.generator, "_null_conditioning", None)
+                if null_encoded is None:
+                    raise RuntimeError("rollout_null_guidance_scale > 0 requires generator null conditioning")
+                self.null_conditioning[prompt] = {key: value.detach().cpu() for key, value in null_encoded.items()}
         self.transformer, _ = self.generator._load_transformer()
         self.transformer.requires_grad_(False).eval()
         enable_checkpointing = getattr(self.transformer, "enable_gradient_checkpointing", None)
@@ -356,6 +427,7 @@ class VAJudgerRuntime:
             num_inference_steps=self.config.inference_steps,
             height=self.config.height,
             width=self.config.width,
+            null_guidance_scale=self.config.rollout_null_guidance_scale,
             fp8_scaled=self.config.fp8_base,
             int8_convrot=self.config.int8_convrot_base,
             text_encoder_quantization=self.config.text_encoder_quantization,
@@ -381,6 +453,28 @@ class VAJudgerRuntime:
 
     def _conditioning(self, prompt: str) -> dict[str, torch.Tensor]:
         return self.conditioning[prompt]
+
+    def _null_conditioning(self, prompt: str) -> dict[str, torch.Tensor]:
+        null_map = getattr(self, "null_conditioning", None)
+        if not isinstance(null_map, dict) or prompt not in null_map:
+            raise RuntimeError(f"null conditioning was not cached for prompt: {prompt!r}")
+        return null_map[prompt]
+
+    def _null_guidance(self, prompt: str) -> H3NullGuidance | None:
+        scale = float(getattr(self.config, "rollout_null_guidance_scale", 0.0) or 0.0)
+        if scale <= 0:
+            return None
+        null_cond = self._null_conditioning(prompt)
+        return H3NullGuidance(
+            scale=scale,
+            null_text_hidden=null_cond[H3_TEXT_HIDDEN_KEY],
+            null_token_tags=null_cond.get(H3_TEXT_TOKEN_TAGS_KEY),
+            set_adapter=self.network.set_enabled,
+        )
+
+    def _next_old_policy(self) -> dict[str, torch.Tensor]:
+        decay = float(getattr(self.config, "old_policy_ema_decay", 0.0) or 0.0)
+        return _blend_policy_ema(self.old_policy, _cpu_state_dict(self.network), decay)
 
     def _set_block_swap_training(self, training: bool) -> None:
         if not getattr(self.config, "blocks_to_swap", 0):
@@ -410,6 +504,9 @@ class VAJudgerRuntime:
                 self.network.load_state_dict(live, strict=True)
 
     def _frame_count(self) -> int:
+        frame_count = getattr(self.config, "frame_count", None)
+        if frame_count is not None:
+            return temporal_shape(frame_count, align=False).frame_count
         return temporal_shape(round(self.config.duration * 24), align=True).frame_count
 
     @torch.no_grad()
@@ -425,6 +522,7 @@ class VAJudgerRuntime:
             device=self.device,
             condition_seed=seed,
             show_progress=False,
+            null_guidance=self._null_guidance(prompt),
         )
 
     @torch.no_grad()
@@ -480,7 +578,8 @@ class VAJudgerRuntime:
         video_t = 1.0 - video_sigma
         audio_t = 1.0 - audio_sigma
         timestep, indices = build_row_timesteps(layout, video_t, audio_t)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        autocast_ctx = torch.autocast("cuda", dtype=torch.bfloat16) if self.device.type == "cuda" else nullcontext()
+        with autocast_ctx:
             output = self.transformer(
                 video_hidden_states=patchify_video_latents(noisy_video, patch_size),
                 audio_hidden_states=pack_audio_latents(noisy_audio),
@@ -508,6 +607,11 @@ class VAJudgerRuntime:
         index = int(torch.randint(0, min(video_sigmas.numel(), audio_sigmas.numel()) - 1, ()).item())
         video_sigma, audio_sigma = video_sigmas[index], audio_sigmas[index]
         cond = self._conditioning(candidate.prompt)
+        nft_policy = getattr(self.config, "nft_policy", "conditional")
+        cfg_scale = float(getattr(self.config, "rollout_null_guidance_scale", 0.0) or 0.0)
+        use_cfg_loss = nft_policy == "cfg" and cfg_scale != 1.0
+        if nft_policy == "cfg" and cfg_scale <= 0:
+            raise ValueError("nft_policy='cfg' requires rollout_null_guidance_scale > 0")
         self._set_block_swap_training(False)
         with torch.no_grad(), self._policy(self.old_policy):
             old_video, old_audio = self._predict_x0(
@@ -518,10 +622,23 @@ class VAJudgerRuntime:
             base_video, base_audio = self._predict_x0(
                 cond, clean_video, clean_audio, noise_video, noise_audio, video_sigma, audio_sigma
             )
+            if use_cfg_loss:
+                null_cond = self._null_conditioning(candidate.prompt)
+                base_null_video, base_null_audio = self._predict_x0(
+                    null_cond, clean_video, clean_audio, noise_video, noise_audio, video_sigma, audio_sigma
+                )
+        if use_cfg_loss:
+            old_video = base_null_video + cfg_scale * (old_video - base_null_video)
+            old_audio = base_null_audio + cfg_scale * (old_audio - base_null_audio)
+            base_video = base_null_video + cfg_scale * (base_video - base_null_video)
+            base_audio = base_null_audio + cfg_scale * (base_audio - base_null_audio)
         self._set_block_swap_training(True)
         current_video, current_audio = self._predict_x0(
             cond, clean_video, clean_audio, noise_video, noise_audio, video_sigma, audio_sigma
         )
+        if use_cfg_loss:
+            current_video = base_null_video + cfg_scale * (current_video - base_null_video)
+            current_audio = base_null_audio + cfg_scale * (current_audio - base_null_audio)
         kwargs = dict(
             advantage=advantage.to(self.device),
             beta_mix=self.config.beta_mix,
@@ -539,24 +656,15 @@ class VAJudgerRuntime:
         logger.warning("Skipping step %d due to non-finite gradient norm: %s", self.step, diagnostic)
         raise FloatingPointError(f"non-finite gradient norm at step {self.step}: {diagnostic}")
 
-    def update_group(
-        self, candidates: list[RolloutCandidate], scores: torch.Tensor, *, refresh_old: bool = True
+    def _apply_advantage_step(
+        self,
+        candidates: list[RolloutCandidate],
+        advantages: torch.Tensor,
+        reward_record: dict[str, object],
+        metrics_extra: dict[str, float],
+        *,
+        refresh_old: bool = True,
     ) -> dict[str, float]:
-        if scores.shape != (len(candidates), 5) or not bool(torch.isfinite(scores).all()):
-            raise ValueError(f"scores must be a finite {len(candidates)}x5 tensor")
-        prompt = candidates[0].prompt
-        components = reward_components(scores)
-        advantages = dimension_normalized_advantages(components).cpu()
-        reward_record = {
-            "step": self.step,
-            "prompt": prompt,
-            "candidates": [{"path": str(candidate.media_path), "seed": candidate.seed} for candidate in candidates],
-            "score_dimensions": ["A", "B", "C", "D", "E"],
-            "raw_scores": scores.tolist(),
-            "component_dimensions": ["overall", "audio", "video"],
-            "components": components.tolist(),
-            "advantages": advantages.tolist(),
-        }
         reward_path = self.config.output_dir / f"step_{self.step:06d}.reward.json"
         reward_tmp = reward_path.with_name(reward_path.name + ".tmp")
         reward_tmp.write_text(json.dumps(reward_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -598,16 +706,90 @@ class VAJudgerRuntime:
         self.step += 1
         self.prompt_cursor += 1
         if refresh_old:
-            self.old_policy = _cpu_state_dict(self.network)
+            self.old_policy = self._next_old_policy()
         metrics = {
             "loss": float(loss.detach()),
-            "reward_mean": float(scores.mean()),
-            "reward_std": float(scores.std(unbiased=False)),
+            **metrics_extra,
             "advantage_std": float(advantages.std(unbiased=False)),
         }
         with (self.config.output_dir / "metrics.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps({"step": self.step, **metrics}) + "\n")
         return metrics
+
+    def update_group(
+        self, candidates: list[RolloutCandidate], scores: torch.Tensor, *, refresh_old: bool = True
+    ) -> dict[str, float]:
+        if scores.shape != (len(candidates), 5) or not bool(torch.isfinite(scores).all()):
+            raise ValueError(f"scores must be a finite {len(candidates)}x5 tensor")
+        prompt = candidates[0].prompt
+        components = reward_components(scores)
+        advantages = dimension_normalized_advantages(components).cpu()
+        reward_record = {
+            "step": self.step,
+            "prompt": prompt,
+            "candidates": [{"path": str(candidate.media_path), "seed": candidate.seed} for candidate in candidates],
+            "score_dimensions": ["A", "B", "C", "D", "E"],
+            "raw_scores": scores.tolist(),
+            "component_dimensions": ["overall", "audio", "video"],
+            "components": components.tolist(),
+            "advantages": advantages.tolist(),
+        }
+        return self._apply_advantage_step(
+            candidates,
+            advantages,
+            reward_record,
+            {
+                "reward_mean": float(scores.mean()),
+                "reward_std": float(scores.std(unbiased=False)),
+            },
+            refresh_old=refresh_old,
+        )
+
+    def update_group_external(
+        self,
+        candidates: list[RolloutCandidate],
+        components: torch.Tensor,
+        gates: list[bool],
+        *,
+        judge: dict[str, object],
+        refresh_old: bool = True,
+    ) -> dict[str, float]:
+        if components.ndim != 2 or components.shape[0] != len(candidates) or components.shape[1] < 1:
+            raise ValueError(f"components must have shape [{len(candidates)}, M >= 1]")
+        if not bool(torch.isfinite(components).all()):
+            raise ValueError("components must be finite")
+        if len(gates) != len(candidates) or not all(isinstance(flag, bool) for flag in gates):
+            raise ValueError(f"gates must be a list of {len(candidates)} booleans")
+        prompt = candidates[0].prompt
+        raw_advantages = dimension_normalized_advantages(components).cpu()
+        advantages = apply_advantage_gates(raw_advantages, gates).cpu()
+        component_dims = judge.get("component_dimensions")
+        if not isinstance(component_dims, list):
+            component_dims = [f"dim_{index}" for index in range(components.shape[1])]
+        reward_record = {
+            "step": self.step,
+            "prompt": prompt,
+            "backend": "external",
+            "rubric_version": judge["rubric_version"],
+            "rubric_sha256": judge["rubric_sha256"],
+            "candidates": [{"path": str(candidate.media_path), "seed": candidate.seed} for candidate in candidates],
+            "component_dimensions": component_dims,
+            "components": components.tolist(),
+            "gates": list(gates),
+            "raw_advantages": raw_advantages.tolist(),
+            "advantages": advantages.tolist(),
+        }
+        return self._apply_advantage_step(
+            candidates,
+            advantages,
+            reward_record,
+            {
+                "reward_mean": float(components.mean()),
+                "reward_std": float(components.std(unbiased=False)),
+                "gate_pass_rate": float(sum(gates) / len(gates)),
+            },
+            refresh_old=refresh_old,
+        )
 
     def train_step(self, prompt: str) -> dict[str, float]:
         if self.reward is None:
@@ -634,6 +816,8 @@ class VAJudgerRuntime:
         start_step = self.step
         start_cursor = self.prompt_cursor
         behavior_sha256 = _policy_sha256(self.old_policy)
+        network = getattr(self, "network", None)
+        network_sha256 = _policy_sha256(_cpu_state_dict(network)) if network is not None else behavior_sha256
         for offset in range(group_count):
             virtual_step = start_step + offset
             prompt = self.prompts[(start_cursor + offset) % len(self.prompts)]
@@ -665,11 +849,14 @@ class VAJudgerRuntime:
             "prompt_cursor": start_cursor,
             "group_count": group_count,
             "behavior_sha256": behavior_sha256,
+            "network_sha256": network_sha256,
             "semantic_fingerprint": self.semantic_fingerprint,
             "resume_path": str(round_dir / "behavior.resume.pt"),
             "resume_sha256": _file_sha256(resume_path),
             "groups": groups,
         }
+        if getattr(self.config, "frame_count", None) is not None or hasattr(self.config, "duration"):
+            manifest["frame_count"] = self._frame_count()
         manifest_path = working_dir / "manifest.json"
         manifest_tmp = manifest_path.with_name(manifest_path.name + ".tmp")
         manifest_tmp.write_bytes((json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
@@ -686,21 +873,39 @@ class VAJudgerRuntime:
         if manifest.get("version") != 1 or rewards.get("version") != 1:
             raise ValueError("unsupported staged round contract version")
         judge = rewards.get("judge")
-        if not isinstance(judge, dict) or not isinstance(judge.get("reward_model"), str) or not judge["reward_model"].strip():
+        if not isinstance(judge, dict):
             raise ValueError("reward metadata must identify the judge model")
-        from musubi_tuner.minimax_h3_score_va_judger import (
-            SCORING_IMPLEMENTATION_VERSION,
-            SCORING_PROMPT_SHA256,
-            SCORING_PROMPT_VERSION,
-        )
+        is_external = judge.get("backend") == "external"
+        if is_external:
+            rubric_version = judge.get("rubric_version")
+            rubric_sha256 = judge.get("rubric_sha256")
+            if not isinstance(rubric_version, str) or not rubric_version.strip():
+                raise ValueError("external reward metadata requires non-empty rubric_version")
+            if not isinstance(rubric_sha256, str) or not _SHA256_HEX_RE.match(rubric_sha256):
+                raise ValueError("external reward metadata requires a 64-hex lowercase rubric_sha256")
+            component_dims = judge.get("component_dimensions")
+            if component_dims is not None and (
+                not isinstance(component_dims, list)
+                or not component_dims
+                or not all(isinstance(dim, str) and bool(dim.strip()) for dim in component_dims)
+            ):
+                raise ValueError("external reward component_dimensions must be a non-empty list of strings")
+        else:
+            if not isinstance(judge.get("reward_model"), str) or not judge["reward_model"].strip():
+                raise ValueError("reward metadata must identify the judge model")
+            from musubi_tuner.minimax_h3_score_va_judger import (
+                SCORING_IMPLEMENTATION_VERSION,
+                SCORING_PROMPT_SHA256,
+                SCORING_PROMPT_VERSION,
+            )
 
-        if (
-            judge.get("backend") != "native"
-            or judge.get("scoring_prompt_version") != SCORING_PROMPT_VERSION
-            or judge.get("scoring_prompt_sha256") != SCORING_PROMPT_SHA256
-            or judge.get("implementation_version") != SCORING_IMPLEMENTATION_VERSION
-        ):
-            raise ValueError("reward metadata does not match the built-in native scoring contract")
+            if (
+                judge.get("backend") != "native"
+                or judge.get("scoring_prompt_version") != SCORING_PROMPT_VERSION
+                or judge.get("scoring_prompt_sha256") != SCORING_PROMPT_SHA256
+                or judge.get("implementation_version") != SCORING_IMPLEMENTATION_VERSION
+            ):
+                raise ValueError("reward metadata does not match the built-in native scoring contract")
         for key in ("round_id", "behavior_sha256", "semantic_fingerprint"):
             if rewards.get(key) != manifest.get(key):
                 raise ValueError(f"reward {key} does not match manifest")
@@ -708,6 +913,8 @@ class VAJudgerRuntime:
             raise ValueError("reward manifest_sha256 does not match exact manifest bytes")
         if manifest.get("semantic_fingerprint") != self.semantic_fingerprint:
             raise ValueError("manifest changes training semantics")
+        if "frame_count" in manifest and manifest.get("frame_count") != self._frame_count():
+            raise ValueError("manifest frame_count does not match runtime")
         if manifest.get("start_step") != self.step or manifest.get("prompt_cursor") != self.prompt_cursor:
             raise ValueError("runtime is not at the manifest starting state")
         groups = manifest.get("groups")
@@ -721,7 +928,16 @@ class VAJudgerRuntime:
         if not resume_path.is_file() or _file_sha256(resume_path) != manifest.get("resume_sha256"):
             raise ValueError("manifest behavior resume integrity check failed")
         behavior_hash = _policy_sha256(self.old_policy)
-        if manifest.get("behavior_sha256") != behavior_hash or _policy_sha256(_cpu_state_dict(self.network)) != behavior_hash:
+        network_hash = _policy_sha256(_cpu_state_dict(self.network))
+        decay = float(getattr(self.config, "old_policy_ema_decay", 0.0) or 0.0)
+        if manifest.get("behavior_sha256") != behavior_hash:
+            raise ValueError("runtime policy does not match manifest behavior")
+        if "network_sha256" in manifest:
+            if manifest.get("network_sha256") != network_hash:
+                raise ValueError("runtime network policy does not match manifest")
+        elif decay > 0.0:
+            raise ValueError("manifest missing network_sha256 required for EMA rounds")
+        elif network_hash != behavior_hash:
             raise ValueError("runtime policy does not match manifest behavior")
         marker = manifest_path.parent / "training.json"
         if (manifest_path.parent / "trained.json").exists():
@@ -729,7 +945,7 @@ class VAJudgerRuntime:
         reward_groups = rewards.get("groups")
         if not isinstance(reward_groups, list) or len(reward_groups) != len(manifest["groups"]):
             raise ValueError("reward groups are incomplete")
-        prepared: list[tuple[list[RolloutCandidate], torch.Tensor]] = []
+        prepared: list[tuple[list[RolloutCandidate], torch.Tensor, list[bool] | None]] = []
         for offset, (group, judged) in enumerate(zip(groups, reward_groups, strict=True)):
             expected_group_id = self.step + offset
             expected_prompt = self.prompts[(self.prompt_cursor + offset) % len(self.prompts)]
@@ -746,13 +962,38 @@ class VAJudgerRuntime:
             expected_hashes = [entry.get("media_sha256") for entry in entries]
             if judged.get("candidate_hashes") != expected_hashes:
                 raise ValueError("reward candidate hashes do not match manifest")
-            raw_scores = torch.as_tensor(judged.get("raw_scores"), dtype=torch.float32)
-            if (
-                raw_scores.shape != (len(entries), 5)
-                or not bool(torch.isfinite(raw_scores).all())
-                or not bool(((raw_scores >= 1) & (raw_scores <= 10)).all())
-            ):
-                raise ValueError("reward scores must be complete finite Kx5 values in [1, 10]")
+            if is_external:
+                raw_components = judged.get("components")
+                if (
+                    not isinstance(raw_components, list)
+                    or len(raw_components) != len(entries)
+                    or not all(
+                        isinstance(row, list)
+                        and len(row) >= 1
+                        and all(not isinstance(value, bool) and isinstance(value, (int, float)) for value in row)
+                        for row in raw_components
+                    )
+                    or len({len(row) for row in raw_components}) != 1
+                ):
+                    raise ValueError("external reward components must be a complete finite KxM numeric matrix (M >= 1)")
+                payload_tensor = torch.tensor(raw_components, dtype=torch.float32)
+                if not bool(torch.isfinite(payload_tensor).all()):
+                    raise ValueError("external reward components must be finite")
+                expected_dims = judge.get("component_dimensions")
+                if expected_dims is not None and payload_tensor.shape[1] != len(expected_dims):
+                    raise ValueError("external reward components width does not match component_dimensions")
+                gates = judged.get("gates")
+                if not isinstance(gates, list) or len(gates) != len(entries) or not all(isinstance(flag, bool) for flag in gates):
+                    raise ValueError("external reward gates must be a list of K booleans")
+            else:
+                payload_tensor = torch.as_tensor(judged.get("raw_scores"), dtype=torch.float32)
+                if (
+                    payload_tensor.shape != (len(entries), 5)
+                    or not bool(torch.isfinite(payload_tensor).all())
+                    or not bool(((payload_tensor >= 1) & (payload_tensor <= 10)).all())
+                ):
+                    raise ValueError("reward scores must be complete finite Kx5 values in [1, 10]")
+                gates = None
             candidates = []
             for entry in entries:
                 media_path, latent_path = Path(entry["path"]), Path(entry["latent_path"])
@@ -773,15 +1014,23 @@ class VAJudgerRuntime:
                 candidates.append(
                     RolloutCandidate(group["prompt"], int(entry["seed"]), latent["video"], latent["audio"], media_path)
                 )
-            prepared.append((candidates, raw_scores))
+            prepared.append((candidates, payload_tensor, gates))
         marker_tmp = marker.with_name(marker.name + ".tmp")
         marker_tmp.write_text(
             json.dumps({"manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(), "start_step": self.step}) + "\n",
             encoding="utf-8",
         )
         marker_tmp.replace(marker)
-        metrics = [self.update_group(candidates, scores, refresh_old=False) for candidates, scores in prepared]
-        self.old_policy = _cpu_state_dict(self.network)
+        if is_external:
+            metrics = [
+                self.update_group_external(candidates, payload_tensor, gates, judge=judge, refresh_old=False)
+                for candidates, payload_tensor, gates in prepared
+            ]
+        else:
+            metrics = [
+                self.update_group(candidates, payload_tensor, refresh_old=False) for candidates, payload_tensor, _ in prepared
+            ]
+        self.old_policy = self._next_old_policy()
         return metrics
 
     def save(self, name: str | None = None) -> tuple[Path, Path]:
@@ -805,6 +1054,7 @@ class VAJudgerRuntime:
                 "prompt_cursor": self.prompt_cursor,
                 "network": _cpu_state_dict(self.network),
                 "old_policy": self.old_policy,
+                "old_policy_sha256": _policy_sha256(self.old_policy),
                 "optimizer": self.optimizer.state_dict(),
                 "python_rng": random.getstate(),
                 "numpy_rng": np.random.get_state(),
@@ -841,7 +1091,12 @@ class VAJudgerRuntime:
             )
             raise ValueError(f"resume {path} changes training semantics: {', '.join(changed)}")
         self.network.load_state_dict(state["network"], strict=True)
-        self.old_policy = state["old_policy"]
+        self.old_policy = {name: value.detach().cpu().clone() for name, value in state["old_policy"].items()}
+        decay = float(getattr(self.config, "old_policy_ema_decay", 0.0) or 0.0)
+        if "old_policy_sha256" in state or decay > 0.0:
+            saved_old_hash = state.get("old_policy_sha256")
+            if not isinstance(saved_old_hash, str) or _policy_sha256(self.old_policy) != saved_old_hash:
+                raise ValueError(f"resume {path} has corrupt or missing old_policy_sha256")
         self.optimizer.load_state_dict(state["optimizer"])
         for optimizer_state in self.optimizer.state.values():
             for key, value in optimizer_state.items():

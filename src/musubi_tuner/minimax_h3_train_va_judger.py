@@ -45,9 +45,33 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_steps", type=int, default=100)
     parser.add_argument("--group_size", type=int, default=4)
     parser.add_argument("--duration", type=int, default=5)
+    parser.add_argument(
+        "--frame_count",
+        type=int,
+        default=None,
+        help="exact video frame count on the H3 17n+5 grid (overrides --duration)",
+    )
     parser.add_argument("--height", type=int, default=512)
     parser.add_argument("--width", type=int, default=896)
     parser.add_argument("--inference_steps", type=int, default=20)
+    parser.add_argument(
+        "--rollout_null_guidance_scale",
+        type=float,
+        default=0.0,
+        help="pad-null CFG scale for rollouts and cfg NFT policy (0 disables)",
+    )
+    parser.add_argument(
+        "--nft_policy",
+        choices=("conditional", "cfg"),
+        default="conditional",
+        help="policy prediction branch used inside the NFT loss",
+    )
+    parser.add_argument(
+        "--old_policy_ema_decay",
+        type=float,
+        default=0.0,
+        help="CPU FP32 EMA decay for old policy updates at round end (0 copies current policy)",
+    )
     parser.add_argument("--learning_rate", type=float, default=3e-5)
     parser.add_argument("--network_dim", type=int, default=32)
     parser.add_argument("--network_alpha", type=float, default=32.0)

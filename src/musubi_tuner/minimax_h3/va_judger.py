@@ -206,6 +206,33 @@ def dimension_normalized_advantages(scores: torch.Tensor, *, eps: float = 1e-4) 
     return normalized.mean(dim=1)
 
 
+def apply_advantage_gates(advantages: torch.Tensor, gates: Sequence[bool] | torch.Tensor) -> torch.Tensor:
+    """Clamp failed-gate candidates so their advantage cannot exceed zero.
+
+    A candidate whose gate is ``False`` keeps any negative advantage (it may
+    still serve as a negative example) while any positive advantage is clamped
+    to ``0.0``.
+    """
+
+    if advantages.ndim != 1 or advantages.shape[0] < 1:
+        raise ValueError("advantages must be a nonempty 1D tensor")
+    if not advantages.is_floating_point():
+        advantages = advantages.float()
+    if not bool(torch.isfinite(advantages).all()):
+        raise ValueError("advantages must be finite")
+    if isinstance(gates, torch.Tensor):
+        if gates.ndim != 1 or gates.shape[0] != advantages.shape[0] or gates.dtype != torch.bool:
+            raise ValueError(f"gates tensor must be 1D bool of length {advantages.shape[0]}")
+        gate_mask = gates.to(device=advantages.device)
+    else:
+        if isinstance(gates, (str, bytes)) or not isinstance(gates, Sequence):
+            raise ValueError("gates must be a sequence of booleans")
+        if len(gates) != advantages.shape[0] or not all(isinstance(flag, bool) for flag in gates):
+            raise ValueError(f"gates must be a sequence of {advantages.shape[0]} booleans")
+        gate_mask = torch.tensor(list(gates), dtype=torch.bool, device=advantages.device)
+    return torch.where(gate_mask, advantages, advantages.clamp_max(0.0))
+
+
 def reward_components(scores: torch.Tensor) -> torch.Tensor:
     """Map raw A--E scores to upstream overall, audio, and video components.
 
@@ -308,6 +335,7 @@ __all__ = [
     "SCORE_DIMENSIONS",
     "VAJudgerClient",
     "VAJudgerError",
+    "apply_advantage_gates",
     "dimension_normalized_advantages",
     "nft_mixture_loss",
     "reward_components",
