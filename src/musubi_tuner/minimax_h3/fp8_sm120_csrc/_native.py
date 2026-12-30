@@ -71,8 +71,25 @@ def _library(device: torch.device) -> ct.CDLL | None:
         return _ready[index][1]
 
 
-def _validate(tensors: tuple[torch.Tensor, ...]) -> tuple[int, int, int]:
+# ABI slots 1 (qt), 3 (kt), 6 (dot) are kept for Triton fallback only;
+# h3fp8attn_abi.cu never dereferences them.
+_OPTIONAL_TRANS_SLOTS = frozenset({1, 3, 6})
+
+
+def is_backward_available(device: torch.device) -> bool:
+    """Return True only if native SM120 PTX backward is enabled and loaded for device."""
+    if os.environ.get("H3_FP8_ATTN_NATIVE_BWD", "1") == "0":
+        return False
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return _library(device) is not None
+
+
+def _validate(tensors: tuple[torch.Tensor | None, ...]) -> tuple[int, int, int]:
     dq, dk, dv = tensors[13:]
+    if dq is None or dk is None or dv is None:
+        raise ValueError("Output gradient tensors dq, dk, dv must not be None")
     if dq.ndim != 4 or dq.shape[3] != 128 or min(dq.shape) < 1:
         raise ValueError("Expected positive [B,S,H,128] outputs")
     b, s, h, _ = dq.shape
@@ -87,6 +104,10 @@ def _validate(tensors: tuple[torch.Tensor, ...]) -> tuple[int, int, int]:
     stats = (b, h, m)
     shapes = (normal, trans, normal, trans, normal, normal, trans, scales, scales, (b, h), scales, stats, stats)
     for i, t in enumerate(tensors):
+        if t is None:
+            if i in _OPTIONAL_TRANS_SLOTS:
+                continue
+            raise ValueError(f"Tensor {i} must not be None")
         shape = shapes[i] if i < 13 else dq.shape
         dtype = torch.float8_e4m3fn if i < 7 else torch.float32 if i < 13 else dq.dtype
         if t.shape != shape or t.device != dq.device:
@@ -104,9 +125,14 @@ def _validate(tensors: tuple[torch.Tensor, ...]) -> tuple[int, int, int]:
     return b, s, h
 
 
-def try_backward(*tensors: torch.Tensor, hadamard: bool) -> bool:
-    """Inputs q,qt,k,kt,v,do,dot,qs,ks,vs,dos,lse,delta followed by dq,dk,dv."""
+def try_backward(*tensors: torch.Tensor | None, hadamard: bool) -> bool:
+    """Inputs q,qt,k,kt,v,do,dot,qs,ks,vs,dos,lse,delta followed by dq,dk,dv.
+
+    Slots 1 (qt), 3 (kt), 6 (dot) may be None when native PTX backward is active.
+    """
     if os.environ.get("H3_FP8_ATTN_NATIVE_BWD", "1") == "0":
+        return False
+    if tensors[0] is None:
         return False
     device = tensors[0].device
     with torch.cuda.device(device):
@@ -116,9 +142,11 @@ def try_backward(*tensors: torch.Tensor, hadamard: bool) -> bool:
         b, s, h = _validate(tensors)
         stream = torch.cuda.current_stream(device)
         for t in tensors:
-            t.record_stream(stream)
-        ptrs = (ct.c_void_p * len(tensors))(*(t.data_ptr() for t in tensors))
+            if t is not None:
+                t.record_stream(stream)
+        ptrs = (ct.c_void_p * len(tensors))(*(0 if t is None else t.data_ptr() for t in tensors))
         dq = tensors[13]
+        assert dq is not None
         status = lib.h3_backward(
             ptrs, b, s, h, *dq.stride()[:3], int(hadamard), int(dq.dtype == torch.bfloat16), stream.cuda_stream
         )

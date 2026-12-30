@@ -22,6 +22,7 @@ Exploits RTX 5090 (sm_120) hardware throughput:
 from __future__ import annotations
 
 import math
+import os
 from typing import Any
 
 import torch
@@ -206,6 +207,9 @@ if HAS_TRITON:
         USE_HADAMARD: tl.constexpr,
         WRITE_NORMAL: tl.constexpr,
         WRITE_TRANS: tl.constexpr,
+        amax_ptr,
+        SAVE_AMAX: tl.constexpr,
+        PRECOMPUTED_AMAX: tl.constexpr,
     ):
         pid_m = tl.program_id(0)
         pid_bh = tl.program_id(1)
@@ -226,14 +230,22 @@ if HAS_TRITON:
         if USE_HADAMARD:
             h_mat = tl.load(h_ptr + offs_d[:, None] * D + offs_d[None, :])
             x = tl.dot(x.to(tl.bfloat16), h_mat, out_dtype=tl.float32)
-        amax = tl.maximum(tl.max(tl.abs(x)), 1e-8)
+        tile_idx = pid_bh * tl.num_programs(0) + pid_m
+        if PRECOMPUTED_AMAX:
+            amax = tl.load(amax_ptr + tile_idx)
+        else:
+            amax = tl.maximum(tl.max(tl.abs(x)), 1e-8)
+            if SAVE_AMAX:
+                tl.store(amax_ptr + tile_idx, amax)
         scale = amax / FP8_MAX
+        # Exact FP32 multiplier FP8_MAX / amax (NOT 1.0 / scale) for bitwise parity with forward.
         q = (x * (FP8_MAX / amax)).to(tl.float8e4nv)
         if WRITE_NORMAL:
             tl.store(q_ptr + pid_bh * stride_bh_out + offs_m[:, None] * D + offs_d[None, :], q)
         if WRITE_TRANS:
             tl.store(qt_ptr + pid_bh * stride_bh_out + offs_d[:, None] * m_pad + offs_m[None, :], tl.trans(q))
-        tl.store(s_ptr + pid_bh * tl.num_programs(0) + pid_m, scale)
+        if not PRECOMPUTED_AMAX:
+            tl.store(s_ptr + tile_idx, scale)
 
     @triton.jit
     def _head_amax_bshd_stage1_kernel(
@@ -705,7 +717,7 @@ def _fast_k_mean_bshd(k_bshd: Tensor) -> Tensor:
     return mean
 
 
-def _quant_bshd_fp8_pad(
+def _quant_bshd_fp8_pad_ex(
     x_bshd: Tensor,
     block_m: int,
     fp8_max: float,
@@ -714,7 +726,10 @@ def _quant_bshd_fp8_pad(
     hadamard: Tensor | None = None,
     write_normal: bool = True,
     write_trans: bool = False,
-) -> tuple[Tensor | None, Tensor | None, Tensor, int]:
+    precomputed_amax: Tensor | None = None,
+    precomputed_scales: Tensor | None = None,
+    save_amax: bool = False,
+) -> tuple[Tensor | None, Tensor | None, Tensor, int, Tensor | None]:
     batch, seq_len, num_heads, head_dim = x_bshd.shape
     bh = batch * num_heads
     m_pad = ((seq_len + 127) // 128) * 128
@@ -722,7 +737,13 @@ def _quant_bshd_fp8_pad(
     dummy = torch.empty(1, device=x_bshd.device, dtype=torch.float8_e4m3fn)
     q = torch.empty((batch, num_heads, m_pad, head_dim), device=x_bshd.device, dtype=torch.float8_e4m3fn) if write_normal else dummy
     qt = torch.empty((batch, num_heads, head_dim, m_pad), device=x_bshd.device, dtype=torch.float8_e4m3fn) if write_trans else dummy
-    scales = torch.empty((batch, num_heads, nb), device=x_bshd.device, dtype=torch.float32)
+    if precomputed_amax is not None:
+        assert precomputed_scales is not None
+        scales = precomputed_scales
+        amax_buf = precomputed_amax
+    else:
+        scales = torch.empty((batch, num_heads, nb), device=x_bshd.device, dtype=torch.float32)
+        amax_buf = torch.empty((batch, num_heads, nb), device=x_bshd.device, dtype=torch.float32) if save_amax else scales
     _quant_bshd_to_fp8_pad_kernel[(nb, bh)](
         x_bshd,
         q,
@@ -744,9 +765,40 @@ def _quant_bshd_fp8_pad(
         USE_HADAMARD=hadamard is not None,
         WRITE_NORMAL=write_normal,
         WRITE_TRANS=write_trans,
+        amax_ptr=amax_buf,
+        SAVE_AMAX=save_amax and precomputed_amax is None,
+        PRECOMPUTED_AMAX=precomputed_amax is not None,
         num_warps=4,
     )
-    return (q if write_normal else None), (qt if write_trans else None), scales, m_pad
+    out_amax = amax_buf if (save_amax or precomputed_amax is not None) else None
+    return (q if write_normal else None), (qt if write_trans else None), scales, m_pad, out_amax
+
+
+def _quant_bshd_fp8_pad(
+    x_bshd: Tensor,
+    block_m: int,
+    fp8_max: float,
+    *,
+    smooth_mean: Tensor | None = None,
+    hadamard: Tensor | None = None,
+    write_normal: bool = True,
+    write_trans: bool = False,
+    precomputed_amax: Tensor | None = None,
+    precomputed_scales: Tensor | None = None,
+) -> tuple[Tensor | None, Tensor | None, Tensor, int]:
+    q, qt, scales, m_pad, _ = _quant_bshd_fp8_pad_ex(
+        x_bshd,
+        block_m,
+        fp8_max,
+        smooth_mean=smooth_mean,
+        hadamard=hadamard,
+        write_normal=write_normal,
+        write_trans=write_trans,
+        precomputed_amax=precomputed_amax,
+        precomputed_scales=precomputed_scales,
+        save_amax=False,
+    )
+    return q, qt, scales, m_pad
 
 
 def _quant_bshd_head_pad(
@@ -756,37 +808,41 @@ def _quant_bshd_head_pad(
     hadamard: Tensor | None = None,
     write_normal: bool = True,
     write_trans: bool = True,
+    precomputed_scales: Tensor | None = None,
 ) -> tuple[Tensor | None, Tensor | None, Tensor, int]:
     batch, seq_len, num_heads, head_dim = x_bshd.shape
     bh = batch * num_heads
     m_pad = ((seq_len + 127) // 128) * 128
-    block_red = 128 if hadamard is not None else 256
-    n_parts = (seq_len + block_red - 1) // block_red
-    part = torch.empty((bh, n_parts), device=x_bshd.device, dtype=torch.float32)
-    scales = torch.empty((batch, num_heads), device=x_bshd.device, dtype=torch.float32)
     h_arg = hadamard if hadamard is not None else x_bshd
-    _head_amax_bshd_stage1_kernel[(n_parts, bh)](
-        x_bshd,
-        part,
-        h_arg,
-        seq_len,
-        num_heads,
-        x_bshd.stride(0),
-        x_bshd.stride(1),
-        x_bshd.stride(2),
-        D=head_dim,
-        BLOCK_M=block_red,
-        USE_HADAMARD=hadamard is not None,
-        num_warps=4,
-    )
-    _head_amax_stage2_kernel[(bh,)](
-        part,
-        scales,
-        n_parts,
-        FP8_MAX=fp8_max,
-        BLOCK_P=triton.next_power_of_2(n_parts),
-        num_warps=2,
-    )
+    if precomputed_scales is not None:
+        scales = precomputed_scales
+    else:
+        block_red = 128 if hadamard is not None else 256
+        n_parts = (seq_len + block_red - 1) // block_red
+        part = torch.empty((bh, n_parts), device=x_bshd.device, dtype=torch.float32)
+        scales = torch.empty((batch, num_heads), device=x_bshd.device, dtype=torch.float32)
+        _head_amax_bshd_stage1_kernel[(n_parts, bh)](
+            x_bshd,
+            part,
+            h_arg,
+            seq_len,
+            num_heads,
+            x_bshd.stride(0),
+            x_bshd.stride(1),
+            x_bshd.stride(2),
+            D=head_dim,
+            BLOCK_M=block_red,
+            USE_HADAMARD=hadamard is not None,
+            num_warps=4,
+        )
+        _head_amax_stage2_kernel[(bh,)](
+            part,
+            scales,
+            n_parts,
+            FP8_MAX=fp8_max,
+            BLOCK_P=triton.next_power_of_2(n_parts),
+            num_warps=2,
+        )
     dummy = torch.empty(1, device=x_bshd.device, dtype=torch.float8_e4m3fn)
     q = torch.empty((batch, num_heads, m_pad, head_dim), device=x_bshd.device, dtype=torch.float8_e4m3fn) if write_normal else dummy
     qt = torch.empty((batch, num_heads, head_dim, m_pad), device=x_bshd.device, dtype=torch.float8_e4m3fn) if write_trans else dummy
@@ -821,6 +877,7 @@ def _launch_fwd(
     hadamard: bool,
     save_lse: bool,
     save_for_bwd: bool,
+    cache_meta_out: dict[str, Tensor] | None = None,
 ) -> tuple[
     Tensor,
     Tensor | None,
@@ -846,16 +903,18 @@ def _launch_fwd(
     h_mat = _get_hadamard_matrix(q_in.device, torch.bfloat16) if hadamard else None
     h_arg = h_mat if h_mat is not None else q_in
 
+    want_meta = cache_meta_out is not None
     k_mean = _fast_k_mean_bshd(k_in)
-    q8, q8t, qs, m_pad = _quant_bshd_fp8_pad(
+    q8, q8t, qs, m_pad, q_amax = _quant_bshd_fp8_pad_ex(
         q_in,
         128,
         _QK_FP8_MAX,
         hadamard=h_mat,
         write_normal=True,
         write_trans=save_for_bwd,
+        save_amax=want_meta,
     )
-    k8, k8t, ks, _ = _quant_bshd_fp8_pad(
+    k8, k8t, ks, _, k_amax = _quant_bshd_fp8_pad_ex(
         k_in,
         128,
         _QK_FP8_MAX,
@@ -863,6 +922,7 @@ def _launch_fwd(
         hadamard=h_mat,
         write_normal=True,
         write_trans=save_for_bwd,
+        save_amax=want_meta,
     )
     v8, v8t, vs, _ = _quant_bshd_head_pad(
         v_in,
@@ -871,6 +931,14 @@ def _launch_fwd(
         write_normal=save_for_bwd,
         write_trans=True,
     )
+    if want_meta:
+        assert q_amax is not None and k_amax is not None
+        cache_meta_out["k_mean"] = k_mean
+        cache_meta_out["q_amax"] = q_amax
+        cache_meta_out["k_amax"] = k_amax
+        cache_meta_out["qs"] = qs
+        cache_meta_out["ks"] = ks
+        cache_meta_out["vs"] = vs
     assert q8 is not None and k8 is not None and v8t is not None
 
     out = torch.empty((batch, seq_len, num_heads, head_dim), device=q_in.device, dtype=q_in.dtype)
@@ -913,13 +981,21 @@ def _launch_fwd(
     return out, q8, q8t, k8, k8t, v8, qs, ks, vs, (lse if (save_lse or save_for_bwd) else None)
 
 
+def _skip_native_trans_enabled() -> bool:
+    return os.environ.get("H3_FP8_ATTN_SKIP_NATIVE_TRANS", "1") != "0"
+
+
+def _meta_cache_enabled() -> bool:
+    return os.environ.get("H3_FP8_ATTN_META_CACHE", "1") != "0"
+
+
 def _launch_bwd_prequant(
     grad_output: Tensor,
     out: Tensor,
     q8: Tensor,
-    q8t: Tensor,
+    q8t: Tensor | None,
     k8: Tensor,
-    k8t: Tensor,
+    k8t: Tensor | None,
     v8: Tensor,
     qs: Tensor,
     ks: Tensor,
@@ -939,15 +1015,18 @@ def _launch_bwd_prequant(
     h_mat = _get_hadamard_matrix(do_in.device, torch.bfloat16) if hadamard else None
     h_arg = h_mat if h_mat is not None else do_in
 
+    from .fp8_sm120_csrc import is_backward_available, try_backward
+
+    use_native_skip = _skip_native_trans_enabled() and is_backward_available(do_in.device)
     do8, do8t, dos, _ = _quant_bshd_fp8_pad(
         do_in,
         128,
         _BWD_DO_MAX,
         hadamard=h_mat,
         write_normal=True,
-        write_trans=True,
+        write_trans=not use_native_skip,
     )
-    assert do8 is not None and do8t is not None
+    assert do8 is not None
 
     delta = torch.empty((batch, num_heads, m_pad), device=do_in.device, dtype=torch.float32)
     nb64 = m_pad // 64
@@ -973,10 +1052,16 @@ def _launch_bwd_prequant(
     dq = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
     dk = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
     dv = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
-    from .fp8_sm120_csrc import try_backward
-
     if try_backward(q8, q8t, k8, k8t, v8, do8, do8t, qs, ks, vs, dos, lse, delta, dq, dk, dv, hadamard=hadamard):
         return dq, dk, dv
+
+    # Runtime fallback to Triton: materialize any skipped transpose tensors safely.
+    if q8t is None:
+        q8t = q8.transpose(-1, -2).contiguous()
+    if k8t is None:
+        k8t = k8.transpose(-1, -2).contiguous()
+    if do8t is None:
+        do8t = do8.transpose(-1, -2).contiguous()
 
     sm_scale = 1.0 / math.sqrt(head_dim)
     sm_scale_log2 = sm_scale * 1.4426950408889634
@@ -1235,11 +1320,15 @@ class _CachedSM120FP8Attention(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, query: Tensor, key: Tensor, value: Tensor, cache: Any, hadamard: bool) -> Tensor:
         if cache.state is None:
-            out, *_rest, lse = _launch_fwd(query, key, value, hadamard=hadamard, save_lse=True, save_for_bwd=False)
-            cache.state = (out, lse)
-        out, lse = cache.state
+            meta: dict[str, Tensor] | None = {} if _meta_cache_enabled() else None
+            out, *_rest, lse = _launch_fwd(
+                query, key, value, hadamard=hadamard, save_lse=True, save_for_bwd=False, cache_meta_out=meta
+            )
+            cache.state = (out, lse, meta if (meta and "k_mean" in meta) else None)
+        out, lse, meta = cache.state
         ctx.cache = cache
         ctx.hadamard = hadamard
+        ctx.meta = meta
         ctx.save_for_backward(query, key, value, out, lse)
         return out.view_as(out)
 
@@ -1256,21 +1345,60 @@ class _CachedSM120FP8Attention(torch.autograd.Function):
                     None,
                     None,
                 )
+            from .fp8_sm120_csrc import is_backward_available
+
             hadamard = ctx.hadamard
+            meta = ctx.meta
             q_in = _ensure_last_dim_contiguous(query)
             k_in = _ensure_last_dim_contiguous(key)
             v_in = _ensure_last_dim_contiguous(value)
             h_mat = _get_hadamard_matrix(q_in.device, torch.bfloat16) if hadamard else None
-            k_mean = _fast_k_mean_bshd(k_in)
-            q8, q8t, qs, _ = _quant_bshd_fp8_pad(q_in, 128, _QK_FP8_MAX, hadamard=h_mat, write_normal=True, write_trans=True)
-            k8, k8t, ks, _ = _quant_bshd_fp8_pad(
-                k_in, 128, _QK_FP8_MAX, smooth_mean=k_mean, hadamard=h_mat, write_normal=True, write_trans=True
-            )
-            v8, _, vs, _ = _quant_bshd_head_pad(v_in, _V_FP8_MAX, hadamard=h_mat, write_normal=True, write_trans=False)
-            assert q8 is not None and q8t is not None and k8 is not None and k8t is not None and v8 is not None
+            write_trans = not (_skip_native_trans_enabled() and is_backward_available(q_in.device))
+            if meta is not None:
+                k_mean = meta["k_mean"]
+                q8, q8t, qs, _ = _quant_bshd_fp8_pad(
+                    q_in,
+                    128,
+                    _QK_FP8_MAX,
+                    hadamard=h_mat,
+                    write_normal=True,
+                    write_trans=write_trans,
+                    precomputed_amax=meta["q_amax"],
+                    precomputed_scales=meta["qs"],
+                )
+                k8, k8t, ks, _ = _quant_bshd_fp8_pad(
+                    k_in,
+                    128,
+                    _QK_FP8_MAX,
+                    smooth_mean=k_mean,
+                    hadamard=h_mat,
+                    write_normal=True,
+                    write_trans=write_trans,
+                    precomputed_amax=meta["k_amax"],
+                    precomputed_scales=meta["ks"],
+                )
+                v8, _, vs, _ = _quant_bshd_head_pad(
+                    v_in,
+                    _V_FP8_MAX,
+                    hadamard=h_mat,
+                    write_normal=True,
+                    write_trans=False,
+                    precomputed_scales=meta["vs"],
+                )
+            else:
+                k_mean = _fast_k_mean_bshd(k_in)
+                q8, q8t, qs, _ = _quant_bshd_fp8_pad(
+                    q_in, 128, _QK_FP8_MAX, hadamard=h_mat, write_normal=True, write_trans=write_trans
+                )
+                k8, k8t, ks, _ = _quant_bshd_fp8_pad(
+                    k_in, 128, _QK_FP8_MAX, smooth_mean=k_mean, hadamard=h_mat, write_normal=True, write_trans=write_trans
+                )
+                v8, _, vs, _ = _quant_bshd_head_pad(v_in, _V_FP8_MAX, hadamard=h_mat, write_normal=True, write_trans=False)
+            assert q8 is not None and k8 is not None and v8 is not None
             dq, dk, dv = _launch_bwd_prequant(grad_output, out, q8, q8t, k8, k8t, v8, qs, ks, vs, lse, hadamard=hadamard)
             return dq, dk, dv, None, None
         finally:
+            ctx.meta = None
             ctx.cache.state = None
 
 

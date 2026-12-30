@@ -90,6 +90,56 @@ def test_validation():
     with pytest.raises(ValueError, match="strides"):
         _native._validate((*args[:13], *(torch.empty(1, 129, 2, 256, dtype=torch.bfloat16)[..., ::2],) * 3))
 
+    # Optional transpose slots (1, 3, 6) may be None when native PTX backward is active;
+    # required tensors must still reject None.
+    opt_none = tuple(None if i in (1, 3, 6) else t for i, t in enumerate(args))
+    with pytest.raises(ValueError, match="CUDA"):
+        _native._validate(opt_none)
+    for req_idx in (0, 2, 4, 5, 13):
+        bad = list(opt_none)
+        bad[req_idx] = None
+        with pytest.raises(ValueError, match="None"):
+            _native._validate(tuple(bad))
+
+
+def test_is_backward_available_and_fallback_materializes_transposes(monkeypatch):
+    a = _args()
+    assert _native.is_backward_available(torch.device("cpu")) is False
+    monkeypatch.setenv("H3_FP8_ATTN_NATIVE_BWD", "0")
+    assert _native.is_backward_available(torch.device("cuda:0")) is False
+
+    # Force skip-transpose path on, pretend native is available during quantization,
+    # then make try_backward return False to exercise Triton transpose materialization.
+    monkeypatch.setenv("H3_FP8_ATTN_NATIVE_BWD", "1")
+    monkeypatch.setenv("H3_FP8_ATTN_SKIP_NATIVE_TRANS", "1")
+    from musubi_tuner.minimax_h3 import fp8_sm120_csrc
+
+    monkeypatch.setattr(fp8_sm120_csrc, "is_backward_available", lambda _dev: True)
+    monkeypatch.setattr(fp8_sm120_csrc, "try_backward", lambda *_a, **_kw: False)
+    monkeypatch.setattr(attn, "_ensure_triton_allocator", lambda: None)
+    monkeypatch.setattr(attn, "_quant_bshd_fp8_pad", lambda *args, **kwargs: (a[5], None, a[10], 128))
+    captured_dkdv = []
+    captured_dq = []
+    delta_k = Mock()
+    monkeypatch.setattr(attn, "_bwd_delta_bshd_kernel", {(2, 2): delta_k, (1, 2): delta_k}, raising=False)
+    dkdv_fn = lambda *ka, **kw: captured_dkdv.append(ka)
+    dq_fn = lambda *ka, **kw: captured_dq.append(ka)
+    monkeypatch.setattr(attn, "_bwd_dkdv_tma_kernel", {(2, 2): dkdv_fn, (1, 2): dkdv_fn}, raising=False)
+    monkeypatch.setattr(attn, "_bwd_dq_tma_kernel", {(2, 2): dq_fn, (1, 2): dq_fn}, raising=False)
+
+    attn._launch_bwd_prequant(a[13], a[13], a[0], None, a[2], None, a[4], *a[7:10], a[11], hadamard=False)
+    assert delta_k.call_count == 1
+    assert len(captured_dkdv) == 1 and len(captured_dq) == 1
+    # Transposed q8t / k8t / do8t must be materialized as contiguous [B, H, 128, M].
+    trans_tensors = [
+        t
+        for call in (captured_dkdv[0], captured_dq[0])
+        for t in call
+        if isinstance(t, torch.Tensor) and t.shape == (1, 2, 128, 128)
+    ]
+    assert len(trans_tensors) >= 3
+    assert all(t.is_contiguous() and t.dtype == torch.float8_e4m3fn for t in trans_tensors)
+
 
 @pytest.mark.parametrize("error", [None, FileNotFoundError("nvcc"), RuntimeError("compile")])
 def test_triton_fallback(monkeypatch, caplog, error):
