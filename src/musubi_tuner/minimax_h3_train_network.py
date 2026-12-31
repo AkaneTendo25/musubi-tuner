@@ -7101,6 +7101,14 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             transformer.enable_fused_elementwise()
         if getattr(args, "h3_fused_trainable_adaln", False):
             transformer.enable_fused_trainable_adaln()
+        if getattr(args, "h3_bf16_residual", False):
+            if getattr(args, "mixed_precision", None) != "bf16":
+                logger.warning(
+                    "--h3_bf16_residual is intended for --mixed_precision bf16 with BF16 weights; "
+                    "current mixed_precision=%s will only affect BF16 tensors and weights",
+                    getattr(args, "mixed_precision", None),
+                )
+            transformer.enable_bf16_residual()
         set_swiglu_chunk_rows = getattr(transformer, "set_swiglu_chunk_rows", None)
         if callable(set_swiglu_chunk_rows):
             set_swiglu_chunk_rows(getattr(args, "h3_swiglu_chunk_rows", 0))
@@ -13618,6 +13626,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             "ss_h3_linear_cache_mode": str(getattr(args, "h3_linear_cache_mode", "ffn_out")),
             "ss_h3_varlen_padding": str(bool(getattr(args, "h3_varlen_padding", False))),
             **({"ss_h3_fused_trainable_adaln": "True"} if getattr(args, "h3_fused_trainable_adaln", False) else {}),
+            **({"ss_h3_bf16_residual": "True"} if getattr(args, "h3_bf16_residual", False) else {}),
             "ss_h3_fused_indexed_adaln": str(args.h3_fused_indexed_adaln),
             "ss_h3_fused_swiglu": str(args.h3_fused_swiglu),
             "ss_h3_fused_elementwise": str(getattr(args, "h3_fused_elementwise", False)),

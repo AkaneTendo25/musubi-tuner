@@ -13,7 +13,7 @@ from functools import lru_cache
 from .h3_fft_advanced import H3_FFT_ADVANCED_FLAGS
 
 # Run-specific CLI options without persistent dashboard fields.
-TRAINING_CLI_ONLY = frozenset({"resume_lr_policy", "h3_activation_offload_max_pinned_mb"})
+TRAINING_CLI_ONLY = frozenset({"resume_lr_policy", "h3_activation_offload_max_pinned_mb", "h3_bf16_residual"})
 DENSE_CLI_ONLY = frozenset({"h3_resume_precision_transition", "h3_quartet2_replay_cache"})
 
 _TIERS = ("basic", "advanced", "research")

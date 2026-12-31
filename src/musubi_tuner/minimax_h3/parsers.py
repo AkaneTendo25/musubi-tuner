@@ -1836,6 +1836,15 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         ),
     )
     parser.add_argument(
+        "--h3_bf16_residual",
+        action="store_true",
+        help=(
+            "keep the packed H3 residual stream and main-block RMSNorm outputs in BF16 under BF16 autocast when both "
+            "hidden states and norm weights are BF16 (preserving FP32 RoPE cos/sin and final-layer norm); reduces "
+            "checkpointed residual memory and elementwise traffic at the cost of BF16 residual rounding"
+        ),
+    )
+    parser.add_argument(
         "--h3_compile_attention",
         choices=("inline", "auto", "opaque"),
         default="inline",

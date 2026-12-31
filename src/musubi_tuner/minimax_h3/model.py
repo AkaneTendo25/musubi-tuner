@@ -100,6 +100,13 @@ _CUDNN_AUTO_MIN_SEQUENCE = 1024
 _H3_NULL_PROFILE_SCOPE = nullcontext()
 
 
+def _bf16_rms_norm(norm: nn.RMSNorm, hidden_states: torch.Tensor) -> torch.Tensor:
+    if hidden_states.dtype == torch.bfloat16 and (norm.weight is None or norm.weight.dtype == torch.bfloat16):
+        with torch.amp.autocast(hidden_states.device.type, enabled=False):
+            return norm(hidden_states)
+    return norm(hidden_states)
+
+
 def _use_native_residual_boundary(
     fused_elementwise, fused_indexed_adaln, adaln_indices, weight=None, shift=None, scale=None, hidden_states=None
 ) -> bool:
@@ -1123,6 +1130,7 @@ class MiniMaxH3TokenRefiner(nn.Module):
         super().__init__()
         self.blocks = nn.ModuleList([MiniMaxH3TokenRefinerBlock(config, attention_mode) for _ in range(config.num_refiner_layers)])
         self.final_norm = nn.RMSNorm(config.hidden_size, eps=config.final_norm_eps)
+        self.bf16_residual = False
 
     def forward(
         self,
@@ -1142,6 +1150,8 @@ class MiniMaxH3TokenRefiner(nn.Module):
                     hidden_states = block(hidden_states)
                 else:
                     hidden_states = block(hidden_states, attention_mask, attention_mask_is_padding)
+        if self.bf16_residual:
+            return _bf16_rms_norm(self.final_norm, hidden_states)
         return self.final_norm(hidden_states)
 
 
@@ -1170,6 +1180,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
         self.fused_indexed_adaln = False
         self.fused_trainable_adaln = False
         self.fused_elementwise = False
+        self.bf16_residual = False
 
     def _norm_and_modulate(
         self,
@@ -1196,7 +1207,7 @@ class MiniMaxH3TransformerBlock(nn.Module):
             )
             if fused is not None:
                 return fused
-        normalized = norm(hidden_states)
+        normalized = _bf16_rms_norm(norm, hidden_states) if self.bf16_residual else norm(hidden_states)
         # Advanced indexing, not index_select: it gathers with the same values
         # for the shared [sequence] indices and additionally accepts the
         # per-item [batch, sequence] indices a layout-homogeneous batch builds.
@@ -1381,6 +1392,7 @@ class MiniMaxH3Transformer(nn.Module):
         self.linear_cache_offloader: LinearOutputOffloader | None = None
         self._linear_cache_enabled_blocks: set[int] = set()
         self.bf16_tma_dw = False
+        self.bf16_residual = False
         self._checkpoint_saved = SavedActivations()
         self._checkpointed_blocks = 0
         self.activation_cpu_offloading = False
@@ -1688,6 +1700,14 @@ class MiniMaxH3Transformer(nn.Module):
         """AdaLN modulation and gated residuals as ``addcmul`` (one rounding instead of two)."""
         for block in self.blocks:
             block.fused_elementwise = True
+
+    def enable_bf16_residual(self) -> None:
+        """Keep the packed residual stream and main-block RMSNorm outputs in BF16 under BF16 autocast."""
+        self.bf16_residual = True
+        self.token_refiner.bf16_residual = True
+        for block in self.blocks:
+            block.bf16_residual = True
+        self.clear_refiner_cache()
 
     def set_compile_opaque_attention(self, enabled: bool) -> None:
         """Hide the attention kernel call from Dynamo (see ``MiniMaxH3Attention._attention_core_opaque``)."""
@@ -2313,6 +2333,7 @@ class MiniMaxH3Transformer(nn.Module):
             torch.is_grad_enabled(),
             torch.is_inference_mode_enabled(),
             self.training,
+            bool(getattr(self.token_refiner, "bf16_residual", False)),
             tuple(modes),
             tuple(versions),
         )
@@ -2417,8 +2438,10 @@ class MiniMaxH3Transformer(nn.Module):
         self._last_text_is_padding = text_is_padding
         self._last_seq_len = int(sequence_length)
         # RoPE is shared by all 50 blocks. Cast it once here instead of casting
-        # cos/sin independently for Q and K inside every attention call.
-        rotary_emb = tuple(component.to(hidden_states.dtype) for component in rotary_emb)
+        # cos/sin independently for Q and K inside every attention call. Under
+        # BF16 residual mode keep cos/sin in FP32 to preserve rotary precision.
+        if not (self.bf16_residual and hidden_states.dtype == torch.bfloat16):
+            rotary_emb = tuple(component.to(hidden_states.dtype) for component in rotary_emb)
 
         timestep_embedding = self._time_embedding(timestep)
         adaln_indices = timestep_indices * MINIMAX_H3_MODALITY_COUNT + token_tags.clamp(min=0)
