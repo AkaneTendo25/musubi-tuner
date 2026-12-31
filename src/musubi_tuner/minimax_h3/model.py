@@ -38,6 +38,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from musubi_tuner.minimax_h3.attention_cache import AttentionCache, attention_cache_context, cached_attention
+from musubi_tuner.minimax_h3.lora_triton_up_add import LoraLxCache, lora_lx_cache_context
 from musubi_tuner.minimax_h3.linear_cache import (
     LINEAR_CACHE_TAGS,
     LinearOutputOffloader,
@@ -117,7 +118,7 @@ def h3_profile_scope(name: str) -> AbstractContextManager:
     context enter per label -- negligible next to its compute. Inside a ``torch.compile``
     region Dynamo treats both as null contexts, and a checkpointed block simply re-enters the
     label on recompute."""
-    if getattr(torch.autograd.profiler, "_is_profiler_enabled", False):
+    if not torch.compiler.is_compiling() and getattr(torch.autograd.profiler, "_is_profiler_enabled", False):
         return torch.profiler.record_function(name)
     return _H3_NULL_PROFILE_SCOPE
 
@@ -1921,6 +1922,7 @@ class MiniMaxH3Transformer(nn.Module):
                 block_index,
                 frozenset(LINEAR_CACHE_TAGS[self.linear_cache_mode]),
             )
+        lx_cache = None if self.activation_cpu_offloading else LoraLxCache()
 
         def forward(value: torch.Tensor) -> torch.Tensor:
             # The dense trainable ring advances from forward order to reverse
@@ -1935,6 +1937,7 @@ class MiniMaxH3Transformer(nn.Module):
                 self._quartet2_block_scope(quartet_token, maxima),
                 attention_cache_context(cache),
                 linear_cache_context(lin_cache),
+                lora_lx_cache_context(lx_cache),
                 mxfp8_replay_scope_context(mx_scope),
             ):
                 return block(

@@ -454,3 +454,703 @@ def test_triton_up_add_split_cuda_parity_and_fullgraph_compile(split_dims: list[
     assert "h3_lora::triton_up_add_split" in op_names, f"expected triton_up_add_split dispatch, saw {sorted(op_names)[:20]}"
     out_m.sum().backward()
     assert x.grad is not None
+
+
+def test_lora_lx_cache_checkpoint_recompute_cpu_parity_and_lifecycle() -> None:
+    """LoraLxCache skips down-projection GEMM on checkpoint recompute with bit-exact parity."""
+    from musubi_tuner.minimax_h3.lora_triton_up_add import LoraLxCache, lora_lx_cache_context
+
+    for split_dims, nora in ((None, "off"), (None, "forward"), ([64, 64], "off")):
+        (ref_base, ref_lora), (cand_base, cand_lora) = _make_pair(
+            in_dim=64,
+            out_dim=128,
+            rank=16,
+            nora=nora,
+            base_dtype=torch.float32,
+            adapter_dtype=torch.float32,
+            device="cpu",
+            split_dims=split_dims,
+        )
+        torch.manual_seed(77)
+        x_ref = torch.randn(2, 11, 64, requires_grad=True)
+        x_cand = x_ref.detach().clone().requires_grad_(True)
+        grad = torch.randn(2, 11, 128)
+
+        y_ref = checkpoint(ref_base, x_ref, use_reentrant=False)
+        y_ref.backward(grad)
+
+        lx_cache = LoraLxCache()
+
+        def _run_cached(inp):
+            with lora_lx_cache_context(lx_cache):
+                return cand_base(inp)
+
+        y_cand = checkpoint(_run_cached, x_cand, use_reentrant=False)
+        expected_entries = 1 if split_dims is None else len(split_dims)
+        assert lx_cache.recorded is True
+        assert len(lx_cache.entries) == expected_entries
+        assert lx_cache.recompute_hits == 0
+
+        y_cand.backward(grad)
+        assert lx_cache.recompute_hits == expected_entries
+        assert lx_cache._cursor == expected_entries
+        assert lx_cache._invalidated is False
+
+        torch.testing.assert_close(y_cand, y_ref, rtol=0, atol=0)
+        torch.testing.assert_close(x_cand.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+        if split_dims is None:
+            torch.testing.assert_close(cand_lora.lora_down.weight.grad, ref_lora.lora_down.weight.grad, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(cand_lora.lora_up.weight.grad, ref_lora.lora_up.weight.grad, rtol=1e-5, atol=1e-5)
+        else:
+            for d_c, d_r, u_c, u_r in zip(cand_lora.lora_down, ref_lora.lora_down, cand_lora.lora_up, ref_lora.lora_up):
+                torch.testing.assert_close(d_c.weight.grad, d_r.weight.grad, rtol=1e-5, atol=1e-5)
+                torch.testing.assert_close(u_c.weight.grad, u_r.weight.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_lora_lx_cache_edge_cases_hooks_exception_and_empty_fallback(monkeypatch) -> None:
+    """Hooks/module_dropout bypass cached_down, exceptions keep recorded=False, empty queue falls back."""
+    from musubi_tuner.minimax_h3.lora_triton_up_add import LoraLxCache, lora_lx_cache_context
+
+    # 1. Exception inside forward leaves recorded=False and resets ContextVar cleanly.
+    lx_cache = LoraLxCache()
+    with pytest.raises(RuntimeError, match="boom"):
+        with lora_lx_cache_context(lx_cache):
+            raise RuntimeError("boom")
+    assert lx_cache.recorded is False
+    assert lora_triton_up_add._active_lora_lx_cache.get() is None
+
+    # 2. Forward hook on lora_down must bypass cached_down so hook still observes the Linear call.
+    (ref_base, _), (cand_base, cand_lora) = _make_pair(device="cpu", base_dtype=torch.float32, adapter_dtype=torch.float32)
+    seen = []
+    handle = cand_lora.lora_down.register_forward_hook(lambda _m, _inp, out: seen.append(out.shape))
+    try:
+        lx_cache2 = LoraLxCache()
+        x = torch.randn(1, 5, 64)
+        with lora_lx_cache_context(lx_cache2):
+            y = cand_base(x)
+        torch.testing.assert_close(y, ref_base(x), rtol=0, atol=0)
+        assert seen == [(1, 5, 16)]
+        assert len(lx_cache2.entries) == 0
+    finally:
+        handle.remove()
+
+    # 3. Repeated backward (retain_graph=True) replays cleanly via per-replay cursor reset.
+    (ref_base3, _), (cand_base3, _) = _make_pair(device="cpu", base_dtype=torch.float32, adapter_dtype=torch.float32)
+    x_c = torch.randn(1, 7, 64, requires_grad=True)
+    x_r = x_c.detach().clone().requires_grad_(True)
+    lx_cache3 = LoraLxCache()
+
+    def _run3(inp):
+        with lora_lx_cache_context(lx_cache3):
+            return cand_base3(inp)
+
+    y_c = checkpoint(_run3, x_c, use_reentrant=False)
+    y_r = checkpoint(ref_base3, x_r, use_reentrant=False)
+    y_c.sum().backward(retain_graph=True)
+    y_r.sum().backward(retain_graph=True)
+    assert lx_cache3.recompute_hits == 1
+    assert lx_cache3._invalidated is False
+    # Second backward resets cursor to 0 and replays the same entry cleanly.
+    y_c.sum().backward()
+    y_r.sum().backward()
+    assert lx_cache3.recompute_hits == 2
+    assert lx_cache3._invalidated is False
+    torch.testing.assert_close(x_c.grad, x_r.grad, rtol=1e-5, atol=1e-5)
+
+    # 4. Silent misassociation guard: two projections with identical metadata replayed out of order
+    # must fail closed (invalidate cache and recompute both cleanly) without consuming each other's Lx.
+    torch.manual_seed(101)
+    lin_a = nn.Linear(64, 128, bias=False)
+    lin_b = nn.Linear(64, 128, bias=False)
+    mod_a = LoRAModule("lora_unet_blocks_0_proj_a", lin_a, multiplier=1.0, lora_dim=16, alpha=16.0)
+    mod_b = LoRAModule("lora_unet_blocks_0_proj_b", lin_b, multiplier=1.0, lora_dim=16, alpha=16.0)
+    for mod in (mod_a, mod_b):
+        nn.init.normal_(mod.lora_up.weight, std=0.05)
+        mod.lora_triton_up_add = True
+        mod.apply_to()
+
+    x_in = torch.randn(1, 5, 64)
+    lx_a_ref = torch.mm(x_in.reshape(-1, 64), mod_a.lora_down.weight.t()).view(1, 5, 16)
+    lx_b_ref = torch.mm(x_in.reshape(-1, 64), mod_b.lora_down.weight.t()).view(1, 5, 16)
+    assert not torch.allclose(lx_a_ref, lx_b_ref)
+
+    mis_cache = LoraLxCache()
+    with torch.no_grad():
+        with lora_lx_cache_context(mis_cache):
+            _ = mod_a._down_forward(mod_a.lora_down, x_in)
+            _ = mod_b._down_forward(mod_b.lora_down, x_in)
+    assert mis_cache.recorded is True and len(mis_cache.entries) == 2
+
+    # Replay in swapped order [B, A]: must invalidate on first mismatch and recompute exact activations.
+    with lora_lx_cache_context(mis_cache):
+        got_b = mod_b._down_forward(mod_b.lora_down, x_in)
+        got_a = mod_a._down_forward(mod_a.lora_down, x_in)
+    assert mis_cache._invalidated is True
+    assert mis_cache.invalidations == 1
+    assert mis_cache.recompute_hits == 0
+    assert len(mis_cache.entries) == 0
+    torch.testing.assert_close(got_b, lx_b_ref, rtol=0, atol=0)
+    torch.testing.assert_close(got_a, lx_a_ref, rtol=0, atol=0)
+
+    # 5. Partial replay abort followed by full replay resets cursor to 0 (no stale suffix consumed).
+    part_cache = LoraLxCache()
+    with torch.no_grad():
+        with lora_lx_cache_context(part_cache):
+            _ = mod_a._down_forward(mod_a.lora_down, x_in)
+            _ = mod_b._down_forward(mod_b.lora_down, x_in)
+    with pytest.raises(RuntimeError, match="abort_mid_replay"):
+        with lora_lx_cache_context(part_cache):
+            got_a1 = mod_a._down_forward(mod_a.lora_down, x_in)
+            torch.testing.assert_close(got_a1, lx_a_ref, rtol=0, atol=0)
+            raise RuntimeError("abort_mid_replay")
+    assert part_cache.recompute_hits == 1 and part_cache._invalidated is False
+    with lora_lx_cache_context(part_cache):
+        got_a2 = mod_a._down_forward(mod_a.lora_down, x_in)
+        got_b2 = mod_b._down_forward(mod_b.lora_down, x_in)
+    assert part_cache.recompute_hits == 3 and part_cache._invalidated is False
+    torch.testing.assert_close(got_a2, lx_a_ref, rtol=0, atol=0)
+    torch.testing.assert_close(got_b2, lx_b_ref, rtol=0, atol=0)
+
+    # 6. Block-relative cache keys share FX graph strings across blocks while staying distinct within a block.
+    lin_blk45 = nn.Linear(64, 128, bias=False)
+    mod_a_blk45 = LoRAModule("lora_unet_blocks_45_proj_a", lin_blk45, multiplier=1.0, lora_dim=16, alpha=16.0)
+    assert mod_a.lora_down._h3_lx_cache_key == mod_a_blk45.lora_down._h3_lx_cache_key
+    assert mod_a.lora_down._h3_lx_cache_key != mod_b.lora_down._h3_lx_cache_key
+
+    # 7. FP32 input under BF16 autocast (e.g. RMSNorm+modulate -> qkv_proj/fc1) hits LoraLxCache cleanly.
+    (ref_fp32, ref_lora_fp32), (cand_fp32, cand_lora_fp32) = _make_pair(
+        device="cpu", base_dtype=torch.bfloat16, adapter_dtype=torch.float32
+    )
+    x_fp32_c = torch.randn(1, 7, 64, dtype=torch.float32, requires_grad=True)
+    x_fp32_r = x_fp32_c.detach().clone().requires_grad_(True)
+    fp32_cache = LoraLxCache()
+
+    def _run_fp32(inp):
+        with lora_lx_cache_context(fp32_cache):
+            return cand_fp32(inp)
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        y_fp32_c = checkpoint(_run_fp32, x_fp32_c, use_reentrant=False)
+        y_fp32_r = checkpoint(ref_fp32, x_fp32_r, use_reentrant=False)
+    y_fp32_c.float().sum().backward()
+    y_fp32_r.float().sum().backward()
+    assert fp32_cache.recompute_hits == 1 and not fp32_cache._invalidated
+    torch.testing.assert_close(y_fp32_c, y_fp32_r, rtol=0, atol=0)
+    torch.testing.assert_close(x_fp32_c.grad, x_fp32_r.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(cand_lora_fp32.lora_down.weight.grad, ref_lora_fp32.lora_down.weight.grad, rtol=1e-2, atol=1e-2)
+
+
+def test_frozen_nvfp4_custom_op_zero_graph_breaks_with_linear_cache() -> None:
+    """h3_frozen::linear_fwd + linear_bwd_dx compile with fullgraph=True even when linear_cache_tag is set."""
+    from musubi_tuner.minimax_h3.linear_cache import (
+        LINEAR_CACHE_TAGS,
+        LinearOutputOffloader,
+        linear_cache_context,
+        wrap_cached_linear,
+    )
+
+    torch.manual_seed(53)
+    base = nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)
+    payload = frozen_nvfp4.pack_weight(base.weight.detach())
+    frozen_nvfp4.prepare_linear(base, payload)
+    wrap_cached_linear(base, "fc1")
+    assert base._h3_linear_cache_tag == "fc1"
+
+    x = torch.randn(2, 9, 64, dtype=torch.bfloat16, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+
+    # Eager reference without linear cache.
+    y_ref = base(x_ref)
+    y_ref.float().sum().backward()
+
+    # Check dynamo graph break count == 0 via torch._dynamo.explain.
+    torch._dynamo.reset()
+    explained = torch._dynamo.explain(base)(x.detach().clone())
+    assert explained.graph_break_count == 0, f"unexpected graph breaks: {explained.break_reasons}"
+
+    # Verify compiled (AOTAutograd fullgraph) linear_cache record + replay works bit-exact on CPU.
+    torch._dynamo.reset()
+    compiled_base = torch.compile(base, backend="aot_eager", fullgraph=True)
+    offloader = LinearOutputOffloader(dtype_mode="bf16", max_ram_gib=0.5)
+    offloader.begin_forward()
+    block_cache = offloader.make_block_cache(0, frozenset(LINEAR_CACHE_TAGS["ffn_out"]))
+
+    def _run_block(inp):
+        with linear_cache_context(block_cache):
+            return compiled_base(inp)
+
+    y_cached = checkpoint(_run_block, x, use_reentrant=False)
+    assert block_cache._recorded is True
+    assert offloader.recompute_hits == 0
+    y_cached.float().sum().backward()
+    assert offloader.recompute_hits == 1
+    torch.testing.assert_close(y_cached, y_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x.grad, x_ref.grad, rtol=0, atol=0)
+
+    # Verify compiled (AOTAutograd fullgraph) streamed-payload snapshot survives ring-slot overwrite
+    # between forward and backward (guards against min-cut rematerialization/elision of payload.clone).
+    lin_str = nn.Linear(64, 128, bias=True, dtype=torch.bfloat16)
+    lin_str.bias.data.copy_(base.bias.data)
+    frozen_nvfp4.prepare_linear(lin_str, payload.clone())
+    lin_str._musubi_h2d_streamed_weight = True
+    payload_other = frozen_nvfp4.pack_weight(torch.randn(128, 64, dtype=torch.bfloat16))
+    x_str = x_ref.detach().clone().requires_grad_(True)
+    torch._dynamo.reset()
+    comp_str = torch.compile(lin_str, backend="aot_eager", fullgraph=True)
+    y_str = comp_str(x_str)
+    lin_str.weight.data.copy_(payload_other)
+    y_str.float().sum().backward()
+    torch.testing.assert_close(y_str, y_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x_str.grad, x_ref.grad, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or lora_triton_up_add.triton is None,
+    reason="CUDA + Triton required for compiled frozen_nvfp4 Inductor streamed/cache regression",
+)
+def test_frozen_nvfp4_custom_op_cuda_inductor_streamed_overwrite_and_linear_cache() -> None:
+    """Under CUDA Inductor fullgraph=True, streamed snapshot survives overwrite and linear_cache hits."""
+    from musubi_tuner.minimax_h3.linear_cache import (
+        LINEAR_CACHE_TAGS,
+        LinearOutputOffloader,
+        linear_cache_context,
+        wrap_cached_linear,
+    )
+
+    torch.manual_seed(57)
+    device = torch.device("cuda")
+    lin_ref = nn.Linear(64, 128, bias=True, device=device, dtype=torch.bfloat16)
+    p1 = frozen_nvfp4.pack_weight(lin_ref.weight.detach())
+    p2 = frozen_nvfp4.pack_weight(torch.randn(128, 64, device=device, dtype=torch.bfloat16))
+    frozen_nvfp4.prepare_linear(lin_ref, p1.clone())
+
+    x_ref = torch.randn(2, 13, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+    y_ref = lin_ref(x_ref)
+    y_ref.float().sum().backward()
+
+    # 1. Compiled streamed overwrite regression (full Inductor).
+    lin_str = nn.Linear(64, 128, bias=True, device=device, dtype=torch.bfloat16)
+    lin_str.bias.data.copy_(lin_ref.bias.data)
+    frozen_nvfp4.prepare_linear(lin_str, p1.clone())
+    lin_str._musubi_h2d_streamed_weight = True
+    x_str = x_ref.detach().clone().requires_grad_(True)
+    torch._dynamo.reset()
+    comp_str = torch.compile(lin_str, fullgraph=True)
+    y_str = comp_str(x_str)
+    lin_str.weight.data.copy_(p2)
+    y_str.float().sum().backward()
+    torch.testing.assert_close(y_str, y_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x_str.grad, x_ref.grad, rtol=0, atol=0)
+
+    # 2. Compiled checkpoint + linear_cache record/replay (full Inductor).
+    lin_lc = nn.Linear(64, 128, bias=True, device=device, dtype=torch.bfloat16)
+    lin_lc.bias.data.copy_(lin_ref.bias.data)
+    frozen_nvfp4.prepare_linear(lin_lc, p1.clone())
+    wrap_cached_linear(lin_lc, "fc1")
+    x_lc = x_ref.detach().clone().requires_grad_(True)
+    torch._dynamo.reset()
+    comp_lc = torch.compile(lin_lc, fullgraph=True)
+    offloader = LinearOutputOffloader(dtype_mode="bf16", max_ram_gib=0.5)
+    offloader.begin_forward()
+    block_cache = offloader.make_block_cache(0, frozenset(LINEAR_CACHE_TAGS["ffn_out"]))
+
+    def _run_lc(inp):
+        with linear_cache_context(block_cache):
+            return comp_lc(inp)
+
+    y_lc = checkpoint(_run_lc, x_lc, use_reentrant=False)
+    assert block_cache._recorded is True and offloader.recompute_hits == 0
+    y_lc.float().sum().backward()
+    assert offloader.recompute_hits == 1
+    torch.testing.assert_close(y_lc, y_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x_lc.grad, x_ref.grad, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or lora_triton_up_add.triton is None,
+    reason="CUDA + Triton required for fused dLx+dB backward tests",
+)
+@pytest.mark.parametrize("shape", [(197, 384), (1537, 397)])
+@pytest.mark.parametrize("rank", [1, 7, 16, 24, 32, 48, 64, 96, 128, 256])
+@pytest.mark.parametrize("strided_g", [False, True])
+def test_triton_up_bwd_dlx_db_cuda_parity_and_determinism(shape: tuple[int, int], rank: int, strided_g: bool) -> None:
+    """Fused Triton dLx+dB matches cuBLAS BF16 GEMM (bounded ULP) across odd N-tails, cyclic M-tiles, and ranks 1..256."""
+    m, n = shape
+    torch.manual_seed(300 + rank + n)
+    device = torch.device("cuda")
+    if strided_g:
+        g_full = torch.randn(m, n * 3, device=device, dtype=torch.bfloat16)
+        g2 = g_full[:, n : 2 * n]
+        assert not g2.is_contiguous() and g2.stride(1) == 1
+    else:
+        g2 = torch.randn(m, n, device=device, dtype=torch.bfloat16)
+    lx2 = torch.randn(m, rank, device=device, dtype=torch.bfloat16)
+    b2 = torch.randn(n, rank, device=device, dtype=torch.bfloat16)
+
+    dlx_got, db_got = lora_triton_up_add._triton_up_bwd_dlx_db_op(g2, lx2, b2)
+    assert dlx_got.dtype == torch.bfloat16 and dlx_got.shape == (m, rank)
+    assert db_got.dtype == torch.bfloat16 and db_got.shape == (n, rank)
+
+    # Compare directly against cuBLAS with strict FP32 accumulation (allow_bf16_reduced_precision_reduction=False)
+    # and the exact FP32-rounded-to-BF16 oracle. PyTorch's default reduced-precision BF16 split-K reduction in cuBLAS
+    # can introduce multi-ULP rounding noise on odd shapes while our Triton kernel reduces in FP32.
+    prev_red = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    try:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        dlx_cublas = torch.mm(g2, b2)
+        db_cublas = torch.mm(g2.t(), lx2)
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev_red
+    dlx_fp32 = g2.float() @ b2.float()
+    db_fp32 = g2.float().t() @ lx2.float()
+    dlx_fp32_bf16 = dlx_fp32.to(torch.bfloat16)
+    db_fp32_bf16 = db_fp32.to(torch.bfloat16)
+    eps_f32 = torch.finfo(torch.float32).eps
+
+    def _bf16_ulp(t: torch.Tensor) -> torch.Tensor:
+        tb = t.to(torch.bfloat16).abs()
+        nxt = torch.nextafter(tb, torch.full_like(tb, float("inf")))
+        return (nxt.float() - tb.float()).abs()
+
+    dlx_cond = g2.float().abs() @ b2.float().abs()
+    db_cond = g2.float().t().abs() @ lx2.float().abs()
+    dlx_err = (dlx_got.float() - dlx_cublas.float()).abs()
+    db_err = (db_got.float() - db_cublas.float()).abs()
+    assert torch.all(dlx_err <= _bf16_ulp(dlx_cublas) + 64.0 * eps_f32 * dlx_cond).item(), (
+        f"shape={shape} rank={rank} strided={strided_g} max_dlx_err={dlx_err.max().item()}"
+    )
+    assert torch.all(db_err <= _bf16_ulp(db_cublas) + 64.0 * eps_f32 * db_cond).item(), (
+        f"shape={shape} rank={rank} strided={strided_g} max_db_err={db_err.max().item()}"
+    )
+    assert torch.all((dlx_got.float() - dlx_fp32_bf16.float()).abs() <= _bf16_ulp(dlx_fp32_bf16) + 64.0 * eps_f32 * dlx_cond).item()
+    assert torch.all((db_got.float() - db_fp32_bf16.float()).abs() <= _bf16_ulp(db_fp32_bf16) + 64.0 * eps_f32 * db_cond).item()
+    rel_dlx = (dlx_got.float() - dlx_fp32).norm().item() / dlx_fp32.norm().clamp_min(1e-12).item()
+    rel_db = (db_got.float() - db_fp32).norm().item() / db_fp32.norm().clamp_min(1e-12).item()
+    assert rel_dlx < 1e-2, f"shape={shape} rank={rank} strided={strided_g} rel_dlx={rel_dlx}"
+    assert rel_db < 1e-2, f"shape={shape} rank={rank} strided={strided_g} rel_db={rel_db}"
+
+    # Deterministic mode and high ranks (> MAX_FUSED_BWD_LORA_RANK) must cleanly bypass the atomic Triton kernel.
+    if shape == (197, 384) and not strided_g:
+        expected_dispatch = rank <= lora_triton_up_add.MAX_FUSED_BWD_LORA_RANK
+        assert lora_triton_up_add._can_fused_bwd_dlx_db(g2, rank, torch.bfloat16, torch.float32) is expected_dispatch
+        prev = torch.are_deterministic_algorithms_enabled()
+        try:
+            torch.use_deterministic_algorithms(True, warn_only=True)
+            assert lora_triton_up_add._can_fused_bwd_dlx_db(g2, rank, torch.bfloat16, torch.float32) is False
+        finally:
+            torch.use_deterministic_algorithms(prev)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or lora_triton_up_add.triton is None,
+    reason="CUDA + Triton required for fused vs legacy equivalence tests",
+)
+@pytest.mark.parametrize("scale", [0.3, 1.0 / 3.0, 1.37])
+@pytest.mark.parametrize("cancellation", [False, True])
+def test_triton_up_bwd_dlx_db_cuda_legacy_equivalence_and_cancellation(scale: float, cancellation: bool) -> None:
+    """Category E rounding-boundary equivalence: fused vs legacy cuBLAS fallback + FP32 oracle on ordinary and split paths."""
+    torch.manual_seed(707 + (1 if cancellation else 0))
+    device = torch.device("cuda")
+    m, n, rank = 1024, 768, 16
+    eps_f32 = torch.finfo(torch.float32).eps
+
+    def _bf16_ulp(t: torch.Tensor) -> torch.Tensor:
+        tb = t.to(torch.bfloat16).abs()
+        nxt = torch.nextafter(tb, torch.full_like(tb, float("inf")))
+        return (nxt.float() - tb.float()).abs()
+
+    def _rel(a: torch.Tensor, ref: torch.Tensor) -> float:
+        return (a.float() - ref.float()).norm().item() / ref.float().norm().clamp_min(1e-12).item()
+
+    if cancellation:
+        # Balanced large +/- blocks along both M and N (and inside each 256-wide 3-way split!) plus small residual.
+        half_m = m // 2
+        chunk_n = n // 3
+        half_c = chunk_n // 2
+        g_chunks = []
+        for _ in range(3):
+            g_top = torch.randn(half_m, half_c, device=device, dtype=torch.bfloat16) * 16.0
+            g_blk = torch.cat([torch.cat([g_top, -g_top], dim=1), torch.cat([-g_top, g_top], dim=1)], dim=0)
+            g_chunks.append((g_blk + torch.randn(m, chunk_n, device=device, dtype=torch.bfloat16) * 0.25).to(torch.bfloat16))
+        g = torch.cat(g_chunks, dim=1)
+        lx_half = torch.randn(half_m, rank, device=device, dtype=torch.bfloat16) * 4.0
+        lx = (torch.cat([lx_half, lx_half], dim=0) + torch.randn(m, rank, device=device, dtype=torch.bfloat16) * 0.1).to(
+            torch.bfloat16
+        )
+        b_chunks = []
+        for _ in range(3):
+            bh = torch.randn(half_c, rank, device=device, dtype=torch.bfloat16) * 4.0
+            b_chunks.append(
+                (torch.cat([bh, bh], dim=0) + torch.randn(chunk_n, rank, device=device, dtype=torch.bfloat16) * 0.1).to(
+                    torch.bfloat16
+                )
+            )
+        b = torch.cat(b_chunks, dim=0)
+    else:
+        g = torch.randn(m, n, device=device, dtype=torch.bfloat16)
+        lx = torch.randn(m, rank, device=device, dtype=torch.bfloat16)
+        b = torch.randn(n, rank, device=device, dtype=torch.bfloat16)
+
+    # 1. Ordinary path: fused vs legacy cuBLAS fallback (forced via deterministic mode) vs FP32 oracle.
+    # Run legacy cuBLAS with strict FP32 reduction for elementwise ULP comparison (default cuBLAS BF16
+    # split-K reduction loses significant digits under cancellation, whereas our Triton kernel accumulates in FP32).
+    org = torch.randn(1, m, n, device=device, dtype=torch.bfloat16, requires_grad=True)
+    lx_f = lx.unsqueeze(0).clone().requires_grad_(True)
+    b_f = b.float().clone().requires_grad_(True)
+    out_f = lora_triton_up_add.triton_lora_up_add(org, lx_f, b_f, scale)
+    out_f.backward(g.unsqueeze(0))
+
+    org_l = org.detach().clone().requires_grad_(True)
+    lx_l = lx.unsqueeze(0).clone().requires_grad_(True)
+    b_l = b.float().clone().requires_grad_(True)
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_red = torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        out_l = lora_triton_up_add.triton_lora_up_add(org_l, lx_l, b_l, scale)
+        out_l.backward(g.unsqueeze(0))
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev_red
+        torch.use_deterministic_algorithms(prev_det)
+
+    dlx_fp32 = (g.float() @ b.float()) * scale
+    db_fp32 = (g.float().t() @ lx.float()) * scale
+    dlx_cond = (g.float().abs() @ b.float().abs()) * abs(scale)
+    db_cond = (g.float().t().abs() @ lx.float().abs()) * abs(scale)
+
+    # Elementwise bounded-ULP equivalence against strict-FP32-reduction legacy (including near-zero cancellation entries).
+    assert torch.all(
+        (lx_f.grad.squeeze(0).float() - lx_l.grad.squeeze(0).float()).abs()
+        <= 2.0 * _bf16_ulp(lx_l.grad.squeeze(0)) + 64.0 * eps_f32 * dlx_cond
+    ).item()
+    assert torch.all((b_f.grad.float() - b_l.grad.float()).abs() <= 2.0 * _bf16_ulp(b_l.grad) + 64.0 * eps_f32 * db_cond).item()
+    assert _rel(lx_f.grad.squeeze(0), dlx_fp32) <= max(_rel(lx_l.grad.squeeze(0), dlx_fp32) * 1.5, 5e-3)
+    assert _rel(b_f.grad, db_fp32) <= max(_rel(b_l.grad, db_fp32) * 1.5, 5e-3)
+
+    # 2. Split path (3-way equal split) with deliberately paired cancellation operands inside EACH split.
+    chunk_n = n // 3
+    if cancellation:
+        half_m = m // 2
+        half_c = chunk_n // 2
+        lx_s_list = []
+        b_s_list = []
+        for _ in range(3):
+            lh = torch.randn(half_m, rank, device=device, dtype=torch.bfloat16) * 4.0
+            lx_s_list.append(
+                (torch.cat([lh, lh], dim=0) + torch.randn(m, rank, device=device, dtype=torch.bfloat16) * 0.1).to(torch.bfloat16)
+            )
+            bh = torch.randn(half_c, rank, device=device, dtype=torch.bfloat16) * 4.0
+            b_s_list.append(
+                (torch.cat([bh, bh], dim=0) + torch.randn(chunk_n, rank, device=device, dtype=torch.bfloat16) * 0.1).float()
+            )
+        lx_s_base = torch.stack(lx_s_list, dim=-2).unsqueeze(0)
+        b_s_base = torch.stack(b_s_list, dim=0)
+    else:
+        lx_s_base = torch.randn(1, m, 3, rank, device=device, dtype=torch.bfloat16)
+        b_s_base = torch.randn(3, chunk_n, rank, device=device, dtype=torch.float32)
+
+    org_sf = org.detach().clone().requires_grad_(True)
+    lx_sf = lx_s_base.clone().requires_grad_(True)
+    b_sf = b_s_base.clone().requires_grad_(True)
+    out_sf = lora_triton_up_add._triton_up_add_split_op(org_sf, lx_sf, b_sf, scale)
+    out_sf.backward(g.unsqueeze(0))
+
+    org_sl = org.detach().clone().requires_grad_(True)
+    lx_sl = lx_s_base.clone().requires_grad_(True)
+    b_sl = b_s_base.clone().requires_grad_(True)
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        out_sl = lora_triton_up_add._triton_up_add_split_op(org_sl, lx_sl, b_sl, scale)
+        out_sl.backward(g.unsqueeze(0))
+    finally:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = prev_red
+        torch.use_deterministic_algorithms(prev_det)
+
+    # Explicit per-split FP32 reference matching the split pre-scaled BF16 rounding boundary + elementwise checks.
+    g_split_eff = (g.float() * scale).to(torch.bfloat16) if scale != 1.0 else g
+    for s_idx in range(3):
+        g_s = g_split_eff[:, s_idx * chunk_n : (s_idx + 1) * chunk_n]
+        b_s_bf16 = b_s_base[s_idx].to(torch.bfloat16)
+        lx_s_bf16 = lx_s_base[0, :, s_idx, :]
+        dlx_s_ref = g_s.float() @ b_s_bf16.float()
+        db_s_ref = g_s.float().t() @ lx_s_bf16.float()
+        dlx_s_cond = g_s.float().abs() @ b_s_bf16.float().abs()
+        db_s_cond = g_s.float().t().abs() @ lx_s_bf16.float().abs()
+
+        got_dlx = lx_sf.grad[0, :, s_idx, :]
+        leg_dlx = lx_sl.grad[0, :, s_idx, :]
+        got_db = b_sf.grad[s_idx]
+        leg_db = b_sl.grad[s_idx]
+
+        assert torch.all((got_dlx.float() - leg_dlx.float()).abs() <= _bf16_ulp(leg_dlx) + 64.0 * eps_f32 * dlx_s_cond).item()
+        assert torch.all((got_db.float() - leg_db.float()).abs() <= _bf16_ulp(leg_db) + 64.0 * eps_f32 * db_s_cond).item()
+        assert _rel(got_dlx, dlx_s_ref) <= max(_rel(leg_dlx, dlx_s_ref) * 1.5, 5e-3)
+        assert _rel(got_db, db_s_ref) <= max(_rel(leg_db, db_s_ref) * 1.5, 5e-3)
+
+    # 3. Exact deterministic counterexample (scale=0.3, G=[1,-3], B=[3,1]) on BOTH ordinary and split paths,
+    #    placed across distinct N-tiles (> BN=128) so atomic_add actually reduces across multiple CTAs.
+    if scale == 0.3 and cancellation:
+        mc, chunk_c, rc = 4, 256, 2
+        g_ce = torch.zeros(1, mc, 2 * chunk_c, device=device, dtype=torch.bfloat16)
+        g_ce[:, :, 0] = 1.0
+        g_ce[:, :, 128] = -3.0
+        g_ce[:, :, chunk_c + 0] = 1.0
+        g_ce[:, :, chunk_c + 128] = -3.0
+        b_ce = torch.zeros(2, chunk_c, rc, device=device, dtype=torch.float32)
+        b_ce[:, 0, 0] = 3.0
+        b_ce[:, 128, 0] = 1.0
+        lx_ce = torch.ones(1, mc, 2, rc, device=device, dtype=torch.bfloat16)
+        org_ce = torch.zeros_like(g_ce)
+
+        # Split path: both legacy and fused must produce exact 0.00390625 (matching pre-scaled BF16 G rounding).
+        lx_s_f = lx_ce.clone().requires_grad_(True)
+        b_s_f = b_ce.clone().requires_grad_(True)
+        lora_triton_up_add._triton_up_add_split_op(org_ce.clone().requires_grad_(True), lx_s_f, b_s_f, 0.3).backward(g_ce)
+
+        lx_s_l = lx_ce.clone().requires_grad_(True)
+        b_s_l = b_ce.clone().requires_grad_(True)
+        try:
+            torch.use_deterministic_algorithms(True, warn_only=True)
+            lora_triton_up_add._triton_up_add_split_op(org_ce.clone().requires_grad_(True), lx_s_l, b_s_l, 0.3).backward(g_ce)
+        finally:
+            torch.use_deterministic_algorithms(prev_det)
+
+        assert torch.equal(lx_s_f.grad, lx_s_l.grad), f"split counterexample mismatch: {lx_s_f.grad} vs {lx_s_l.grad}"
+        assert torch.equal(b_s_f.grad, b_s_l.grad), "split dB counterexample mismatch"
+        assert lx_s_f.grad[0, 0, 0, 0].item() == pytest.approx(0.00390625, abs=0.0)
+
+        # Ordinary path: both legacy and fused must produce exact 0.0 (post-GEMM scaling).
+        g_ord = g_ce[:, :, :chunk_c].contiguous()
+        org_ord = torch.zeros_like(g_ord)
+        lx_o_f = lx_ce[:, :, 0, :].clone().requires_grad_(True)
+        b_o_f = b_ce[0].clone().requires_grad_(True)
+        lora_triton_up_add.triton_lora_up_add(org_ord.clone().requires_grad_(True), lx_o_f, b_o_f, 0.3).backward(g_ord)
+
+        lx_o_l = lx_ce[:, :, 0, :].clone().requires_grad_(True)
+        b_o_l = b_ce[0].clone().requires_grad_(True)
+        try:
+            torch.use_deterministic_algorithms(True, warn_only=True)
+            lora_triton_up_add.triton_lora_up_add(org_ord.clone().requires_grad_(True), lx_o_l, b_o_l, 0.3).backward(g_ord)
+        finally:
+            torch.use_deterministic_algorithms(prev_det)
+
+        assert torch.equal(lx_o_f.grad, lx_o_l.grad), f"ordinary counterexample mismatch: {lx_o_f.grad} vs {lx_o_l.grad}"
+        assert torch.equal(b_o_f.grad, b_o_l.grad), "ordinary dB counterexample mismatch"
+        assert lx_o_f.grad[0, 0, 0].item() == 0.0
+
+
+def _run_mini_h3_lora_triton_cache_lifecycle(monkeypatch, *, device: torch.device, compile_backend: str) -> None:
+    """Shared mini-H3 lifecycle oracle: frozen NVFP4 + linear_cache + LoRA Lx cache under fullgraph compile."""
+    from musubi_tuner.minimax_h3 import model as h3_model_mod
+
+    cfg = MiniMaxH3TransformerConfig(
+        num_attention_heads=4,
+        attention_head_dim=32,
+        hidden_size=128,
+        num_layers=2,
+        num_refiner_layers=1,
+        ffn_dim=256,
+        in_channels=4,
+        audio_in_channels=4,
+        patch_size=(1, 1, 1),
+        text_dim=32,
+        freq_dim=16,
+        time_embed_hidden_dim=64,
+        time_embed_dim=64,
+        rope_freq_dim=4,
+    )
+    lc_dtype = "fp8" if device.type == "cuda" else "bf16"
+
+    def _build(enable_triton_cache: bool):
+        torch.manual_seed(91)
+        model = MiniMaxH3Transformer(cfg, attention_mode="torch").to(device=device, dtype=torch.bfloat16)
+        model.requires_grad_(False)
+        for blk in model.blocks:
+            for lin in (blk.attn.qkv_proj, blk.attn.out_proj, blk.mlp.fc1, blk.mlp.fc2):
+                payload = frozen_nvfp4.pack_weight(lin.weight.detach())
+                frozen_nvfp4.prepare_linear(lin, payload)
+        net = create_arch_network(1.0, 16, 16.0, None, None, model)
+        net.apply_to(None, model, apply_text_encoder=False, apply_unet=True)
+        net.to(device=device, dtype=torch.float32)
+        for mod in net.unet_loras:
+            nn.init.normal_(mod.lora_up.weight, std=0.02)
+            mod.lora_triton_up_add = enable_triton_cache
+        model.enable_gradient_checkpointing(False)
+        if enable_triton_cache:
+            model.set_linear_cache(blocks=2, mode="ffn_out", max_ram_gib=0.5, dtype=lc_dtype)
+        return model, net
+
+    ref_model, ref_net = _build(False)
+    cand_model, cand_net = _build(True)
+
+    torch._dynamo.reset()
+    for i in range(len(cand_model.blocks)):
+        cand_model.blocks[i] = torch.compile(cand_model.blocks[i], backend=compile_backend, fullgraph=True)
+
+    g = torch.Generator(device="cpu").manual_seed(97)
+    v_len, a_len, t_len = 8, 6, 4
+    total = v_len + a_len + t_len
+    inputs = {
+        "video_hidden_states": torch.randn(1, v_len, cfg.in_channels, generator=g).to(device=device, dtype=torch.bfloat16),
+        "audio_hidden_states": torch.randn(1, a_len, cfg.audio_in_channels, generator=g).to(device=device, dtype=torch.bfloat16),
+        "encoder_hidden_states": torch.randn(1, t_len, cfg.text_dim, generator=g).to(device=device, dtype=torch.bfloat16),
+        "timestep": torch.tensor([0.35], device=device, dtype=torch.float32),
+        "timestep_indices": torch.zeros(total, device=device, dtype=torch.long),
+        "token_tags": torch.tensor([0] * v_len + [2] * a_len + [1] * t_len, device=device, dtype=torch.long),
+        "position_ids": torch.arange(total, device=device, dtype=torch.long).unsqueeze(1).repeat(1, 3),
+        "video_indices": torch.arange(0, v_len, device=device, dtype=torch.long),
+        "audio_indices": torch.arange(v_len, v_len + a_len, device=device, dtype=torch.long),
+        "text_indices": torch.arange(v_len + a_len, total, device=device, dtype=torch.long),
+    }
+
+    with torch.autocast(device.type, dtype=torch.bfloat16):
+        out_r = ref_model(**inputs)
+
+    created_lx_caches: list[lora_triton_up_add.LoraLxCache] = []
+    orig_lx_cache_cls = h3_model_mod.LoraLxCache
+
+    def _capture_lx_cache():
+        c = orig_lx_cache_cls()
+        created_lx_caches.append(c)
+        return c
+
+    monkeypatch.setattr(h3_model_mod, "LoraLxCache", _capture_lx_cache)
+    with torch.autocast(device.type, dtype=torch.bfloat16):
+        out_c = cand_model(**inputs)
+    loss_r = out_r.video.float().square().mean() + out_r.audio.float().square().mean()
+    loss_c = out_c.video.float().square().mean() + out_c.audio.float().square().mean()
+    loss_r.backward()
+    loss_c.backward()
+
+    assert cand_model.linear_cache_offloader is not None
+    assert cand_model.linear_cache_offloader.recompute_hits == 6
+    assert len(created_lx_caches) == 2
+    assert all(not c._invalidated for c in created_lx_caches)
+    total_lx_hits = sum(c.recompute_hits for c in created_lx_caches)
+    assert total_lx_hits >= 8, f"expected >=8 LoraLxCache recompute hits across 2 blocks, got {total_lx_hits}"
+    rel_loss = abs(loss_c.item() - loss_r.item()) / max(abs(loss_r.item()), 1e-12)
+    assert rel_loss < 2e-2, f"mini-H3 LoRA Triton+LC loss drift rel={rel_loss}"
+    for m_r, m_c in zip(ref_net.unet_loras, cand_net.unet_loras):
+        for name, gr, gc in (
+            ("dA", m_r.lora_down.weight.grad, m_c.lora_down.weight.grad),
+            ("dB", m_r.lora_up.weight.grad, m_c.lora_up.weight.grad),
+        ):
+            assert gr is not None and gc is not None
+            rel = (gc.float() - gr.float()).norm().item() / gr.float().norm().clamp_min(1e-12).item()
+            assert rel < 5e-2, f"{m_c.lora_name}.{name} rel={rel}"
+
+
+def test_lora_triton_cpu_aot_compile_checkpoint_mini_h3_lx_and_linear_cache(monkeypatch) -> None:
+    """Mini-H3 compiles fullgraph=True under AOTAutograd on CPU and hits both linear_cache and LoraLxCache."""
+    _run_mini_h3_lora_triton_cache_lifecycle(monkeypatch, device=torch.device("cpu"), compile_backend="aot_eager")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or lora_triton_up_add.triton is None,
+    reason="CUDA + Triton required for mini-H3 compiled LoRA Triton cache lifecycle test",
+)
+def test_lora_triton_cuda_compile_checkpoint_mini_h3_lx_and_linear_cache(monkeypatch) -> None:
+    """Mini-H3 with frozen NVFP4 + linear_cache + LoRA triton_up_add compiles with fullgraph=True and hits both caches."""
+    _run_mini_h3_lora_triton_cache_lifecycle(monkeypatch, device=torch.device("cuda"), compile_backend="inductor")

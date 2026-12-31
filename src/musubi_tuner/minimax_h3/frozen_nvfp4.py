@@ -6,6 +6,7 @@ import os
 import types
 from collections import deque
 from contextlib import nullcontext
+from typing import Optional
 
 from safetensors import safe_open
 
@@ -113,102 +114,123 @@ def decode_weight(payload, rows, width, dtype):
     return decode_or_reference(payload, rows, width, dtype, _decode_weight_reference)
 
 
-class _FrozenLinear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, inputs, payload, bias, rows, width, streamed, compute_mode="bf16"):
-        if torch.is_autocast_enabled(inputs.device.type):
-            dtype = torch.get_autocast_dtype(inputs.device.type)
-            inputs = inputs.to(dtype)
-            if bias is not None:
-                bias = bias.to(dtype)
-        ctx.shape = inputs.shape
-        ctx.rows, ctx.width = rows, width
-        ctx.compute_mode = compute_mode
-        if ctx.needs_input_grad[0]:
-            # A ring slot can be overwritten before dX, even if the module
-            # has since been rebound. Resident frozen payloads are immutable.
-            ctx.save_for_backward(payload.clone() if streamed else payload)
-        output = frozen_nvfp4_forward(inputs, payload, bias, rows, width, compute_mode)
-        return output
+@torch.library.custom_op("h3_frozen::linear_fwd", mutates_args=())
+def _frozen_linear_fwd_op(
+    inputs: torch.Tensor,
+    payload: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    rows: int,
+    width: int,
+    save_snapshot: bool,
+    compute_mode: str,
+    tag: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Snapshot streamed ring-slot payloads inside the opaque forward op so AOTAutograd
+    # cannot rematerialize or elide the clone after the ring slot is overwritten.
+    snapshot = payload.clone() if save_snapshot else payload.new_empty((0,))
+    if tag:
+        from musubi_tuner.minimax_h3.linear_cache import _SKIPPED, _LinearOffloadHandle, _active_linear_cache
 
-    @staticmethod
-    def backward(ctx, grad_output):
-        grad_input = None
-        if ctx.needs_input_grad[0]:
-            (payload,) = ctx.saved_tensors
-            grad_input = frozen_nvfp4_backward_dx(grad_output, payload, ctx.rows, ctx.width, ctx.compute_mode)
-            if grad_input.shape != ctx.shape:
-                grad_input = grad_input.reshape(ctx.shape)
-        grad_bias = grad_output.reshape(-1, ctx.rows).sum(0) if ctx.needs_input_grad[2] else None
-        return grad_input, None, grad_bias, None, None, None, None
-
-
-class _CachedFrozenLinear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, inputs, payload, bias, rows, width, streamed, compute_mode, cache, tag):
-        from musubi_tuner.minimax_h3.linear_cache import _SKIPPED, _LinearOffloadHandle
-
-        if torch.is_autocast_enabled(inputs.device.type):
-            dtype = torch.get_autocast_dtype(inputs.device.type)
-            inputs = inputs.to(dtype)
-            if bias is not None:
-                bias = bias.to(dtype)
-        ctx.shape = inputs.shape
-        ctx.rows, ctx.width = rows, width
-        ctx.compute_mode = compute_mode
-        if ctx.needs_input_grad[0]:
-            ctx.save_for_backward(payload.clone() if streamed else payload)
-
-        if not cache._recorded:
-            out = frozen_nvfp4_forward(inputs, payload, bias, rows, width, compute_mode)
-            offloaded = cache.offloader.offload(cache.block_key, tag, out)
-            cache.handles.setdefault(tag, deque()).append(offloaded if offloaded is not None else _SKIPPED)
-            return out.view_as(out)
-
-        queue = cache.handles.get(tag)
-        entry = queue.popleft() if queue else _SKIPPED
-        if entry is _SKIPPED:
-            out = frozen_nvfp4_forward(inputs, payload, bias, rows, width, compute_mode)
-            return out.view_as(out)
-        assert isinstance(entry, _LinearOffloadHandle)
-        cache.on_recompute_enter()
-        cache.offloader.recompute_hits += 1
-        out = cache.offloader.materialize(entry)
-        return out.view_as(out)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        grad_input = None
-        if ctx.needs_input_grad[0]:
-            (payload,) = ctx.saved_tensors
-            grad_input = frozen_nvfp4_backward_dx(grad_output, payload, ctx.rows, ctx.width, ctx.compute_mode)
-            if grad_input.shape != ctx.shape:
-                grad_input = grad_input.reshape(ctx.shape)
-        grad_bias = grad_output.reshape(-1, ctx.rows).sum(0) if ctx.needs_input_grad[2] else None
-        return grad_input, None, grad_bias, None, None, None, None, None, None
+        cache = _active_linear_cache.get()
+        if cache is not None and tag in cache.tags:
+            if not cache._recorded:
+                out = frozen_nvfp4_forward(inputs, payload, bias, rows, width, compute_mode)
+                offloaded = cache.offloader.offload(cache.block_key, tag, out)
+                cache.handles.setdefault(tag, deque()).append(offloaded if offloaded is not None else _SKIPPED)
+                return out.view_as(out), snapshot
+            queue = cache.handles.get(tag)
+            entry = queue.popleft() if queue else _SKIPPED
+            if entry is _SKIPPED:
+                out = frozen_nvfp4_forward(inputs, payload, bias, rows, width, compute_mode)
+                return out.view_as(out), snapshot
+            assert isinstance(entry, _LinearOffloadHandle)
+            cache.on_recompute_enter()
+            cache.offloader.recompute_hits += 1
+            out = cache.offloader.materialize(entry)
+            return out.view_as(out), snapshot
+    return frozen_nvfp4_forward(inputs, payload, bias, rows, width, compute_mode), snapshot
 
 
-@torch.compiler.disable
-def _forward_with_linear_cache(module, inputs, streamed, compute_mode, tag):
-    from musubi_tuner.minimax_h3.linear_cache import _active_linear_cache
+@_frozen_linear_fwd_op.register_fake
+def _frozen_linear_fwd_fake(
+    inputs: torch.Tensor,
+    payload: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    rows: int,
+    width: int,
+    save_snapshot: bool,
+    compute_mode: str,
+    tag: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out = inputs.new_empty((*inputs.shape[:-1], rows))
+    snapshot = payload.new_empty(payload.shape) if save_snapshot else payload.new_empty((0,))
+    return out, snapshot
 
-    cache = _active_linear_cache.get()
-    if cache is None or tag not in cache.tags:
-        return _FrozenLinear.apply(
-            inputs, module.weight, module.bias, module.out_features, module.in_features, streamed, compute_mode
-        )
-    return _CachedFrozenLinear.apply(
-        inputs, module.weight, module.bias, module.out_features, module.in_features, streamed, compute_mode, cache, tag
-    )
+
+@torch.library.custom_op("h3_frozen::linear_bwd_dx", mutates_args=())
+def _frozen_linear_bwd_dx_op(
+    grad_output: torch.Tensor,
+    payload: torch.Tensor,
+    rows: int,
+    width: int,
+    compute_mode: str,
+) -> torch.Tensor:
+    return frozen_nvfp4_backward_dx(grad_output, payload, rows, width, compute_mode)
+
+
+@_frozen_linear_bwd_dx_op.register_fake
+def _frozen_linear_bwd_dx_fake(
+    grad_output: torch.Tensor,
+    payload: torch.Tensor,
+    rows: int,
+    width: int,
+    compute_mode: str,
+) -> torch.Tensor:
+    return grad_output.new_empty((*grad_output.shape[:-1], width))
+
+
+def _frozen_linear_setup(ctx, inputs, output):
+    inp, payload, bias, rows, width, save_snapshot, compute_mode, _tag = inputs
+    _out, snapshot = output
+    ctx.shape = inp.shape
+    ctx.rows = rows
+    ctx.width = width
+    ctx.compute_mode = compute_mode
+    ctx.has_bias = bias is not None
+    # A ring slot can be overwritten before dX, even if the module has since been
+    # rebound. Resident frozen payloads (save_snapshot=False) are immutable and zero-copy.
+    ctx.save_for_backward(snapshot if save_snapshot else payload)
+
+
+def _frozen_linear_backward(ctx, grad_output: torch.Tensor, _grad_snapshot: Optional[torch.Tensor]):
+    grad_input = None
+    if ctx.needs_input_grad[0]:
+        (payload,) = ctx.saved_tensors
+        grad_input = _frozen_linear_bwd_dx_op(grad_output, payload, ctx.rows, ctx.width, ctx.compute_mode)
+        if grad_input.shape != ctx.shape:
+            grad_input = grad_input.reshape(ctx.shape)
+    grad_bias = grad_output.reshape(-1, ctx.rows).sum(0) if (ctx.has_bias and ctx.needs_input_grad[2]) else None
+    return grad_input, None, grad_bias, None, None, None, None, None
+
+
+_frozen_linear_fwd_op.register_autograd(_frozen_linear_backward, setup_context=_frozen_linear_setup)
 
 
 def _forward(module, inputs):
-    streamed = getattr(module, "_musubi_h2d_streamed_weight", False)
-    compute_mode = getattr(module, "_h3_frozen_nvfp4_compute", "bf16")
-    tag = getattr(module, "_h3_linear_cache_tag", None)
-    if tag is not None:
-        return _forward_with_linear_cache(module, inputs, streamed, compute_mode, tag)
-    return _FrozenLinear.apply(inputs, module.weight, module.bias, module.out_features, module.in_features, streamed, compute_mode)
+    bias = module.bias
+    if torch.is_autocast_enabled(inputs.device.type):
+        dtype = torch.get_autocast_dtype(inputs.device.type)
+        inputs = inputs.to(dtype)
+        if bias is not None:
+            bias = bias.to(dtype)
+    streamed = bool(getattr(module, "_musubi_h2d_streamed_weight", False))
+    save_snapshot = bool(streamed and inputs.requires_grad and torch.is_grad_enabled())
+    compute_mode = str(getattr(module, "_h3_frozen_nvfp4_compute", "bf16"))
+    tag = getattr(module, "_h3_linear_cache_tag", None) or ""
+    out, _ = _frozen_linear_fwd_op(
+        inputs, module.weight, bias, module.out_features, module.in_features, save_snapshot, compute_mode, tag
+    )
+    return out
 
 
 def prepare_linear(module, payload, compute_mode="bf16"):

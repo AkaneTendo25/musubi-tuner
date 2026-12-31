@@ -22,6 +22,8 @@ HUNYUAN_TARGET_REPLACE_MODULES = ["MMDoubleStreamBlock", "MMSingleStreamBlock"]
 
 #: ``.lora_down.weight`` or the split_dims form ``.lora_down.<i>.weight`` at the end of a state-dict key.
 _DOWN_WEIGHT_KEY = re.compile(r"\.lora_down(?:\.\d+)?\.weight$")
+#: Normalize per-block indices out of LoRA cache keys so compiled blocks share identical FX graphs.
+_BLOCK_INDEX_KEY = re.compile(r"(^|_)blocks_\d+_")
 
 #: ``nora`` network argument (Normalized Low-Rank Adaptation, Kang et al. 2026, arXiv:2608.31036).
 #: ``off`` is plain LoRA, ``forward`` re-normalises ``lora_down`` on every forward with gradients
@@ -235,6 +237,9 @@ class LoRAModule(torch.nn.Module):
         self.lora_owned_2d = False
         # H3-only opt-in: Triton fused BF16 up-projection + residual add (--h3_lora_triton_up_add).
         self.lora_triton_up_add = False
+        base_lx_key = _BLOCK_INDEX_KEY.sub(r"\1blocks_", self.lora_name)
+        for split_idx, down in enumerate(self._down_modules()):
+            down._h3_lx_cache_key = f"{base_lx_key}:{split_idx}"
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
@@ -255,7 +260,37 @@ class LoRAModule(torch.nn.Module):
             return normalize_lora_down(down.weight)
         return down.weight
 
+    def _can_cached_down_module(self, down: torch.nn.Module) -> bool:
+        module_hooks = torch.nn.modules.module
+        return (
+            self.lora_triton_up_add
+            and self.module_dropout is None
+            and type(down) is torch.nn.Linear
+            and "forward" not in down.__dict__
+            and down.bias is None
+            and not down._forward_pre_hooks
+            and not down._forward_hooks
+            and not down._backward_pre_hooks
+            and not down._backward_hooks
+            and not module_hooks._global_forward_pre_hooks
+            and not module_hooks._global_forward_hooks
+            and not module_hooks._global_backward_pre_hooks
+            and not module_hooks._global_backward_hooks
+        )
+
     def _down_forward(self, down: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+        if self._can_cached_down_module(down):
+            from musubi_tuner.minimax_h3.lora_triton_up_add import can_triton_cached_down, triton_lora_cached_down
+
+            w_down = self.effective_down_weight(down)
+            autocast_bf16 = self._autocast_enabled_for(x) and torch.get_autocast_dtype(x.device.type) == torch.bfloat16
+            if can_triton_cached_down(x, w_down, autocast_bf16=autocast_bf16):
+                # Do not pass self.lora_name as getattr's default: Python evaluates the default
+                # eagerly, which causes TorchDynamo to guard on per-block self.lora_name strings.
+                cache_key = getattr(down, "_h3_lx_cache_key", "")
+                if not cache_key:
+                    cache_key = self.lora_name
+                return triton_lora_cached_down(x, w_down, autocast_bf16=autocast_bf16, cache_key=cache_key)
         if self.nora != "forward":
             return down(x)  # the module call itself, so ``nora=off`` stays bit-identical
         weight = normalize_lora_down(down.weight)
