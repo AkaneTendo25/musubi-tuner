@@ -78,6 +78,7 @@ from musubi_tuner.minimax_h3.selective_checkpoint import (
     projection_region,
     validate_checkpoint_keep,
 )
+from musubi_tuner.minimax_h3.fused_qkv_norm_rope import try_fused_qkv_norm_rope
 from musubi_tuner.minimax_h3.trainable_adaln import try_trainable_adaln
 from musubi_tuner.minimax_h3.triton_kernels import (
     indexed_adaln_fallback_reason,
@@ -722,12 +723,42 @@ class MiniMaxH3Attention(nn.Module):
                 qkv = self._project_quartet2(hidden_states, self.qkv_proj, 2)
             else:
                 qkv = self.qkv_proj(hidden_states)
+        tried_fused_qkv = False
+        if (
+            self.fused_qk_norm_rope
+            and rotary_emb is not None
+            and isinstance(self.q_norm, nn.RMSNorm)
+            and isinstance(self.k_norm, nn.RMSNorm)
+            and self.q_norm.weight is not None
+            and self.k_norm.weight is not None
+            and self.q_norm.eps is not None
+            and self.q_norm.eps == self.k_norm.eps
+        ):
+            tried_fused_qkv = True
+            with h3_profile_scope("h3.rope"):
+                fused_qkv = try_fused_qkv_norm_rope(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    rotary_emb[0],
+                    rotary_emb[1],
+                    self.heads,
+                    self.head_dim,
+                    self.q_norm.eps,
+                )
+            if fused_qkv is not None:
+                query, key, value = fused_qkv
+                teacher = self._reference_router_teacher
+                if teacher is not None and self.reference_sparse_layout is not None:
+                    teacher(query, key, self.reference_sparse_layout, self.reference_sparse_layer_index)
+                return query, key, value
+        with h3_profile_scope("h3.qkv"):
             query, key, value = qkv.chunk(3, dim=-1)
         query = query.unflatten(-1, (self.heads, self.head_dim))
         key = key.unflatten(-1, (self.heads, self.head_dim))
         value = materialize_wide_view(value).unflatten(-1, (self.heads, self.head_dim))
         with h3_profile_scope("h3.rope"):
-            query, key = self._norm_and_rotate(query, key, rotary_emb)
+            query, key = self._norm_and_rotate(query, key, rotary_emb, skip_legacy_fused=tried_fused_qkv)
         query = query.to(value)
         key = key.to(value)
         teacher = self._reference_router_teacher
@@ -736,10 +767,15 @@ class MiniMaxH3Attention(nn.Module):
         return query, key, value
 
     def _norm_and_rotate(
-        self, query: torch.Tensor, key: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
+        *,
+        skip_legacy_fused: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         fused_qk = None
-        if self.fused_qk_norm_rope and rotary_emb is not None:
+        if self.fused_qk_norm_rope and not skip_legacy_fused and rotary_emb is not None:
             fused_qk = try_fused_qk_norm_rope(
                 query,
                 key,

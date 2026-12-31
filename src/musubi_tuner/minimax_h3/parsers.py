@@ -1730,9 +1730,9 @@ def setup_network_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         action="store_true",
         default=None,
         help=(
-            "reduce memory traffic without extra quantization using the Triton kernel that fuses H3 per-head Q/K RMSNorm with split RoPE; "
-            "on by default when Triton is available, and unsupported shapes and torch.compile "
-            "automatically use the eager/Inductor path"
+            "reduce memory traffic without extra quantization using the custom-op Triton kernel that fuses H3 "
+            "QKV unpack, per-head Q/K RMSNorm, and split RoPE (eager and torch.compile, including trainable Q/K norms); "
+            "on by default when Triton is available, and unsupported dtypes/shapes automatically use the eager/Inductor path"
         ),
     )
     parser.add_argument(

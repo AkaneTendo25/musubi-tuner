@@ -7079,8 +7079,7 @@ class MiniMaxH3NetworkTrainer(NetworkTrainer):
             transformer.enable_fused_qk_norm_rope()
             if args.compile:
                 logger.info(
-                    "--h3_fused_qk_norm_rope requested with --compile: compiled blocks use Inductor fusion; "
-                    "the explicit Triton kernel remains active for eager calls"
+                    "--h3_fused_qk_norm_rope enabled with --compile: using the custom-op Triton QKV unpack + Q/K RMSNorm + RoPE kernel"
                 )
         fused_indexed_adaln = getattr(args, "h3_fused_indexed_adaln", None)
         if fused_indexed_adaln is None:
