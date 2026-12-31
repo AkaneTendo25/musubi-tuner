@@ -869,6 +869,14 @@ def _quant_bshd_head_pad(
     return (q if write_normal else None), (qt if write_trans else None), scales, m_pad
 
 
+def _output_buffer(reference: Tensor, buf: Tensor | None) -> Tensor:
+    if buf is None:
+        return reference.new_empty(reference.shape)
+    if buf.shape != reference.shape or buf.dtype != reference.dtype or buf.device != reference.device or buf.stride(-1) != 1:
+        raise ValueError("Expected matching BSHD output buffer with unit last stride")
+    return buf
+
+
 def _launch_fwd(
     query: Tensor,
     key: Tensor,
@@ -878,6 +886,7 @@ def _launch_fwd(
     save_lse: bool,
     save_for_bwd: bool,
     cache_meta_out: dict[str, Tensor] | None = None,
+    out_buf: Tensor | None = None,
 ) -> tuple[
     Tensor,
     Tensor | None,
@@ -894,7 +903,7 @@ def _launch_fwd(
     _ensure_triton_allocator()
     batch, seq_len, num_heads, head_dim = query.shape
     if seq_len == 0:
-        empty_out = query.new_empty(query.shape)
+        empty_out = _output_buffer(query, out_buf)
         return empty_out, None, None, None, None, None, None, None, None, None
 
     q_in = _ensure_last_dim_contiguous(query)
@@ -941,7 +950,7 @@ def _launch_fwd(
         cache_meta_out["vs"] = vs
     assert q8 is not None and k8 is not None and v8t is not None
 
-    out = torch.empty((batch, seq_len, num_heads, head_dim), device=q_in.device, dtype=q_in.dtype)
+    out = _output_buffer(query, out_buf)
     lse = (
         torch.empty((batch, num_heads, m_pad), device=q_in.device, dtype=torch.float32)
         if (save_lse or save_for_bwd)
@@ -1003,11 +1012,17 @@ def _launch_bwd_prequant(
     lse: Tensor,
     *,
     hadamard: bool,
+    dq_buf: Tensor | None = None,
+    dk_buf: Tensor | None = None,
+    dv_buf: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     _ensure_triton_allocator()
     batch, seq_len, num_heads, head_dim = out.shape
+    dq, dk, dv = (_output_buffer(out, buf) for buf in (dq_buf, dk_buf, dv_buf))
+    if dq.stride() != dk.stride() or dq.stride() != dv.stride():
+        raise ValueError("Expected matching gradient strides")
     if seq_len == 0:
-        return out.new_empty(out.shape), out.new_empty(out.shape), out.new_empty(out.shape)
+        return dq, dk, dv
 
     do_in = _ensure_last_dim_contiguous(grad_output)
     o_in = _ensure_last_dim_contiguous(out)
@@ -1049,9 +1064,6 @@ def _launch_bwd_prequant(
         num_warps=4,
     )
 
-    dq = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
-    dk = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
-    dv = torch.empty((batch, seq_len, num_heads, head_dim), device=do_in.device, dtype=o_in.dtype)
     if try_backward(q8, q8t, k8, k8t, v8, do8, do8t, qs, ks, vs, dos, lse, delta, dq, dk, dv, hadamard=hadamard):
         return dq, dk, dv
 
@@ -1316,6 +1328,54 @@ def sm120_fp8_attention(query: Tensor, key: Tensor, value: Tensor, *, hadamard: 
 # ---------------------------------------------------------------------------
 
 
+def _cached_backward(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    out: Tensor,
+    lse: Tensor,
+    grad_output: Tensor,
+    meta: dict[str, Tensor] | None,
+    hadamard: bool,
+    **buffers: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    from .fp8_sm120_csrc import is_backward_available
+
+    q_in, k_in, v_in = map(_ensure_last_dim_contiguous, (query, key, value))
+    h_mat = _get_hadamard_matrix(q_in.device, torch.bfloat16) if hadamard else None
+    write_trans = not (_skip_native_trans_enabled() and is_backward_available(q_in.device))
+    k_mean = meta["k_mean"] if meta is not None else _fast_k_mean_bshd(k_in)
+    scales = meta or {}
+    q8, q8t, qs, _ = _quant_bshd_fp8_pad(
+        q_in,
+        128,
+        _QK_FP8_MAX,
+        hadamard=h_mat,
+        write_trans=write_trans,
+        precomputed_amax=scales.get("q_amax"),
+        precomputed_scales=scales.get("qs"),
+    )
+    k8, k8t, ks, _ = _quant_bshd_fp8_pad(
+        k_in,
+        128,
+        _QK_FP8_MAX,
+        smooth_mean=k_mean,
+        hadamard=h_mat,
+        write_trans=write_trans,
+        precomputed_amax=scales.get("k_amax"),
+        precomputed_scales=scales.get("ks"),
+    )
+    v8, _, vs, _ = _quant_bshd_head_pad(
+        v_in,
+        _V_FP8_MAX,
+        hadamard=h_mat,
+        write_trans=False,
+        precomputed_scales=scales.get("vs"),
+    )
+    assert q8 is not None and k8 is not None and v8 is not None
+    return _launch_bwd_prequant(grad_output, out, q8, q8t, k8, k8t, v8, qs, ks, vs, lse, hadamard=hadamard, **buffers)
+
+
 class _CachedSM120FP8Attention(torch.autograd.Function):
     @staticmethod
     def forward(ctx: Any, query: Tensor, key: Tensor, value: Tensor, cache: Any, hadamard: bool) -> Tensor:
@@ -1345,57 +1405,7 @@ class _CachedSM120FP8Attention(torch.autograd.Function):
                     None,
                     None,
                 )
-            from .fp8_sm120_csrc import is_backward_available
-
-            hadamard = ctx.hadamard
-            meta = ctx.meta
-            q_in = _ensure_last_dim_contiguous(query)
-            k_in = _ensure_last_dim_contiguous(key)
-            v_in = _ensure_last_dim_contiguous(value)
-            h_mat = _get_hadamard_matrix(q_in.device, torch.bfloat16) if hadamard else None
-            write_trans = not (_skip_native_trans_enabled() and is_backward_available(q_in.device))
-            if meta is not None:
-                k_mean = meta["k_mean"]
-                q8, q8t, qs, _ = _quant_bshd_fp8_pad(
-                    q_in,
-                    128,
-                    _QK_FP8_MAX,
-                    hadamard=h_mat,
-                    write_normal=True,
-                    write_trans=write_trans,
-                    precomputed_amax=meta["q_amax"],
-                    precomputed_scales=meta["qs"],
-                )
-                k8, k8t, ks, _ = _quant_bshd_fp8_pad(
-                    k_in,
-                    128,
-                    _QK_FP8_MAX,
-                    smooth_mean=k_mean,
-                    hadamard=h_mat,
-                    write_normal=True,
-                    write_trans=write_trans,
-                    precomputed_amax=meta["k_amax"],
-                    precomputed_scales=meta["ks"],
-                )
-                v8, _, vs, _ = _quant_bshd_head_pad(
-                    v_in,
-                    _V_FP8_MAX,
-                    hadamard=h_mat,
-                    write_normal=True,
-                    write_trans=False,
-                    precomputed_scales=meta["vs"],
-                )
-            else:
-                k_mean = _fast_k_mean_bshd(k_in)
-                q8, q8t, qs, _ = _quant_bshd_fp8_pad(
-                    q_in, 128, _QK_FP8_MAX, hadamard=h_mat, write_normal=True, write_trans=write_trans
-                )
-                k8, k8t, ks, _ = _quant_bshd_fp8_pad(
-                    k_in, 128, _QK_FP8_MAX, smooth_mean=k_mean, hadamard=h_mat, write_normal=True, write_trans=write_trans
-                )
-                v8, _, vs, _ = _quant_bshd_head_pad(v_in, _V_FP8_MAX, hadamard=h_mat, write_normal=True, write_trans=False)
-            assert q8 is not None and k8 is not None and v8 is not None
-            dq, dk, dv = _launch_bwd_prequant(grad_output, out, q8, q8t, k8, k8t, v8, qs, ks, vs, lse, hadamard=hadamard)
+            dq, dk, dv = _cached_backward(query, key, value, out, lse, grad_output, ctx.meta, ctx.hadamard)
             return dq, dk, dv, None, None
         finally:
             ctx.meta = None
@@ -1412,3 +1422,129 @@ def sm120_fp8_attention_cached(
 ) -> Tensor:
     """Run SM120 FP8 attention backed by a checkpoint-owned ``AttentionCache``."""
     return _CachedSM120FP8Attention.apply(query, key, value, cache, hadamard)
+
+
+def _packed_launches(query: Tensor, key: Tensor, value: Tensor, lengths: tuple[int, ...], pad: int) -> list[tuple[int, int, int]]:
+    if query.ndim != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
+        raise ValueError("Packed FP8 attention requires matching [1, S, H, D] inputs")
+    if pad < 0 or any(n < 0 for n in lengths) or sum(lengths) + pad != query.shape[1]:
+        raise ValueError("Packed FP8 lengths and padding must be nonnegative and cover the sequence")
+    # Each launch splits a contiguous range of token indices into independent batch rows.
+    sizes = [n for n in lengths if n]
+    if sizes and len(set(sizes)) == 1:
+        return [(0, sum(sizes), len(sizes))]
+    launches = []
+    start = 0
+    for n in sizes:
+        launches.append((start, start + n, 1))
+        start += n
+    return launches
+
+
+def _packed_view(x: Tensor, launch: tuple[int, int, int]) -> Tensor:
+    start, end, batch = launch
+    return x[:, start:end].view(batch, (end - start) // batch, *x.shape[2:])
+
+
+def _packed_buffer(x: Tensor, pad: int) -> Tensor:
+    buf = x.new_empty(x.shape)
+    if pad:
+        buf[:, -pad:].zero_()
+    return buf
+
+
+class _PackedSM120FP8Attention(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: Any, query: Tensor, key: Tensor, value: Tensor, launches, pad: int, hadamard: bool, cache: Any, training: bool
+    ) -> Tensor:
+        ctx.cache = cache
+        ctx.launches = launches
+        ctx.pad = pad
+        ctx.hadamard = hadamard
+        if cache is not None and cache.state is not None:
+            out, saved, metas, layout, rotation = cache.state
+            if (
+                layout != launches
+                or rotation != hadamard
+                or out.shape != query.shape
+                or out.device != query.device
+                or out.dtype != query.dtype
+            ):
+                raise ValueError("Packed FP8 checkpoint replay requires the original clip layout, dtype, device and rotation")
+        else:
+            out = _packed_buffer(query, pad)
+            saved, metas = [], []
+            for launch in launches:
+                meta = {} if cache is not None and _meta_cache_enabled() else None
+                _, *quant, lse = _launch_fwd(
+                    *(_packed_view(x, launch) for x in (query, key, value)),
+                    hadamard=hadamard,
+                    save_lse=training or cache is not None,
+                    save_for_bwd=training and cache is None,
+                    cache_meta_out=meta,
+                    out_buf=_packed_view(out, launch),
+                )
+                if cache is not None:
+                    metas.append(meta or None)
+                    saved.append(lse)
+                elif training:
+                    saved.extend((*quant, lse))
+                del quant
+            if cache is not None:
+                cache.state = out, saved, metas, launches, hadamard
+        ctx.seg_metas = metas
+        if cache is not None:
+            ctx.save_for_backward(out, query, key, value, *saved)
+        else:
+            ctx.save_for_backward(out, *saved)
+        return out.view_as(out)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: Any, grad_output: Tensor):
+        try:
+            out, *saved = ctx.saved_tensors
+            grads = tuple(_packed_buffer(out, ctx.pad) for _ in range(3))
+            for i, launch in enumerate(ctx.launches):
+                g, o, dq, dk, dv = (_packed_view(x, launch) for x in (grad_output, out, *grads))
+                if ctx.cache is not None:
+                    _cached_backward(
+                        *(_packed_view(x, launch) for x in saved[:3]),
+                        o,
+                        saved[3 + i],
+                        g,
+                        ctx.seg_metas[i],
+                        ctx.hadamard,
+                        dq_buf=dq,
+                        dk_buf=dk,
+                        dv_buf=dv,
+                    )
+                else:
+                    # Each forward saves Q/K (both layouts), V, three scales and LSE.
+                    _launch_bwd_prequant(g, o, *saved[9 * i : 9 * i + 9], hadamard=ctx.hadamard, dq_buf=dq, dk_buf=dk, dv_buf=dv)
+            return *grads, None, None, None, None, None
+        finally:
+            ctx.seg_metas = None
+            if ctx.cache is not None:
+                ctx.cache.state = None
+
+
+# Keep the variable launch count and native calls outside the compiled block.
+@torch.compiler.disable
+def sm120_fp8_attention_packed(
+    query: Tensor, key: Tensor, value: Tensor, lengths: tuple[int, ...], *, pad: int = 0, hadamard: bool = False
+) -> Tensor:
+    """Attend independently within each real clip in a packed BSHD sequence."""
+    launches = _packed_launches(query, key, value, lengths, pad)
+    training = torch.is_grad_enabled() and any(x.requires_grad for x in (query, key, value))
+    return _PackedSM120FP8Attention.apply(query, key, value, launches, pad, hadamard, None, training)
+
+
+@torch.compiler.disable
+def sm120_fp8_attention_packed_cached(
+    query: Tensor, key: Tensor, value: Tensor, lengths: tuple[int, ...], cache: Any, *, pad: int = 0, hadamard: bool = False
+) -> Tensor:
+    """Reuse packed output and per-launch LSE across checkpoint replay."""
+    launches = _packed_launches(query, key, value, lengths, pad)
+    return _PackedSM120FP8Attention.apply(query, key, value, launches, pad, hadamard, cache, False)

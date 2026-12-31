@@ -1545,12 +1545,10 @@ def _validate_h3_full_finetune_config(config: ProjectConfig) -> dict[str, Any]:
         or advanced.get("h3_sparse_teacher_loss_weight", 0) > 0
         or advanced.get("h3_miowtion_predictor", None)
         or advanced.get("h3_int8_attention", "off") == "train"
-        or t.h3_attention_kernel != "default"
     ):
-        error(
-            "h3_pack_clips",
-            "Clip packing is incompatible with sparse attention, --h3_int8_attention train, and --h3_attention_kernel.",
-        )
+        error("h3_pack_clips", "Clip packing is incompatible with sparse attention and --h3_int8_attention train.")
+    if t.h3_pack_clips and t.h3_attention_kernel != "default" and advanced.get("compile") and advanced.get("compile_fullgraph"):
+        error("h3_attention_kernel", "Clip packing with SM120 FP8 attention cannot use fullgraph compilation.")
     if t.h3_pack_clips and repeated:
         error("h3_pack_clips", "Clip packing requires distinct clips.")
     if t.h3_block_stationary_batch:

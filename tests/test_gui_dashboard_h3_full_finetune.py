@@ -74,6 +74,50 @@ def test_h3_fft_defaults_build_real_parser_and_preflight(tmp_path: Path) -> None
     assert get_training_run_dir(config, "full_finetune") == tmp_path / "h3-output"
 
 
+@pytest.mark.parametrize("mode", ["sm120_fp8", "sm120_fp8_hadamard"])
+def test_packed_fp8_training_options(tmp_path: Path, mode: str) -> None:
+    config = _config(tmp_path)
+    config.dataset.datasets[0].batch_size = 2
+    t = config.h3_full_finetune
+    t.h3_pack_clips = True
+    t.h3_pack_tokens = 4096
+    t.h3_attention_kernel = mode
+    t.h3_advanced_options = "--h3_attention_cache_blocks 2"
+    args = _parse(build_full_finetune_cmd(config))
+    assert args.h3_pack_clips and args.h3_pack_tokens == 4096
+    assert args.h3_attention_kernel == mode and args.h3_attention_cache_blocks == 2
+    MiniMaxH3Trainer()._validate_full_finetune_args(args)
+    assert validate_full_finetune_config(config)["ok"]
+
+
+def test_packed_fp8_rejects_compile_fullgraph(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.dataset.datasets[0].batch_size = 2
+    t = config.h3_full_finetune
+    t.h3_pack_clips = True
+    t.h3_attention_kernel = "sm120_fp8_hadamard"
+    t.h3_advanced_options = "--compile"
+    args = _parse(build_full_finetune_cmd(config))
+    MiniMaxH3Trainer()._validate_full_finetune_args(args)
+    assert validate_full_finetune_config(config)["ok"]
+    t.h3_advanced_options = "--compile --compile_fullgraph"
+    args_fg = _parse(build_full_finetune_cmd(config))
+    with pytest.raises(ValueError, match="compile_fullgraph"):
+        MiniMaxH3Trainer()._validate_full_finetune_args(args_fg)
+    errors = validate_full_finetune_config(config)["field_errors"]
+    assert "fullgraph" in str(errors["h3_full_finetune.h3_attention_kernel"])
+
+
+@pytest.mark.parametrize("option", ["--h3_int8_attention train", "--h3_block_sparse_kv_fraction 0.5"])
+def test_packed_training_rejects_unsupported_attention(tmp_path: Path, option: str) -> None:
+    config = _config(tmp_path)
+    config.dataset.datasets[0].batch_size = 2
+    config.h3_full_finetune.h3_pack_clips = True
+    config.h3_full_finetune.h3_advanced_options = option
+    errors = validate_full_finetune_config(config)["field_errors"]
+    assert option.split()[0] in str(errors["h3_full_finetune.h3_advanced_options"])
+
+
 def test_grouped_training_options(tmp_path: Path) -> None:
     config = _config(tmp_path)
     t = config.h3_full_finetune

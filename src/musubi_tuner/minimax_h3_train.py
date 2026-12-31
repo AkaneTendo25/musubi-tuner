@@ -219,10 +219,16 @@ class MiniMaxH3Trainer(MiniMaxH3NetworkTrainer):
             or getattr(args, "h3_sparse_teacher_loss_weight", 0) > 0
             or getattr(args, "h3_miowtion_predictor", None)
             or getattr(args, "h3_int8_attention", "off") == "train"
-            or (getattr(args, "h3_attention_kernel", "default") or "default") != "default"
+        ):
+            raise ValueError("--h3_pack_clips is incompatible with sparse attention and --h3_int8_attention train")
+        if (
+            packing
+            and (getattr(args, "h3_attention_kernel", "default") or "default") != "default"
+            and getattr(args, "compile", False)
+            and getattr(args, "compile_fullgraph", False)
         ):
             raise ValueError(
-                "--h3_pack_clips is incompatible with sparse attention, --h3_int8_attention train, and --h3_attention_kernel"
+                "--h3_pack_clips with --h3_attention_kernel uses an eager attention boundary; --compile_fullgraph is unsupported"
             )
         if block_stationary:
             if packing or draws or getattr(args, "h3_multi_timestep_per_clip", False):

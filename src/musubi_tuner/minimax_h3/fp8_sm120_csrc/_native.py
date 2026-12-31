@@ -55,6 +55,8 @@ def ensure_built(device: torch.device | str = "cuda") -> Path:
 
 def _library(device: torch.device) -> ct.CDLL | None:
     index = device.index
+    if device.type == "cuda" and index is None:
+        index = torch.cuda.current_device()
     if index in _ready:
         return _ready[index][1]
     if index in _failed or os.name != "posix" or torch.cuda.get_device_capability(device) not in _build._ARCHES:

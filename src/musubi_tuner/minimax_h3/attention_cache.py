@@ -222,14 +222,28 @@ def cached_attention(
         or attention.reference_sparse_layout is not None
     ):
         raise ValueError("H3 attention side-cache requires dense native SDPA without autotune")
+    fp8_kernel = getattr(attention, "fp8_attention_kernel", "default")
     if varlen_metadata is not None:
-        if getattr(attention, "fp8_attention_kernel", "default") != "default":
-            raise ValueError("H3 SM120 FP8 attention side-cache does not support packed-clip varlen metadata")
+        if fp8_kernel != "default":
+            if query.device.type == "cpu":
+                raise ValueError("H3 SM120 FP8 attention side-cache requires CUDA")
+            if varlen_metadata.mask is not None or not getattr(varlen_metadata, "lengths", ()):
+                return attention._attention_core(query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata)
+            from .fp8_sm120_attention import sm120_fp8_attention_packed_cached
+
+            return sm120_fp8_attention_packed_cached(
+                query,
+                key,
+                value,
+                varlen_metadata.lengths,
+                cache,
+                pad=varlen_metadata.pad,
+                hadamard=fp8_kernel == "sm120_fp8_hadamard",
+            ).flatten(2, 3)
         if query.device.type != "cpu" and varlen_metadata.mask is not None:
             return attention._attention_core(query, key, value, attention_mask, attention_mask_is_padding, varlen_metadata)
         output = _CachedVarlenAttention.apply(query, key, value, varlen_metadata.offsets, varlen_metadata.maximum, cache)
         return output.flatten(2, 3)
-    fp8_kernel = getattr(attention, "fp8_attention_kernel", "default")
     if fp8_kernel != "default":
         from musubi_tuner.minimax_h3.fp8_sm120_attention import sm120_fp8_attention_cached
 

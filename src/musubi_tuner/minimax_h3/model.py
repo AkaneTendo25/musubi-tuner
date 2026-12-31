@@ -389,6 +389,20 @@ class _ClipSegments:
     offsets: torch.Tensor
     maximum: int
     mask: torch.Tensor | None
+    lengths: tuple[int, ...] = ()
+    pad: int = 0
+
+
+@torch.compiler.disable
+def _packed_fp8_core(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, segments: _ClipSegments, hadamard: bool
+) -> torch.Tensor | None:
+    # Unpack CPU metadata here so Dynamo does not specialize a fixed bucket on each clip length.
+    if not segments.lengths:
+        return None
+    from .fp8_sm120_attention import sm120_fp8_attention_packed
+
+    return sm120_fp8_attention_packed(query, key, value, segments.lengths, pad=segments.pad, hadamard=hadamard).flatten(2, 3)
 
 
 @dataclass
@@ -448,7 +462,7 @@ def _pack_clip_states(states: Sequence[MiniMaxH3PackedState], bucket: int) -> Mi
         timestep_embedding=torch.cat([s.timestep_embedding for s in states]),
         adaln_indices=F.pad(torch.cat(indices), (0, pad)),
         rotary_emb=rotary,
-        varlen_metadata=_ClipSegments(offsets, bucket or max(lengths), mask),
+        varlen_metadata=_ClipSegments(offsets, bucket or max(lengths), mask, lengths=tuple(int(x) for x in lengths), pad=int(pad)),
     )
 
 
@@ -758,6 +772,10 @@ class MiniMaxH3Attention(nn.Module):
                     .transpose(1, 2)
                     .flatten(2, 3)
                 )
+            if self.fp8_attention_kernel != "default" and query.is_cuda:
+                packed = _packed_fp8_core(query, key, value, varlen_metadata, self.fp8_attention_kernel == "sm120_fp8_hadamard")
+                if packed is not None:
+                    return packed
             cu, maximum = varlen_metadata.offsets, varlen_metadata.maximum
             varlen = flash_attn_varlen_func or _torch_varlen
             return varlen(query[0], key[0], value[0], cu, cu, maximum, maximum).unsqueeze(0).flatten(2, 3)
