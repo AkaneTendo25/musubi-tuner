@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -14,6 +15,20 @@ from typing import Any
 import numpy as np
 import torch
 from PIL import Image, ImageOps
+
+from musubi_tuner.dataset.vfr_utils import (
+    analyze_pts_timing,
+    demux_clip_timing,
+    effective_pts_fps,
+    format_vfr_warning,
+    frame_duration_seconds,
+    frame_timestamp_seconds,
+    resample_indices_by_pts,
+    stream_end_seconds,
+    stream_rates,
+)
+
+logger = logging.getLogger(__name__)
 
 from musubi_tuner.minimax_h3.options import (
     REFERENCE_IMAGE_SHORT_EDGE as REFERENCE_IMAGE_SHORT_EDGE,
@@ -242,35 +257,247 @@ def _reference_subsample_indices(source_fps: float, sample_fps: float) -> Iterat
         step += 1
 
 
+def _scan_video_timestamps(
+    path: Path,
+    *,
+    max_duration_s: float | None = None,
+) -> tuple[list[float | None], float | None, float | None, float | None, float | None, float | None]:
+    import av
+
+    with av.open(str(path)) as container:
+        if not container.streams.video:
+            raise ValueError(f"H3 reference video has no video stream: {path}")
+        stream = container.streams.video[0]
+        avg_fps, r_fps, guessed_fps, tb = stream_rates(stream)
+        timestamps: list[float | None] = []
+        last_dur: float | None = None
+        last_ts: float | None = None
+        t0: float | None = None
+        truncated = False
+        for frame in container.decode(stream):
+            ts = frame_timestamp_seconds(frame, tb)
+            timestamps.append(ts)
+            # Always record the actual final frame's duration/timestamp (never reuse prior frames).
+            last_dur = frame_duration_seconds(frame, tb)
+            last_ts = ts
+            if ts is not None:
+                if t0 is None:
+                    t0 = ts
+                elif max_duration_s is not None and len(timestamps) >= 3 and (ts - t0) > max_duration_s:
+                    truncated = True
+                    break
+        if last_dur is None and not truncated and last_ts is not None:
+            end_s = stream_end_seconds(stream, tb)
+            if end_s is not None and end_s > last_ts:
+                last_dur = end_s - last_ts
+    return timestamps, avg_fps, r_fps, guessed_fps, tb, last_dur
+
+
+def _materialize_video_indices(path: Path, selected_indices: Sequence[int]) -> np.ndarray:
+    import av
+
+    needed = set(selected_indices)
+    max_needed = max(needed)
+    decoded_by_idx: dict[int, np.ndarray] = {}
+    decoded_count = 0
+    with av.open(str(path)) as container:
+        if not container.streams.video:
+            raise ValueError(f"H3 reference video has no video stream: {path}")
+        stream = container.streams.video[0]
+        for frame_index, frame in enumerate(container.decode(stream)):
+            decoded_count = frame_index + 1
+            if frame_index in needed:
+                decoded_by_idx[frame_index] = frame.to_ndarray(format="rgb24")
+            if frame_index >= max_needed:
+                break
+    missing = needed - set(decoded_by_idx.keys())
+    if missing:
+        raise ValueError(
+            f"Requested frame indices {sorted(missing)[:5]} could not be decoded from H3 reference video {path} "
+            f"(decoded {decoded_count} frames)"
+        )
+    frames = [decoded_by_idx[idx] for idx in selected_indices]
+    if not frames:
+        raise ValueError(f"H3 reference video produced no frames: {path}")
+    return np.stack(frames)
+
+
+def _decode_video_cfr(
+    path: Path,
+    target_frames: int | None,
+    *,
+    sample_fps: float | None,
+    source_fps: float,
+) -> tuple[list[np.ndarray], list[float | None], float | None, float | None, float | None, float | None, float | None]:
+    import av
+
+    with av.open(str(path)) as container:
+        if not container.streams.video:
+            raise ValueError(f"H3 reference video has no video stream: {path}")
+        stream = container.streams.video[0]
+        avg_fps, r_fps, guessed_fps, tb = stream_rates(stream)
+        source_limit = _source_frame_limit(target_frames, source_fps) if target_frames is not None else None
+        frames: list[np.ndarray] = []
+        timestamps: list[float | None] = []
+        last_dur: float | None = None
+        last_ts: float | None = None
+        truncated = False
+        indices = _reference_subsample_indices(source_fps, sample_fps) if sample_fps is not None else None
+        next_index = next(indices) if indices is not None else None
+        for frame_index, frame in enumerate(container.decode(stream)):
+            ts = frame_timestamp_seconds(frame, tb)
+            timestamps.append(ts)
+            last_dur = frame_duration_seconds(frame, tb)
+            last_ts = ts
+            if indices is None or frame_index == next_index:
+                frames.append(frame.to_ndarray(format="rgb24"))
+                if indices is not None:
+                    next_index = next(indices)
+            if source_limit is not None and frame_index + 1 >= source_limit:
+                truncated = True
+                break
+        if last_dur is None and not truncated and last_ts is not None:
+            end_s = stream_end_seconds(stream, tb)
+            if end_s is not None and end_s > last_ts:
+                last_dur = end_s - last_ts
+    return frames, timestamps, avg_fps, r_fps, guessed_fps, tb, last_dur
+
+
+def _decode_video_vfr(
+    path: Path,
+    timestamps: Sequence[float | None],
+    timing: Any,
+    target_frames: int | None,
+    *,
+    sample_fps: float | None,
+    source_fps: float,
+    last_frame_duration_s: float | None = None,
+) -> tuple[np.ndarray, float]:
+    if sample_fps is not None:
+        eff_fps = effective_pts_fps(timestamps, fallback_fps=source_fps)
+        # Keep uniform temporal spacing via causal hold (never deduplicate across stalls)
+        # so downstream fixed-stride RoPE (VIDEO_FPS / min(sample_fps, eff_fps)) matches
+        # the exact frame grid.
+        grid_fps = min(sample_fps, eff_fps)
+        max_samples: int | None = None
+        if target_frames is not None:
+            max_samples = max(1, math.floor((float(target_frames) / float(VIDEO_FPS)) * grid_fps + 0.5))
+        selected = resample_indices_by_pts(
+            timestamps,
+            grid_fps,
+            fallback_fps=eff_fps,
+            max_output_frames=max_samples,
+            deduplicate=False,
+            last_frame_duration_s=last_frame_duration_s,
+        )
+        logger.warning(
+            format_vfr_warning(
+                path,
+                timing,
+                action=f"sampling reference frames by PTS at {grid_fps:.3f} fps (eff_fps={eff_fps:.3f})",
+            )
+        )
+        return _materialize_video_indices(path, selected), eff_fps
+
+    selected = resample_indices_by_pts(
+        timestamps,
+        float(VIDEO_FPS),
+        fallback_fps=source_fps,
+        max_output_frames=target_frames,
+        last_frame_duration_s=last_frame_duration_s,
+    )
+    logger.warning(
+        format_vfr_warning(
+            path,
+            timing,
+            action=f"normalizing reference frames by PTS to {VIDEO_FPS} fps CFR",
+        )
+    )
+    return _materialize_video_indices(path, selected), float(VIDEO_FPS)
+
+
 def _decode_video(path: Path, target_frames: int | None = None, *, sample_fps: float | None = None) -> tuple[np.ndarray, float]:
     try:
-        import av
+        # Fast demux-only clip-level check flags clips needing full decoded PTS verification
+        # (late VFR transitions, header disagreement, missing packet PTS, or DTS anomalies).
+        clip_timing = demux_clip_timing(path)
+        source_fps = clip_timing.avg_fps or clip_timing.guessed_fps or clip_timing.r_fps or clip_timing.fitted_fps
+        needs_full_scan = (
+            clip_timing.is_vfr or clip_timing.header_vfr or clip_timing.needs_decoded_verification or source_fps is None
+        )
 
-        with av.open(str(path)) as container:
-            if not container.streams.video:
-                raise ValueError(f"H3 reference video has no video stream: {path}")
-            stream = container.streams.video[0]
-            rate = stream.average_rate or getattr(stream, "guessed_rate", None)
-            if rate is None or float(rate) <= 0:
+        if needs_full_scan:
+            timestamps, avg_fps, r_fps, guessed_fps, tb, last_dur = _scan_video_timestamps(path)
+            if not timestamps:
+                raise ValueError(f"H3 reference video produced no frames: {path}")
+            timing = analyze_pts_timing(
+                timestamps,
+                avg_fps=avg_fps,
+                r_fps=r_fps,
+                guessed_fps=guessed_fps,
+                time_base=tb,
+                nominal_fps=source_fps,
+            )
+            resolved_fps = source_fps or timing.effective_fps
+            if resolved_fps is None or resolved_fps <= 0:
                 raise ValueError(f"H3 reference video has no usable frame rate: {path}")
-            source_fps = float(rate)
-            source_limit = _source_frame_limit(target_frames, source_fps) if target_frames is not None else None
-            frames = []
-            indices = _reference_subsample_indices(source_fps, sample_fps) if sample_fps is not None else None
-            next_index = next(indices) if indices is not None else None
-            for frame_index, frame in enumerate(container.decode(stream)):
-                if indices is None or frame_index == next_index:
-                    frames.append(frame.to_ndarray(format="rgb24"))
-                    if indices is not None:
-                        next_index = next(indices)
-                if source_limit is not None and frame_index + 1 >= source_limit:
-                    break
+            if timing.is_vfr and any(ts is not None for ts in timestamps):
+                return _decode_video_vfr(
+                    path,
+                    timestamps,
+                    timing,
+                    target_frames,
+                    sample_fps=sample_fps,
+                    source_fps=resolved_fps,
+                    last_frame_duration_s=last_dur,
+                )
+            frames, _, _, _, _, _, _ = _decode_video_cfr(path, target_frames, sample_fps=sample_fps, source_fps=resolved_fps)
+            if not frames:
+                raise ValueError(f"H3 reference video produced no frames: {path}")
+            return np.stack(frames), resolved_fps
+
+        if source_fps is None or source_fps <= 0:
+            raise ValueError(f"H3 reference video has no usable frame rate: {path}")
+
+        frames, timestamps, avg_fps, r_fps, guessed_fps, tb, last_dur = _decode_video_cfr(
+            path, target_frames, sample_fps=sample_fps, source_fps=source_fps
+        )
+        if not frames:
+            raise ValueError(f"H3 reference video produced no frames: {path}")
+
+        timing = analyze_pts_timing(
+            timestamps,
+            avg_fps=avg_fps,
+            r_fps=r_fps,
+            guessed_fps=guessed_fps,
+            time_base=tb,
+            nominal_fps=source_fps,
+        )
+        if timing.is_vfr and any(ts is not None for ts in timestamps):
+            if sample_fps is None and target_frames is not None:
+                max_dur = (target_frames + 1) / float(VIDEO_FPS)
+                timestamps, avg_fps, r_fps, guessed_fps, tb, last_dur = _scan_video_timestamps(path, max_duration_s=max_dur)
+                timing = analyze_pts_timing(
+                    timestamps,
+                    avg_fps=avg_fps,
+                    r_fps=r_fps,
+                    guessed_fps=guessed_fps,
+                    time_base=tb,
+                    nominal_fps=source_fps,
+                )
+            return _decode_video_vfr(
+                path,
+                timestamps,
+                timing,
+                target_frames,
+                sample_fps=sample_fps,
+                source_fps=source_fps,
+                last_frame_duration_s=last_dur,
+            )
     except ValueError:
         raise
     except Exception as error:
         raise RuntimeError(f"cannot decode H3 reference video {path}: {error}") from error
-    if not frames:
-        raise ValueError(f"H3 reference video produced no frames: {path}")
     return np.stack(frames), source_fps
 
 

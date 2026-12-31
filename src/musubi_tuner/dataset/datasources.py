@@ -8,7 +8,13 @@ from typing import Callable, Optional, TYPE_CHECKING
 import numpy as np
 from PIL import Image
 
-from musubi_tuner.dataset.media_utils import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, glob_images, glob_videos, load_video
+from musubi_tuner.dataset.media_utils import (
+    IMAGE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    glob_images,
+    glob_videos,
+    load_video_with_timing_map,
+)
 
 if TYPE_CHECKING:
     from musubi_tuner.dataset.bucket import BucketSelector
@@ -54,6 +60,11 @@ def _load_video_loss_mask(
     source_fps: Optional[float],
     target_fps: Optional[float],
     invert: bool,
+    vfr_policy: str = "warn",
+    vfr_target_fps: Optional[float] = None,
+    force_cfr_fps: Optional[float] = None,
+    selection_indices: Optional[list[int]] = None,
+    paired_frame_times_s: Optional[list[float]] = None,
 ) -> Optional[list[Image.Image]]:
     if not path:
         return None
@@ -63,13 +74,18 @@ def _load_video_loss_mask(
         with Image.open(path) as image:
             frame = _loss_mask_image(image.copy(), invert=invert)
         return [frame] * frame_count
-    frames = load_video(
+    frames, _, _, _ = load_video_with_timing_map(
         path,
         start_frame,
         end_frame,
         bucket_reso=bucket_reso,
         source_fps=source_fps,
         target_fps=target_fps,
+        vfr_policy=vfr_policy,
+        vfr_target_fps=vfr_target_fps,
+        force_cfr_fps=force_cfr_fps,
+        selection_indices=selection_indices,
+        paired_frame_times_s=paired_frame_times_s,
     )
     if not frames:
         raise ValueError(f"loss mask source contains no usable frames: {path}")
@@ -609,9 +625,33 @@ class VideoDatasource(ContentDatasource):
 
         self.source_fps = None
         self.target_fps = None
+        self.vfr_policy = "warn"
+        self.vfr_target_fps = None
 
     def __len__(self):
         raise NotImplementedError
+
+    def get_video_data_with_timing(
+        self,
+        video_path: str,
+        start_frame: Optional[int] = None,
+        end_frame: Optional[int] = None,
+        bucket_selector: Optional[BucketSelector] = None,
+    ) -> tuple[list[Image.Image], Optional[list[int]], Optional[float], Optional[list[float]]]:
+        start_frame = start_frame if start_frame is not None else self.start_frame
+        end_frame = end_frame if end_frame is not None else self.end_frame
+        bucket_selector = bucket_selector if bucket_selector is not None else self.bucket_selector
+
+        return load_video_with_timing_map(
+            video_path,
+            start_frame,
+            end_frame,
+            bucket_selector,
+            source_fps=self.source_fps,
+            target_fps=self.target_fps,
+            vfr_policy=self.vfr_policy,
+            vfr_target_fps=self.vfr_target_fps,
+        )
 
     def get_video_data_from_path(
         self,
@@ -621,14 +661,7 @@ class VideoDatasource(ContentDatasource):
         bucket_selector: Optional[BucketSelector] = None,
     ) -> list[Image.Image]:
         # this method can resize the video if bucket_selector is given to reduce the memory usage
-
-        start_frame = start_frame if start_frame is not None else self.start_frame
-        end_frame = end_frame if end_frame is not None else self.end_frame
-        bucket_selector = bucket_selector if bucket_selector is not None else self.bucket_selector
-
-        video = load_video(
-            video_path, start_frame, end_frame, bucket_selector, source_fps=self.source_fps, target_fps=self.target_fps
-        )
+        video, _, _, _ = self.get_video_data_with_timing(video_path, start_frame, end_frame, bucket_selector)
         return video
 
     def get_control_data_from_path(
@@ -637,13 +670,28 @@ class VideoDatasource(ContentDatasource):
         start_frame: Optional[int] = None,
         end_frame: Optional[int] = None,
         bucket_selector: Optional[BucketSelector] = None,
+        *,
+        vfr_target_fps: Optional[float] = None,
+        force_cfr_fps: Optional[float] = None,
+        selection_indices: Optional[list[int]] = None,
+        paired_frame_times_s: Optional[list[float]] = None,
     ) -> list[Image.Image]:
         start_frame = start_frame if start_frame is not None else self.start_frame
         end_frame = end_frame if end_frame is not None else self.end_frame
         bucket_selector = bucket_selector if bucket_selector is not None else self.bucket_selector
 
-        control = load_video(
-            control_path, start_frame, end_frame, bucket_selector, source_fps=self.source_fps, target_fps=self.target_fps
+        control, _, _, _ = load_video_with_timing_map(
+            control_path,
+            start_frame,
+            end_frame,
+            bucket_selector,
+            source_fps=self.source_fps,
+            target_fps=self.target_fps,
+            vfr_policy=self.vfr_policy,
+            vfr_target_fps=vfr_target_fps if vfr_target_fps is not None else self.vfr_target_fps,
+            force_cfr_fps=force_cfr_fps,
+            selection_indices=selection_indices,
+            paired_frame_times_s=paired_frame_times_s,
         )
         return control
 
@@ -657,6 +705,10 @@ class VideoDatasource(ContentDatasource):
     def set_source_and_target_fps(self, source_fps: Optional[float], target_fps: Optional[float]):
         self.source_fps = source_fps
         self.target_fps = target_fps
+
+    def set_vfr_policy(self, vfr_policy: str, vfr_target_fps: Optional[float] = None):
+        self.vfr_policy = vfr_policy
+        self.vfr_target_fps = vfr_target_fps
 
     def __iter__(self):
         raise NotImplementedError
@@ -745,14 +797,26 @@ class VideoDirectoryDatasource(VideoDatasource):
         bucket_selector: Optional[BucketSelector] = None,
     ) -> tuple[str, list[Image.Image], str, Optional[list[Image.Image]], Optional[list[Image.Image]]]:
         video_path = self.video_paths[idx]
-        video = self.get_video_data_from_path(video_path, start_frame, end_frame, bucket_selector)
+        video, target_indices, target_cfr_fps, target_frame_times = self.get_video_data_with_timing(
+            video_path, start_frame, end_frame, bucket_selector
+        )
+        paired_force_cfr_fps = target_cfr_fps if target_indices is not None else None
+        paired_frame_times = target_frame_times if target_indices is None else None
 
         _, caption = self.get_caption(idx)
 
         control = None
         if self.control_directory is not None and video_path in self.control_paths:
             control_path = self.control_paths[video_path]
-            control = self.get_control_data_from_path(control_path, start_frame, end_frame, bucket_selector)
+            control = self.get_control_data_from_path(
+                control_path,
+                start_frame,
+                end_frame,
+                bucket_selector,
+                force_cfr_fps=paired_force_cfr_fps,
+                selection_indices=target_indices,
+                paired_frame_times_s=paired_frame_times,
+            )
 
         effective_start = start_frame if start_frame is not None else self.start_frame
         effective_end = end_frame if end_frame is not None else self.end_frame
@@ -766,6 +830,11 @@ class VideoDirectoryDatasource(VideoDatasource):
             source_fps=self.source_fps,
             target_fps=self.target_fps,
             invert=self.loss_mask_invert,
+            vfr_policy=self.vfr_policy,
+            vfr_target_fps=self.vfr_target_fps,
+            force_cfr_fps=paired_force_cfr_fps,
+            selection_indices=target_indices,
+            paired_frame_times_s=paired_frame_times,
         )
 
         return video_path, video, caption, control, loss_mask
@@ -858,14 +927,26 @@ class VideoJsonlDatasource(VideoDatasource):
     ) -> tuple[str, list[Image.Image], str, Optional[list[Image.Image]], Optional[list[Image.Image]]]:
         data = self.data[idx]
         video_path = data["video_path"]
-        video = self.get_video_data_from_path(video_path, start_frame, end_frame, bucket_selector)
+        video, target_indices, target_cfr_fps, target_frame_times = self.get_video_data_with_timing(
+            video_path, start_frame, end_frame, bucket_selector
+        )
+        paired_force_cfr_fps = target_cfr_fps if target_indices is not None else None
+        paired_frame_times = target_frame_times if target_indices is None else None
 
         caption = data["caption"]
 
         control = None
         if "control_path" in data and data["control_path"]:
             control_path = data["control_path"]
-            control = self.get_control_data_from_path(control_path, start_frame, end_frame, bucket_selector)
+            control = self.get_control_data_from_path(
+                control_path,
+                start_frame,
+                end_frame,
+                bucket_selector,
+                force_cfr_fps=paired_force_cfr_fps,
+                selection_indices=target_indices,
+                paired_frame_times_s=paired_frame_times,
+            )
 
         effective_start = start_frame if start_frame is not None else self.start_frame
         effective_end = end_frame if end_frame is not None else self.end_frame
@@ -880,6 +961,11 @@ class VideoJsonlDatasource(VideoDatasource):
             source_fps=self.source_fps,
             target_fps=self.target_fps,
             invert=self.loss_mask_invert,
+            vfr_policy=self.vfr_policy,
+            vfr_target_fps=self.vfr_target_fps,
+            force_cfr_fps=paired_force_cfr_fps,
+            selection_indices=target_indices,
+            paired_frame_times_s=paired_frame_times,
         )
 
         return video_path, video, caption, control, loss_mask

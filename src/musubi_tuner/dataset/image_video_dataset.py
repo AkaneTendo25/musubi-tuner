@@ -924,6 +924,7 @@ class VideoDataset(BaseDataset):
         target_frames: Optional[list[int]] = None,
         max_frames: Optional[int] = None,
         source_fps: Optional[float] = None,
+        vfr_policy: str = "warn",
         video_directory: Optional[str] = None,
         video_jsonl_file: Optional[str] = None,
         control_directory: Optional[str] = None,
@@ -961,6 +962,9 @@ class VideoDataset(BaseDataset):
         self.frame_sample = frame_sample
         self.max_frames = max_frames
         self.source_fps = source_fps
+        from musubi_tuner.dataset.vfr_utils import validate_vfr_policy
+
+        self.vfr_policy = validate_vfr_policy(vfr_policy)
         self.fp_latent_window_size = fp_latent_window_size
 
         self.vae_frame_stride = 4
@@ -1052,6 +1056,7 @@ class VideoDataset(BaseDataset):
         metadata["target_frames"] = self.target_frames
         metadata["max_frames"] = self.max_frames
         metadata["source_fps"] = self.source_fps
+        metadata["vfr_policy"] = self.vfr_policy
         metadata["has_control"] = self.has_control
         return metadata
 
@@ -1062,6 +1067,7 @@ class VideoDataset(BaseDataset):
             self.datasource.set_source_and_target_fps(self.source_fps, self.target_fps)
         else:
             self.datasource.set_source_and_target_fps(None, None)  # no conversion
+        self.datasource.set_vfr_policy(self.vfr_policy, self.target_fps)
 
         executor = ThreadPoolExecutor(max_workers=num_workers)
 

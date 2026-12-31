@@ -80,6 +80,7 @@ class VideoDatasetParams(BaseDatasetParams):
     frame_sample: Optional[int] = 1
     max_frames: Optional[int] = 129
     source_fps: Optional[float] = None
+    vfr_policy: str = "warn"
 
     # FramePack dependent parameters
     fp_latent_window_size: Optional[int] = 9
@@ -159,6 +160,7 @@ class ConfigSanitizer:
         "cache_directory": str,
         "latent_cache_directory": str,
         "source_fps": float,
+        "vfr_policy": str,
         "fp_latent_window_size": int,
     }
 
@@ -366,6 +368,7 @@ def generate_dataset_group_by_blueprint(
         frame_sample: {dataset.frame_sample}
         max_frames: {dataset.max_frames}
         source_fps: {dataset.source_fps}
+        vfr_policy: {dataset.vfr_policy}
         fp_latent_window_size: {dataset.fp_latent_window_size}
     \n"""
                 ),
