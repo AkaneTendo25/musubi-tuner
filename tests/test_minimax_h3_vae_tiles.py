@@ -114,3 +114,39 @@ def test_tile_batch_retries_one_tile_after_oom():
     assert process.attempts == [4, 2, 2, 2]
     for index, output in enumerate(actual):
         torch.testing.assert_close(output, tiles[index] * 2)
+
+
+def test_decoder_stitch_matches_comfyui_continuous_2d_corners():
+    model = _model(MiniMaxH3VideoDecoderModel)
+    model.tile_sample_min_height = 64
+    model.tile_sample_min_width = 64
+    model.tile_sample_min_overlap_height = 16
+    model.tile_sample_min_overlap_width = 16
+
+    height, width = 96, 112
+    y_starts, y_lengths, y_overlaps = model._split_tiles(height, 64, 16)
+    x_starts, x_lengths, x_overlaps = model._split_tiles(width, 64, 16)
+    assert len(y_starts) == 2 and len(x_starts) == 2
+
+    # Four distinct tile values so 2D overlap corners test continuous bilinear blending
+    tile_values = [[1.0, 2.0], [4.0, 8.0]]
+    rows = [
+        [torch.full((1, 1, 1, y_lengths[r], x_lengths[c]), tile_values[r][c]) for c in range(len(x_starts))]
+        for r in range(len(y_starts))
+    ]
+    stitched = model._stitch_tiles(rows, y_overlaps, x_overlaps, x_starts, x_lengths, height, width)
+    assert stitched.shape == (1, 1, 1, height, width)
+
+    # Separable horizontal-then-vertical linear reference (algebraically identical to ComfyUI tiled_decode)
+    row0 = MiniMaxH3VideoDecoderModel._blend(rows[0][0], rows[0][1], x_overlaps[0], -1)
+    row0 = torch.cat((rows[0][0][..., :, : -x_overlaps[0]], row0), dim=-1)
+    row1 = MiniMaxH3VideoDecoderModel._blend(rows[1][0], rows[1][1], x_overlaps[0], -1)
+    row1 = torch.cat((rows[1][0][..., :, : -x_overlaps[0]], row1), dim=-1)
+    expected = MiniMaxH3VideoDecoderModel._blend(row0, row1, y_overlaps[0], -2)
+    expected = torch.cat((row0[..., : -y_overlaps[0], :], expected), dim=-2)
+
+    torch.testing.assert_close(stitched, expected, rtol=0, atol=1e-6)
+    # Corner first pixel (top-left of 2D overlap) must match top-left tile smoothly (no discontinuity jump)
+    y0, x0 = y_starts[1], x_starts[1]
+    assert float((stitched[0, 0, 0, y0, x0] - stitched[0, 0, 0, y0 - 1, x0]).abs()) < 1e-5
+    assert float((stitched[0, 0, 0, y0, x0] - stitched[0, 0, 0, y0, x0 - 1]).abs()) < 1e-5

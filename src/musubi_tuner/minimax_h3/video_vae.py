@@ -668,7 +668,63 @@ class MiniMaxH3VideoDecoderModel(nn.Module):
 
     _split_tiles = MiniMaxH3VideoEncoderModel._split_tiles
     _blend = staticmethod(MiniMaxH3VideoEncoderModel._blend)
-    _stitch_tiles = MiniMaxH3VideoEncoderModel._stitch_tiles
+
+    def _stitch_tiles(
+        self,
+        tiles: list[list[torch.Tensor]],
+        height_overlaps: list[int],
+        width_overlaps: list[int],
+        x_starts: list[int],
+        x_lengths: list[int],
+        height: int,
+        width: int,
+    ) -> torch.Tensor:
+        """Continuous 2D linear tile stitching matching upstream ComfyUI MiniMaxH3VideoVAE.tiled_decode."""
+        canvas: torch.Tensor | None = None
+        strip: torch.Tensor | None = None
+        out_y = 0
+        num_rows = len(tiles)
+        for row_index, row in enumerate(tiles):
+            new_strip: torch.Tensor | None = None
+            left_tail: torch.Tensor | None = None
+            out_x = 0
+            tile_height = 0
+            num_cols = len(row)
+            for col_index, tile in enumerate(row):
+                if row_index > 0:
+                    assert strip is not None
+                    x_start = x_starts[col_index]
+                    x_len = x_lengths[col_index]
+                    tile = self._blend(
+                        strip[..., :, x_start : x_start + x_len],
+                        tile,
+                        height_overlaps[row_index - 1],
+                        -2,
+                    )
+                if col_index > 0:
+                    assert left_tail is not None
+                    tile = self._blend(left_tail, tile, width_overlaps[col_index - 1], -1)
+                if col_index < num_cols - 1:
+                    x_ov = width_overlaps[col_index]
+                    left_tail = tile[..., :, -x_ov:].clone()
+                    tile = tile[..., :, :-x_ov]
+                else:
+                    left_tail = None
+                if canvas is None:
+                    canvas = torch.empty(*tile.shape[:-2], height, width, dtype=tile.dtype, device=tile.device)
+                if row_index < num_rows - 1:
+                    y_ov = height_overlaps[row_index]
+                    if new_strip is None:
+                        new_strip = torch.empty(*tile.shape[:-2], y_ov, width, dtype=tile.dtype, device=tile.device)
+                    new_strip[..., :, out_x : out_x + tile.shape[-1]] = tile[..., -y_ov:, :]
+                    tile = tile[..., :-y_ov, :]
+                tile_height = tile.shape[-2]
+                canvas[..., out_y : out_y + tile_height, out_x : out_x + tile.shape[-1]].copy_(tile)
+                out_x += tile.shape[-1]
+            strip = new_strip
+            out_y += tile_height
+        assert canvas is not None
+        return canvas
 
     def _decode_clip(self, latents: torch.Tensor) -> torch.Tensor:
         height = latents.shape[-2] * self.spatial_compression_ratio
@@ -696,7 +752,7 @@ class MiniMaxH3VideoDecoderModel(nn.Module):
         ]
         decoded = _process_tiles(tiles, nn.Sequential(self.post_quant_conv, self.decoder), latents.shape[0])
         rows = [decoded[row_start : row_start + num_cols] for row_start in range(0, len(decoded), num_cols)]
-        return self._stitch_tiles(rows, y_overlaps, x_overlaps)
+        return self._stitch_tiles(rows, y_overlaps, x_overlaps, x_starts, x_lengths, height, width)
 
     def _decode_temporal(self, latents: torch.Tensor) -> torch.Tensor:
         chunk_size = self.tokens_chunk_size
