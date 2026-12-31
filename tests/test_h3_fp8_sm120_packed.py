@@ -10,9 +10,16 @@ from torch.utils.checkpoint import checkpoint
 
 from musubi_tuner.minimax_h3 import fp8_sm120_attention as fp8
 from musubi_tuner.minimax_h3 import fp8_sm120_csrc as native
+from musubi_tuner.minimax_h3 import model as h3_model
 from musubi_tuner.minimax_h3.attention_cache import AttentionCache, attention_cache_context, cached_attention
 from musubi_tuner.minimax_h3.fp8_sm120_csrc import _native
-from musubi_tuner.minimax_h3.model import MiniMaxH3Attention, MiniMaxH3PackedState, _ClipSegments, _pack_clip_states
+from musubi_tuner.minimax_h3.model import (
+    MiniMaxH3Attention,
+    MiniMaxH3PackedState,
+    _ClipSegments,
+    _needs_packed_attention_mask,
+    _pack_clip_states,
+)
 
 
 def test_clip_metadata_and_mask():
@@ -57,6 +64,16 @@ def test_model_dispatch(monkeypatch, hadamard):
         monkeypatch.setattr(attn, "_attention_core", fallback)
         assert cached_attention(attn, x, x, x, None, varlen_metadata=meta) is output
         fallback.assert_called_once()
+
+
+def test_pack_mask_skipped_for_cuda_fp8_without_varlen_backends(monkeypatch):
+    monkeypatch.setattr(h3_model, "flash_attn_varlen_func", None)
+    monkeypatch.setattr(h3_model, "_torch_varlen", None)
+    fake_cuda = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16)
+    fake_cpu = SimpleNamespace(is_cuda=False, dtype=torch.bfloat16)
+    assert _needs_packed_attention_mask(fake_cuda, fp8_packed=False) is True
+    assert _needs_packed_attention_mask(fake_cuda, fp8_packed=True) is False
+    assert _needs_packed_attention_mask(fake_cpu, fp8_packed=True) is True
 
 
 def test_current_cuda_device(monkeypatch):

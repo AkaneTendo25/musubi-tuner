@@ -113,9 +113,16 @@ def test_packed_training_rejects_unsupported_attention(tmp_path: Path, option: s
     config = _config(tmp_path)
     config.dataset.datasets[0].batch_size = 2
     config.h3_full_finetune.h3_pack_clips = True
+    base_args = _parse(build_full_finetune_cmd(config))
     config.h3_full_finetune.h3_advanced_options = option
     errors = validate_full_finetune_config(config)["field_errors"]
     assert option.split()[0] in str(errors["h3_full_finetune.h3_advanced_options"])
+    if "int8" in option:
+        base_args.h3_int8_attention = "train"
+    else:
+        base_args.h3_block_sparse_kv_fraction = 0.5
+    with pytest.raises(ValueError, match="incompatible with sparse attention and --h3_int8_attention train"):
+        MiniMaxH3Trainer()._validate_full_finetune_args(base_args)
 
 
 def test_grouped_training_options(tmp_path: Path) -> None:

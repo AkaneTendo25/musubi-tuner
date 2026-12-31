@@ -428,7 +428,15 @@ class MiniMaxH3PackedState:
     varlen_metadata: _VarlenMetadata | _ClipSegments | None = None
 
 
-def _pack_clip_states(states: Sequence[MiniMaxH3PackedState], bucket: int) -> MiniMaxH3PackedState:
+def _needs_packed_attention_mask(hidden: torch.Tensor, *, fp8_packed: bool = False) -> bool:
+    if fp8_packed and hidden.is_cuda:
+        return False
+    return (flash_attn_varlen_func is None and _torch_varlen is None) or not (
+        _flash_varlen_supported(hidden) or (hidden.is_cuda and torch.is_autocast_enabled("cuda"))
+    )
+
+
+def _pack_clip_states(states: Sequence[MiniMaxH3PackedState], bucket: int, *, fp8_packed: bool = False) -> MiniMaxH3PackedState:
     """Join independently refined clips for the transformer stack only."""
     from dataclasses import replace
 
@@ -450,9 +458,7 @@ def _pack_clip_states(states: Sequence[MiniMaxH3PackedState], bucket: int) -> Mi
     offsets = torch.tensor([0, *lengths, *([pad] if bucket else [])], dtype=torch.int32, device="cpu").cumsum(0, dtype=torch.int32)
     offsets = offsets.to(hidden.device, non_blocking=True)
     mask = None
-    if (flash_attn_varlen_func is None and _torch_varlen is None) or not (
-        _flash_varlen_supported(hidden) or (hidden.is_cuda and torch.is_autocast_enabled("cuda"))
-    ):
+    if _needs_packed_attention_mask(hidden, fp8_packed=fp8_packed):
         rows = torch.arange(total + pad, device=hidden.device)
         segment = torch.bucketize(rows, offsets[1:], right=True)
         mask = segment[:, None] == segment[None, :]
@@ -2117,7 +2123,7 @@ class MiniMaxH3Transformer(nn.Module):
                 states.append(self._prepare(**kwargs))
         if pack_tokens is not None:
             clips = states
-            states = [_pack_clip_states(clips, pack_tokens)]
+            states = [_pack_clip_states(clips, pack_tokens, fp8_packed=self.attention_kernel != "default")]
         if self.reusable_activation_offloader is not None and torch.is_grad_enabled():
             self.reusable_activation_offloader.begin_forward()
         # An offloader that retires a swapped block from a backward hook counts
