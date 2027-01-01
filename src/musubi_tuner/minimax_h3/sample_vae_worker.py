@@ -122,6 +122,7 @@ def decode_sample(bundle, video, audio, device, frames, slots, decode_av=decode_
 def decode_metrics(device, started):
     cuda = device.type == "cuda"
     if cuda:
+        # perf-lint-ok: Include pending GPU work in the sample worker's elapsed decode time.
         torch.cuda.synchronize(device)
     return dict(
         seconds=time.perf_counter() - started,

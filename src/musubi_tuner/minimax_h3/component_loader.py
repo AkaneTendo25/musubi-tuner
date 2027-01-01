@@ -105,7 +105,9 @@ def _load_subset(
     info = model.load_state_dict(state_dict, strict=True, assign=True)
     if info.missing_keys or info.unexpected_keys:
         raise RuntimeError(f"strict component load failed: {info}")
-    model.requires_grad_(False).eval()
+    # Strict assignment materializes the meta parameters but skips non-persistent
+    # buffers (including RoPE). A device-only move preserves checkpoint dtypes.
+    model.to(device=device).requires_grad_(False).eval()
     logger.info(
         "Loaded %d tensors from %s on %s; validated %d known decoder tensors",
         len(state_dict),
@@ -141,8 +143,6 @@ def load_video_vae_encoder(source: Path, device: str | torch.device) -> MiniMaxH
         allowed_ignored_keys=frozenset(("latents_mean", "latents_std")),
         required_dtype=(torch.float16, torch.float32),
     )
-    model.latents_mean = torch.tensor(metadata["latents_mean"], dtype=torch.float32, device=device)
-    model.latents_std = torch.tensor(metadata["latents_std"], dtype=torch.float32, device=device)
     stat = path.stat()
     model.checkpoint_identity = (str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ino)
     return model
@@ -183,8 +183,6 @@ def load_audio_vae_encoder(source: Path, device: str | torch.device) -> MiniMaxH
         allowed_ignored_keys=frozenset(("latents_mean", "latents_std")),
         required_dtype=torch.float32,
     )
-    model.latents_mean = torch.tensor(metadata["latents_mean"], dtype=torch.float32, device=device)
-    model.latents_std = torch.tensor(metadata["latents_std"], dtype=torch.float32, device=device)
     return model
 
 
@@ -214,8 +212,6 @@ def load_video_vae_decoder(source: Path, device: str | torch.device) -> MiniMaxH
         allowed_ignored_keys=frozenset(("decoder.mask_token", "latents_mean", "latents_std")),
         required_dtype=(torch.float16, torch.float32),
     )
-    model.latents_mean = torch.tensor(metadata["latents_mean"], dtype=torch.float32, device=device)
-    model.latents_std = torch.tensor(metadata["latents_std"], dtype=torch.float32, device=device)
     return model
 
 
@@ -243,8 +239,6 @@ def load_audio_vae_decoder(source: Path, device: str | torch.device) -> MiniMaxH
         allowed_ignored_keys=frozenset(("latents_mean", "latents_std")),
         required_dtype=torch.float32,
     )
-    model.latents_mean = torch.tensor(metadata["latents_mean"], dtype=torch.float32, device=device)
-    model.latents_std = torch.tensor(metadata["latents_std"], dtype=torch.float32, device=device)
     return model
 
 

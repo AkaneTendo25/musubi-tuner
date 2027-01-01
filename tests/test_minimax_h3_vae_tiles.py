@@ -150,3 +150,63 @@ def test_decoder_stitch_matches_comfyui_continuous_2d_corners():
     y0, x0 = y_starts[1], x_starts[1]
     assert float((stitched[0, 0, 0, y0, x0] - stitched[0, 0, 0, y0 - 1, x0]).abs()) < 1e-5
     assert float((stitched[0, 0, 0, y0, x0] - stitched[0, 0, 0, y0, x0 - 1]).abs()) < 1e-5
+
+
+def test_video_group_norm_channels_last_3d_parity():
+    gn = video_vae.MiniMaxH3VideoGroupNorm(4, 16, eps=1e-6).eval()
+    for shape in ((2, 16, 5, 8, 8), (1, 16, 1, 4, 4)):
+        x = torch.randn(*shape)
+        ref = gn(x)
+        x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+        out = gn(x_cl)
+        if shape[0] * shape[2] > 1:
+            assert out.is_contiguous(memory_format=torch.channels_last_3d)
+        torch.testing.assert_close(out.contiguous(), ref, rtol=1e-5, atol=1e-5)
+
+
+def test_encoder_fast_encode_short_tail_and_cl3d_parity():
+    torch.manual_seed(0)
+    enc_base = MiniMaxH3VideoEncoderModel(tuple([0.0] * 24), tuple([1.0] * 24))
+    enc_base.encoder = video_vae.MiniMaxH3VideoEncoder3d(
+        in_channels=3,
+        out_channels=48,
+        block_out_channels=(8, 8, 8, 8, 8, 8),
+        layers_per_block=1,
+        norm_num_groups=4,
+    )
+    enc_base.tile_sample_min_height = 32
+    enc_base.tile_sample_min_width = 32
+    enc_base.tile_sample_min_overlap_height = 16
+    enc_base.tile_sample_min_overlap_width = 16
+    enc_base.eval().requires_grad_(False)
+
+    enc_fast = MiniMaxH3VideoEncoderModel(tuple([0.0] * 24), tuple([1.0] * 24))
+    enc_fast.encoder = video_vae.MiniMaxH3VideoEncoder3d(
+        in_channels=3,
+        out_channels=48,
+        block_out_channels=(8, 8, 8, 8, 8, 8),
+        layers_per_block=1,
+        norm_num_groups=4,
+    )
+    enc_fast.tile_sample_min_height = 32
+    enc_fast.tile_sample_min_width = 32
+    enc_fast.tile_sample_min_overlap_height = 16
+    enc_fast.tile_sample_min_overlap_width = 16
+    enc_fast.load_state_dict(enc_base.state_dict())
+    enc_fast.eval().requires_grad_(False)
+    enc_fast.configure_fast_encode(tile_batch_size=3, channels_last_3d=True, short_tail=True, compile_encoder=False)
+
+    for num_frames in (22, 34, 39):
+        pixels = torch.randn(1, 3, num_frames, 48, 64)
+        with torch.no_grad():
+            ref = enc_base.encode(pixels)
+            got = enc_fast.encode(pixels)
+        assert got.shape == ref.shape
+        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+    # Verify int32 reflection_pad3d safety cap prevents >2^31-1 element batches at 128 channels
+    cap_model = MiniMaxH3VideoEncoderModel(tuple([0.0] * 24), tuple([1.0] * 24))
+    cap_model.encoder_tile_batch_size = 20
+    safe_tb = cap_model._safe_tile_batch_size(sample_batch_size=1, frames=17, tile_h=256, tile_w=256)
+    assert 1 <= safe_tb < 20
+    assert safe_tb * 128 * 17 * 256 * 256 <= 2_000_000_000
